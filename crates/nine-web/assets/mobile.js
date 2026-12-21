@@ -5,6 +5,8 @@ let lastSeq = 0;
 let curAssistant = null;
 let curContent = null;
 let curReason = null;
+let curRawContent = "";
+let mdRenderRaf = null;
 let authRequired = false;
 let currentDir = ".";
 let initialReplayed = false;
@@ -211,6 +213,19 @@ function toolDescriptionJa(toolName) {
     browser_type: "ブラウザ上の入力欄へテキストを入力します",
     browser_eval: "ブラウザ上で JavaScript を実行します",
     nine_core_switch_profile: "NINE-Core 推論エンジンの動作プロファイルを切り替えます",
+    blender_info: "ローカル Blender 環境と .blend シーン構成を調査します",
+    blender_execute: "ヘッドレス Blender で Python (bpy) 3D シーン生成スクリプトを実行します",
+    blender_validate_geometry: "Blender メッシュの多様体・法線・縮退面・スケールを検証します",
+    blender_repair_geometry: "Blender メッシュの重複頂点・法線・穴・スケールを自動修復します",
+    blender_render: "Blender シーンを PNG 静止画または MP4 動画へレンダリングします",
+    blender_export: "Blender シーンを GLB / STL / PLY / OBJ / BLEND 形式で書き出します",
+    blender_scene_reset: "Blender シーンを直前バックアップへ戻すか初期化します",
+    web_search: "インターネットを検索して関連 URL と要約を取得します",
+    rag_ingest_local: "ローカルファイル／フォルダを解析し SQLite RAG に蓄積します",
+    rag_ingest_web: "Web ページを取得・構造化して SQLite RAG に蓄積します",
+    rag_research: "指示されたトピックをネット・ローカル横断で調査し RAG に蓄積・検索します",
+    rag_search: "蓄積された SQLite RAG ナレッジをハイブリッド検索します",
+    rag_manage: "RAG コレクション・ドキュメント・調査メモの参照／追加／削除を行います",
   };
   return map[toolName] || "エージェントが外部ツールを実行しようとしています";
 }
@@ -240,6 +255,16 @@ function renderSmartArgPreview(toolName, rawArgs) {
     return `<div class="m-appr-preview">
       <div class="m-appr-preview-label">実行コマンド${cwd ? ` (cwd: ${escHtml(cwd)})` : ""}</div>
       <div class="m-appr-preview-cmd">$ ${escHtml(cmd)}</div>
+    </div>`;
+  }
+
+  // Blender Python (bpy) script preview
+  if (parsed.code && String(toolName || "").startsWith("blender_")) {
+    const sc = parsed.scene || "default";
+    const body = String(parsed.code);
+    return `<div class="m-appr-preview">
+      <div class="m-appr-preview-label">🧊 Blender bpy スクリプト (scene: ${escHtml(sc)})</div>
+      <div>${escHtml(body.slice(0, 1400))}${body.length > 1400 ? "\n…(省略)" : ""}</div>
     </div>`;
   }
 
@@ -945,9 +970,56 @@ function renderDiffHtml(diff) {
   }).join("");
 }
 
-function scrollChat() {
+function scrollChat(force = false) {
   const log = document.getElementById("mChatLog");
-  if (log) log.scrollTop = log.scrollHeight;
+  if (!log) return;
+  if (force || log.scrollHeight - log.scrollTop - log.clientHeight < 140) {
+    log.scrollTop = log.scrollHeight;
+  }
+}
+
+function renderMarkdownInto(el, rawText) {
+  if (!el) return;
+  if (window.NineMarkdown && typeof window.NineMarkdown.render === "function") {
+    el.innerHTML = window.NineMarkdown.render(rawText || "");
+  } else {
+    el.textContent = rawText || "";
+  }
+}
+
+function flushAssistantRender() {
+  if (mdRenderRaf !== null) {
+    cancelAnimationFrame(mdRenderRaf);
+    mdRenderRaf = null;
+  }
+  if (curContent) {
+    renderMarkdownInto(curContent, curRawContent);
+    scrollChat();
+  }
+}
+
+function scheduleAssistantRender() {
+  if (mdRenderRaf !== null) return;
+  mdRenderRaf = requestAnimationFrame(() => {
+    mdRenderRaf = null;
+    if (curContent) {
+      renderMarkdownInto(curContent, curRawContent);
+      scrollChat();
+    }
+  });
+}
+
+function resetAssistantStream(flush = false) {
+  if (flush) {
+    flushAssistantRender();
+  } else if (mdRenderRaf !== null) {
+    cancelAnimationFrame(mdRenderRaf);
+    mdRenderRaf = null;
+  }
+  curAssistant = null;
+  curContent = null;
+  curReason = null;
+  curRawContent = "";
 }
 
 function appendMsg(cls, text) {
@@ -956,7 +1028,7 @@ function appendMsg(cls, text) {
   d.className = `m-msg ${cls}`;
   d.textContent = text;
   log.appendChild(d);
-  scrollChat();
+  scrollChat(true);
   return d;
 }
 
@@ -970,17 +1042,112 @@ function ensureAssistant() {
   det.innerHTML = `<summary class="m-muted" style="cursor:pointer;">💭 思考プロセス</summary><div class="rtxt m-muted" style="margin-top:4px;"></div>`;
   curReason = det;
   curContent = document.createElement("div");
+  curContent.className = "md-body";
+  curRawContent = "";
   curAssistant.appendChild(det);
   curAssistant.appendChild(curContent);
   log.appendChild(curAssistant);
 }
 
+function mSummarizeToolArgs(rawArgs) {
+  const s = String(rawArgs || "").trim();
+  if (!s) return "";
+  try {
+    const obj = JSON.parse(s);
+    if (obj && typeof obj === "object") {
+      if (obj.command || obj.cmd) return `$ ${String(obj.command || obj.cmd)}`;
+      if (obj.path || obj.file_path) return String(obj.path || obj.file_path);
+      if (obj.url) return String(obj.url);
+      if (obj.query || obj.pattern) return String(obj.query || obj.pattern);
+      const first = Object.entries(obj)[0];
+      if (first) return `${first[0]}=${typeof first[1] === "string" ? first[1] : JSON.stringify(first[1])}`;
+    }
+  } catch {}
+  return s.replace(/\s+/g, " ");
+}
+
+function mFormatToolArgsPretty(rawArgs) {
+  const s = String(rawArgs || "").trim();
+  if (!s) return "";
+  try {
+    return JSON.stringify(JSON.parse(s), null, 2);
+  } catch {
+    return s;
+  }
+}
+
+function populateMobileToolCard(card, opts) {
+  const {
+    badge = "⚙",
+    name = "tool",
+    meta = "",
+    args = "",
+    outputText = "",
+    diff = "",
+    artifactPath = "",
+    statusClass = "",
+    open = false,
+  } = opts || {};
+  card.className = `m-tool${statusClass ? ` ${statusClass}` : ""}`;
+  if (args) card.dataset.args = args;
+  card.open = Boolean(open);
+  const preview = mSummarizeToolArgs(args || card.dataset.args || "").slice(0, 60);
+  const prettyArgs = mFormatToolArgsPretty(args || card.dataset.args || "");
+
+  let bodyHtml = "";
+  if (prettyArgs) {
+    bodyHtml += `<div class="m-tool-label">パラメータ</div><pre class="m-tool-out">${escHtml(prettyArgs.slice(0, 2000))}</pre>`;
+  }
+  if (outputText) {
+    bodyHtml += `<div class="m-tool-label">出力</div><pre class="m-tool-out">${escHtml(outputText.slice(0, 3000))}</pre>`;
+  }
+  if (diff) {
+    bodyHtml += `<div class="m-tool-label">差分</div><div class="m-diff">${renderDiffHtml(diff)}</div>`;
+  }
+  if (artifactPath) {
+    const fname = artifactPath.split(/[\\/]/).pop();
+    const ext = (fname.split(".").pop() || "").toLowerCase();
+    const url = `/api/artifacts/${encodeURIComponent(fname)}?t=${Date.now()}`;
+    const dlUrl = `/api/artifacts/${encodeURIComponent(fname)}?download=1`;
+    if (["png", "jpg", "jpeg", "webp"].includes(ext)) {
+      bodyHtml += `<div class="m-tool-label">キャプチャ / レンダリング</div><img class="m-shot-img" src="${url}" alt="${escHtml(fname)}" onclick="openImgModal(this.src)" />`;
+    } else if (ext === "mp4") {
+      bodyHtml += `<div class="m-tool-label">動画出力</div><video class="m-shot-img" controls playsinline preload="metadata" src="${url}"></video><div style="margin-top:4px;"><a class="m-btn xs sec" href="${dlUrl}" style="text-decoration:none;display:inline-block;">⬇ ${escHtml(fname)}</a></div>`;
+    } else {
+      bodyHtml += `<div class="m-tool-label">3D モデル / 出力ファイル</div><div class="m-row" style="justify-content:space-between;"><span class="m-mono">🧊 ${escHtml(fname)}</span><a class="m-btn xs primary" href="${dlUrl}" style="text-decoration:none;">⬇ ダウンロード</a></div>`;
+    }
+  }
+  if (!bodyHtml) {
+    bodyHtml = `<div class="m-muted">ログ出力なし</div>`;
+  }
+
+  card.innerHTML = `<summary class="m-tool-head">
+      <span class="m-tool-head-left">
+        <span class="m-tool-chevron">▸</span>
+        <span class="m-tool-name">${escHtml(badge)} ${escHtml(name)}</span>
+        ${preview ? `<span class="m-tool-preview">${escHtml(preview)}</span>` : ""}
+      </span>
+      <span class="m-tool-meta">${escHtml(meta)}</span>
+    </summary>
+    <div class="m-tool-body">${bodyHtml}</div>`;
+}
+
+function mToggleAllTools() {
+  const cards = Array.from(document.querySelectorAll("#mChatLog details.m-tool"));
+  if (cards.length === 0) {
+    showToast("ツールログはまだありません");
+    return;
+  }
+  const anyClosed = cards.some((c) => !c.open);
+  cards.forEach((c) => { c.open = anyClosed; });
+  const chip = document.getElementById("mToggleToolsChip");
+  if (chip) chip.textContent = anyClosed ? "📁 ツール折畳" : "📂 ツール展開";
+}
+
 function renderMobileHistory(messages) {
   const log = document.getElementById("mChatLog");
   log.innerHTML = "";
-  curAssistant = null;
-  curContent = null;
-  curReason = null;
+  resetAssistantStream(false);
   if (!Array.isArray(messages) || messages.length === 0) {
     const sys = document.createElement("div");
     sys.className = "m-sys";
@@ -988,6 +1155,7 @@ function renderMobileHistory(messages) {
     log.appendChild(sys);
     return;
   }
+  const toolCardsById = new Map();
   for (const m of messages) {
     if (m.role === "user" && m.content) {
       appendMsg("user", m.content);
@@ -1002,33 +1170,57 @@ function renderMobileHistory(messages) {
         }
         if (m.content) {
           const body = document.createElement("div");
-          body.textContent = m.content;
+          body.className = "md-body";
+          renderMarkdownInto(body, m.content);
           div.appendChild(body);
         }
         log.appendChild(div);
       }
       if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
         for (const tc of m.tool_calls) {
-          const card = document.createElement("div");
-          card.className = "m-tool";
+          const card = document.createElement("details");
           const fn = (tc.function && tc.function.name) || "tool";
           const args = (tc.function && tc.function.arguments) || "";
-          card.innerHTML = `<div class="m-tool-head"><span>⚙ ${escHtml(fn)}</span><span>履歴</span></div>
-            <div class="m-mono m-muted">${escHtml(args.slice(0, 180))}</div>`;
+          populateMobileToolCard(card, {
+            badge: "⚙",
+            name: fn,
+            meta: "履歴",
+            args,
+            open: false,
+          });
+          if (tc.id) toolCardsById.set(tc.id, { card, name: fn, args });
           log.appendChild(card);
         }
       }
     } else if (m.role === "tool" && m.content) {
-      const card = document.createElement("div");
-      card.className = "m-tool";
-      card.innerHTML = `<div class="m-tool-head"><span>📦 ${escHtml(m.name || "tool")}</span><span>結果</span></div>
-        <details><summary class="m-muted" style="cursor:pointer;margin-top:4px;">出力を表示</summary><pre class="m-tool-out">${escHtml(m.content.slice(0, 2500))}</pre></details>`;
-      log.appendChild(card);
+      const paired = m.tool_call_id ? toolCardsById.get(m.tool_call_id) : null;
+      if (paired) {
+        populateMobileToolCard(paired.card, {
+          badge: "📦",
+          name: m.name || paired.name,
+          meta: "結果",
+          args: paired.args,
+          outputText: m.content,
+          statusClass: "is-ok",
+          open: false,
+        });
+      } else {
+        const card = document.createElement("details");
+        populateMobileToolCard(card, {
+          badge: "📦",
+          name: m.name || "tool",
+          meta: "結果",
+          outputText: m.content,
+          statusClass: "is-ok",
+          open: false,
+        });
+        log.appendChild(card);
+      }
     } else if (m.role === "system" && m.content) {
       appendMsg("info", m.content);
     }
   }
-  scrollChat();
+  scrollChat(true);
 }
 
 function openImgModal(src) {
@@ -1134,7 +1326,7 @@ function handleEvent(ev) {
     case "turn_started":
       if (ev.session_id && !activeSessionId) activeSessionId = ev.session_id;
       activeTurnId = ev.turn_id || null;
-      curAssistant = null;
+      resetAssistantStream(true);
       appendMsg("user", ev.user_input);
       mUpdateTurnState("running");
       break;
@@ -1150,43 +1342,48 @@ function handleEvent(ev) {
       break;
     case "content_delta":
       ensureAssistant();
-      curContent.textContent += ev.delta;
-      scrollChat();
+      curRawContent += ev.delta;
+      scheduleAssistantRender();
       break;
     case "tool_call_started": {
-      curAssistant = null;
+      resetAssistantStream(true);
       const log = document.getElementById("mChatLog");
-      const card = document.createElement("div");
-      card.className = "m-tool";
+      const card = document.createElement("details");
       card.id = `mtc-${ev.call_id}`;
-      card.innerHTML = `<div class="m-tool-head"><span>⚙ ${escHtml(ev.name)}</span><span>実行中...</span></div>
-        <div class="m-mono m-muted">${escHtml((ev.arguments || "").slice(0, 180))}</div>`;
+      populateMobileToolCard(card, {
+        badge: "⏳",
+        name: ev.name,
+        meta: "実行中...",
+        args: ev.arguments || "",
+        open: false,
+      });
       log.appendChild(card);
-      scrollChat();
+      scrollChat(true);
       break;
     }
     case "tool_call_completed": {
       const log = document.getElementById("mChatLog");
-      const card = document.getElementById(`mtc-${ev.call_id}`) || document.createElement("div");
-      card.className = "m-tool";
-      const badge = ev.output && ev.output.ok ? "✅" : "❌";
-      let html = `<div class="m-tool-head"><span>${badge} ${escHtml(ev.name)}</span><span>${escHtml(ev.duration_ms)}ms</span></div>`;
-      html += `<details ${ev.output && ev.output.ok ? "" : "open"}><summary class="m-muted" style="cursor:pointer;margin-top:4px;">出力を表示</summary><pre class="m-tool-out">${escHtml(((ev.output && ev.output.content) || "").slice(0, 2500))}</pre></details>`;
-      if (ev.output && ev.output.diff) {
-        html += `<div class="m-diff">${renderDiffHtml(ev.output.diff)}</div>`;
-      }
-      if (ev.output && ev.output.artifact_path) {
-        const fname = ev.output.artifact_path.split(/[\\/]/).pop();
-        const url = `/api/artifacts/${encodeURIComponent(fname)}?t=${Date.now()}`;
-        html += `<img class="m-shot-img" src="${url}" alt="${escHtml(fname)}" onclick="openImgModal(this.src)" />`;
-      }
-      card.innerHTML = html;
+      const existing = document.getElementById(`mtc-${ev.call_id}`);
+      const card = existing && existing.tagName === "DETAILS" ? existing : document.createElement("details");
+      const ok = Boolean(ev.output && ev.output.ok);
+      const hasArtifact = Boolean(ev.output && ev.output.artifact_path);
+      populateMobileToolCard(card, {
+        badge: ok ? "✅" : "❌",
+        name: ev.name,
+        meta: `${ev.duration_ms}ms`,
+        args: card.dataset.args || "",
+        outputText: (ev.output && ev.output.content) || "",
+        diff: (ev.output && ev.output.diff) || "",
+        artifactPath: (ev.output && ev.output.artifact_path) || "",
+        statusClass: ok ? "is-ok" : "is-err",
+        open: !ok || hasArtifact,
+      });
       if (!card.parentElement) log.appendChild(card);
       scrollChat();
       break;
     }
     case "turn_completed": {
-      curAssistant = null;
+      resetAssistantStream(true);
       activeTurnId = null;
       mUpdateTurnState("completed");
       const t = ev.timings || {};
@@ -1196,7 +1393,7 @@ function handleEvent(ev) {
       break;
     }
     case "turn_cancelled":
-      curAssistant = null;
+      resetAssistantStream(true);
       activeTurnId = null;
       mUpdateTurnState("cancelled");
       appendMsg("info", `⏹ 中断しました: ${ev.reason || "cancelled"}`);
@@ -1207,7 +1404,7 @@ function handleEvent(ev) {
       mRefreshState().catch(() => {});
       break;
     case "error":
-      curAssistant = null;
+      resetAssistantStream(true);
       activeTurnId = null;
       mUpdateTurnState("failed");
       appendMsg("err", ev.message);
@@ -1279,6 +1476,7 @@ function mTab(name, btn) {
   if (name === "control") {
     mRefreshState();
     mLoadMemories();
+    mLoadRag();
     mLoadSessions();
     mLoadMobileInfo();
   }
@@ -1469,6 +1667,103 @@ async function mDelMem(id) {
   mLoadMemories();
 }
 
+async function mLoadRag() {
+  const qEl = document.getElementById("mRagSearch");
+  const colEl = document.getElementById("mRagColSel");
+  const listEl = document.getElementById("mRagList");
+  const pillEl = document.getElementById("mRagCountPill");
+  if (!listEl) return;
+  const q = qEl ? qEl.value.trim() : "";
+  const col = colEl ? colEl.value : "";
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  if (col) params.set("collection", col);
+  const r = await mFetch(`/api/rag?${params.toString()}`).then((x) => x.json());
+  if (!r.ok) return;
+
+  const st = r.stats || { document_count: 0, chunk_count: 0, collections: [] };
+  if (pillEl) {
+    pillEl.textContent = `${st.document_count} docs`;
+    pillEl.className = st.document_count > 0 ? "m-pill ok" : "m-pill";
+  }
+  if (colEl) {
+    const prev = colEl.value;
+    colEl.innerHTML = `<option value="">すべて</option>` + (st.collections || []).map((c) =>
+      `<option value="${escHtml(c.collection)}">${escHtml(c.collection)} (${c.document_count})</option>`
+    ).join("");
+    colEl.value = prev;
+  }
+
+  if (q) {
+    listEl.innerHTML = (r.hits || []).map((h) => {
+      const ico = h.source_type === "web" ? "🌐" : h.source_type === "local_file" ? "📁" : "📝";
+      return `<div class="m-item">
+        <div class="m-row" style="justify-content:space-between;">
+          <b>${ico} ${escHtml(h.title)}</b>
+          <span class="m-pill ok">${Number(h.score || 0).toFixed(2)}</span>
+        </div>
+        <div class="m-mono m-muted">${escHtml(h.collection)} • ${escHtml(h.source_uri)}</div>
+        <div class="m-muted" style="margin-top:3px;">${escHtml((h.content || "").slice(0, 160))}</div>
+      </div>`;
+    }).join("") || `<div class="m-muted">該当する RAG 知識はありません</div>`;
+  } else {
+    listEl.innerHTML = (r.documents || []).map((d) => {
+      const ico = d.source_type === "web" ? "🌐" : d.source_type === "local_file" ? "📁" : "📝";
+      return `<div class="m-item">
+        <div class="m-row" style="justify-content:space-between;">
+          <b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${ico} ${escHtml(d.title)}</b>
+          <button class="m-btn xs bad" type="button" onclick="mDelRagDoc(${Number(d.id)})">×</button>
+        </div>
+        <div class="m-mono m-muted">${escHtml(d.collection)} • ${escHtml(d.chunk_count)}ch • ${escHtml(d.source_uri)}</div>
+      </div>`;
+    }).join("") || `<div class="m-muted">RAG はまだ空です</div>`;
+  }
+}
+
+async function mIngestRagLocal() {
+  const path = document.getElementById("mRagLocalPath").value.trim();
+  const collection = document.getElementById("mRagCol").value.trim() || "default";
+  if (!path) return;
+  showToast(`📁 取込中: ${path}`);
+  const r = await mFetch("/api/rag/ingest/local", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path, collection }),
+  }).then((x) => x.json());
+  if (!r.ok) {
+    showToast(`取込失敗: ${r.error || "error"}`, "bad");
+    return;
+  }
+  const rep = r.report || {};
+  showToast(`📚 取込完了: 新規${rep.created} / 更新${rep.updated}`, "ok");
+  mLoadRag();
+}
+
+async function mIngestRagWeb() {
+  const url = document.getElementById("mRagWebUrl").value.trim();
+  const collection = document.getElementById("mRagCol").value.trim() || "default";
+  if (!url) return;
+  showToast("🌐 Web ページを取込中...");
+  const r = await mFetch("/api/rag/ingest/web", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url, collection, follow_links: false, max_pages: 1 }),
+  }).then((x) => x.json());
+  if (!r.ok) {
+    showToast(`Web 取込失敗: ${r.error || "error"}`, "bad");
+    return;
+  }
+  document.getElementById("mRagWebUrl").value = "";
+  const rep = r.report || {};
+  showToast(`📚 Web 取込完了: 新規${rep.created} / 更新${rep.updated}`, "ok");
+  mLoadRag();
+}
+
+async function mDelRagDoc(id) {
+  await mFetch(`/api/rag/doc/${id}`, { method: "DELETE" });
+  mLoadRag();
+}
+
 async function mLoadSessions() {
   const r = await mFetch("/api/sessions").then((x) => x.json());
   if (!activeSessionId && r.active) activeSessionId = r.active;
@@ -1544,6 +1839,7 @@ async function mDeleteSession(id) {
       if (activeSessionId) {
         await mReloadSnapshot(activeSessionId, true);
       } else {
+        resetAssistantStream(false);
         document.getElementById("mChatLog").innerHTML = "";
       }
     }
@@ -1560,6 +1856,7 @@ async function mClearSession() {
     initialReplayed = true;
     mUpdateTurnState("idle");
     mHidePersistBanner();
+    resetAssistantStream(false);
     document.getElementById("mChatLog").innerHTML = "";
     appendMsg("info", `新しいセッションを開始しました (${r.session_id})`);
     mLoadSessions();

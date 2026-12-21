@@ -102,6 +102,7 @@
         <span id="turnStateBadge" class="pill muted">idle</span>
         <span id="activeSessionMeta" class="muted"></span>
         <span style="flex:1"></span>
+        <button id="toggleToolsBtn" class="btn xs sec" onclick="toggleAllToolCards()" title="ツール実行ログを一括で開閉">📂 ツール展開</button>
         <button class="btn xs sec" onclick="reloadSessionSnapshot(activeSessionId, true)" title="最新状態を再取得">🔄 再同期</button>
         <button class="btn xs sec" onclick="doCompact()">🗜 圧縮</button>
         <button class="btn xs sec" onclick="doUndo()">↩ Undo</button>
@@ -131,6 +132,7 @@
         <button class="btn xs sec" onclick="sendQuick('このワークスペースの構成を list_dir と git_status で調べて日本語で要約して')">🔍 プロジェクト把握</button>
         <button class="btn xs sec" onclick="sendQuick('pc_screenshot と pc_list_windows を使って現在のデスクトップ状況を報告して')">🖥 PC画面確認</button>
         <button class="btn xs sec" onclick="sendQuick('memory_list で保存済みの永続記憶を確認して')">🧠 記憶確認</button>
+        <button class="btn xs sec" onclick="sendQuick('rag_manage の stats で現在の RAG 蓄積状況を確認して')">📚 RAG確認</button>
         <button class="btn xs sec" onclick="sendQuick('nine_core_status で現在のGPU・推論エンジン状態を確認して')">⚡ GPU状態</button>
       </div>
       <div class="composer">
@@ -174,6 +176,38 @@
       </div>
 
       <div class="card-sm">
+        <div class="row-sm" style="margin-bottom:6px;">
+          <div class="card-h" style="margin-bottom:0;">📚 RAG ナレッジベース</div>
+          <span id="ragCountPill" class="pill muted">0 docs</span>
+        </div>
+        <div class="row-sm" style="margin-bottom:6px;">
+          <input id="ragSearch" type="text" placeholder="RAG をハイブリッド検索..." oninput="loadRag()" style="flex:1;" />
+          <select id="ragColSel" onchange="loadRag()" style="max-width:110px;">
+            <option value="">全コレクション</option>
+          </select>
+        </div>
+        <details style="margin-bottom:8px;">
+          <summary class="muted" style="cursor:pointer;">＋ ローカル / Web / メモをRAGへ取込</summary>
+          <div style="display:grid;gap:5px;margin-top:6px;">
+            <input id="ragIngestCol" type="text" placeholder="コレクション名 (例: default, docs, blender)" />
+            <div class="row-sm">
+              <input id="ragLocalPath" type="text" placeholder="ローカルパス (例: docs, README.md)" style="flex:1;" />
+              <button class="btn xs ok" type="button" onclick="ingestRagLocal()">📁 取込</button>
+            </div>
+            <div class="row-sm">
+              <input id="ragWebUrl" type="url" placeholder="Web URL (https://...)" style="flex:1;" />
+              <button class="btn xs" type="button" onclick="ingestRagWeb()">🌐 取込</button>
+            </div>
+            <label class="muted"><input id="ragWebFollow" type="checkbox" /> 同一サイト内リンクも追跡 (最大5ページ)</label>
+            <input id="ragNoteTitle" type="text" placeholder="メモタイトル" />
+            <textarea id="ragNoteContent" rows="2" placeholder="RAG に蓄積する調査メモ・仕様書..."></textarea>
+            <button class="btn xs sec" type="button" onclick="addRagNote()">📝 メモをRAGへ登録</button>
+          </div>
+        </details>
+        <div id="ragList" class="list" style="max-height:240px;overflow-y:auto;"></div>
+      </div>
+
+      <div class="card-sm">
         <div class="card-h">↩ ファイル変更チェックポイント</div>
         <div id="cpList" class="list" style="max-height:150px;overflow-y:auto;"></div>
       </div>
@@ -194,6 +228,7 @@
       </div>
     </div>
   </div>
+  <script src="/markdown.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

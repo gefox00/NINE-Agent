@@ -1134,7 +1134,9 @@ impl AgentRuntime {
              3. Use `memory_search` when past project context may help, and `memory_store` to record durable decisions or bug fixes.\n\
              4. If a needed tool is not in your current active toolset, call `tool_search` and `tool_enable_category`.\n\
              5. If earlier details were compacted into a Structured Context Summary, call `context_retrieve` with its `archive_id` when verbatim text is needed.\n\
-             6. Respond concisely in the user's language (Japanese when asked in Japanese).\n"
+             6. For 3D modeling/scene requests, use the Blender Maker tools: inspect (`blender_info`) -> build (`blender_execute`) -> verify watertight/manifold geometry (`blender_validate_geometry` + `blender_repair_geometry`) -> render inline preview (`blender_render`, default `CYCLES_CPU` to avoid GPU VRAM contention with NINE-Core) and export `.glb`/`.stl`/`.blend` (`blender_export`).\n\
+             7. For research and RAG knowledge-building tasks (web & local), use `rag_research` (or combine `web_search`, `rag_ingest_web`, `rag_ingest_local`, and `rag_manage`) to accumulate clean structured documents into the persistent SQLite RAG store, and query them with `rag_search` citing exact source URLs/paths and sections.\n\
+             8. Respond concisely in the user's language (Japanese when asked in Japanese).\n"
         );
 
         let mut pinned_txt = String::new();
@@ -1160,6 +1162,39 @@ impl AgentRuntime {
             prompt.push('\n');
             prompt.push_str(&rules);
             prompt.push('\n');
+        }
+        prompt
+    }
+
+    fn build_system_prompt_for_query(&self, query: &str) -> String {
+        let mut prompt = self.build_system_prompt();
+        if query.trim().is_empty() {
+            return prompt;
+        }
+        if self.tool_ctx.store.rag_document_count().unwrap_or(0) == 0 {
+            return prompt;
+        }
+        if let Ok(hits) = self
+            .tool_ctx
+            .store
+            .rag_context_within_budget(query, None, 1_000, 0.25)
+        {
+            if !hits.is_empty() {
+                prompt.push_str("\n### Relevant Accumulated RAG Knowledge\n");
+                for h in hits {
+                    let snippet: String = h.content.chars().take(700).collect();
+                    prompt.push_str(&format!(
+                        "- [doc#{} | col={} | {} | score={:.2} | {} | {}]\n  {}\n",
+                        h.doc_id,
+                        h.collection,
+                        h.source_type,
+                        h.score,
+                        h.source_uri,
+                        h.section,
+                        snippet.replace('\n', "\n  ")
+                    ));
+                }
+            }
         }
         prompt
     }
@@ -1195,6 +1230,7 @@ impl AgentRuntime {
                  /compact                                          構造化コンテキスト圧縮を実行（原文はSQLite保存）\n\
                  /budget                                           トークン予算内訳を表示\n\
                  /memory [query]                                   永続記憶の一覧または検索\n\
+                 /rag [status|search <query>|clear <collection>]   SQLite RAG ナレッジの統計・検索・削除\n\
                  /sessions                                         保存済みセッション一覧\n\
                  /resume <session_id>                              過去セッションを再開\n\
                  /tools                                            登録済みツール一覧\n\
@@ -1274,6 +1310,93 @@ impl AgentRuntime {
                         })
                         .collect::<Vec<_>>()
                         .join("\n")
+                }
+            }
+            "/rag" => {
+                let mut sub = arg.splitn(2, ' ');
+                let subcmd = sub.next().unwrap_or("").trim().to_ascii_lowercase();
+                let subarg = sub.next().unwrap_or("").trim();
+                match subcmd.as_str() {
+                    "" | "status" | "stats" => {
+                        let st = self.tool_ctx.store.rag_stats()?;
+                        if st.document_count == 0 {
+                            "RAG store is empty (0 documents). Ask the agent to research web/local topics or use `rag_research` / `rag_ingest_local` / `rag_ingest_web`.".to_string()
+                        } else {
+                            let cols = st
+                                .collections
+                                .iter()
+                                .map(|c| {
+                                    format!(
+                                        "- `{}`: {} docs, {} chunks ({} chars)",
+                                        c.collection, c.document_count, c.chunk_count, c.char_count
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            format!(
+                                "RAG Knowledge Base: {} docs, {} chunks ({} chars)\n{}",
+                                st.document_count, st.chunk_count, st.total_chars, cols
+                            )
+                        }
+                    }
+                    "search" => {
+                        if subarg.is_empty() {
+                            "Usage: /rag search <query>".to_string()
+                        } else {
+                            let hits = self.tool_ctx.store.rag_search(subarg, None, None, 6)?;
+                            if hits.is_empty() {
+                                format!("No RAG hits for `{subarg}`.")
+                            } else {
+                                hits.into_iter()
+                                    .enumerate()
+                                    .map(|(i, h)| {
+                                        let preview: String = h.content.chars().take(240).collect();
+                                        format!(
+                                            "[{}] score={:.2} [{}|{}] {} ({})\n{}",
+                                            i + 1,
+                                            h.score,
+                                            h.collection,
+                                            h.source_type,
+                                            h.source_uri,
+                                            h.section,
+                                            preview
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n")
+                            }
+                        }
+                    }
+                    "clear" => {
+                        if subarg.is_empty() {
+                            "Usage: /rag clear <collection>".to_string()
+                        } else {
+                            let n = self.tool_ctx.store.rag_delete_collection(subarg)?;
+                            format!("Deleted {n} RAG document(s) from collection `{subarg}`.")
+                        }
+                    }
+                    _ => {
+                        let hits = self.tool_ctx.store.rag_search(arg, None, None, 5)?;
+                        if hits.is_empty() {
+                            format!("No RAG hits for `{arg}`. Usage: /rag [status|search <query>|clear <collection>]")
+                        } else {
+                            hits.into_iter()
+                                .enumerate()
+                                .map(|(i, h)| {
+                                    let preview: String = h.content.chars().take(240).collect();
+                                    format!(
+                                        "[{}] score={:.2} [{}] {}\n{}",
+                                        i + 1,
+                                        h.score,
+                                        h.collection,
+                                        h.source_uri,
+                                        preview
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n\n")
+                        }
+                    }
                 }
             }
             "/sessions" => {
@@ -1545,7 +1668,7 @@ impl AgentRuntime {
                 BudgetAction::None => {}
             }
 
-            let system_prompt = self.build_system_prompt();
+            let system_prompt = self.build_system_prompt_for_query(&req.user_input);
             let mut request_msgs = vec![ChatMessage::system(system_prompt)];
             request_msgs.extend(self.session_state(&sid).await.messages.iter().cloned());
 

@@ -9,6 +9,7 @@
 //! - Generic JSON-RPC 2.0 stdio MCP client
 //! - Dynamic Tool Registry (`ToolCategory`, `ExecutionMode`, schema cache, `tool_search`, `tool_enable_category`, `context_retrieve`)
 
+pub mod blender_tools;
 pub mod browser_tools;
 pub mod fs_tools;
 pub mod git_tools;
@@ -16,6 +17,7 @@ pub mod mcp_client;
 pub mod memory_tools;
 pub mod nine_core_tools;
 pub mod pcuse_tools;
+pub mod rag_tools;
 pub mod shell_tools;
 
 use anyhow::{anyhow, Result};
@@ -213,19 +215,33 @@ pub fn default_category_for_tool(name: &str) -> ToolCategory {
         | "browser_type" | "browser_eval_js" | "browser_screenshot" | "browser_close" => {
             ToolCategory::Browser
         }
-        "web_fetch" => ToolCategory::Research,
+        "web_fetch" | "web_search" | "rag_ingest_local" | "rag_ingest_web" | "rag_research"
+        | "rag_search" | "rag_manage" => ToolCategory::Research,
         "memory_store" | "memory_search" | "memory_list" | "memory_delete" => ToolCategory::Memory,
         "nine_core_status" | "nine_core_switch_profile" => ToolCategory::NineCore,
         "mcp_list_tools" | "mcp_call_tool" => ToolCategory::Mcp,
+        "blender_info"
+        | "blender_execute"
+        | "blender_validate_geometry"
+        | "blender_repair_geometry"
+        | "blender_render"
+        | "blender_export"
+        | "blender_scene_reset" => ToolCategory::Maker,
         _ => ToolCategory::Core,
     }
 }
 
 pub fn default_side_effect_for_tool(name: &str) -> SideEffectClass {
     match name {
-        "write_file" | "edit_file" | "apply_patch" => SideEffectClass::WorkspaceFile,
-        "memory_store" | "memory_delete" => SideEffectClass::MemoryWrite,
-        "run_command" => SideEffectClass::ProcessExec,
+        "write_file"
+        | "edit_file"
+        | "apply_patch"
+        | "blender_repair_geometry"
+        | "blender_export"
+        | "blender_scene_reset" => SideEffectClass::WorkspaceFile,
+        "memory_store" | "memory_delete" | "rag_ingest_local" | "rag_ingest_web"
+        | "rag_research" | "rag_manage" => SideEffectClass::MemoryWrite,
+        "run_command" | "blender_execute" | "blender_render" => SideEffectClass::ProcessExec,
         "pc_focus_window" | "pc_mouse" | "pc_keyboard" | "pc_clipboard" => {
             SideEffectClass::DesktopInput
         }
@@ -472,6 +488,13 @@ impl ToolRegistry {
         reg.register(Arc::new(browser_tools::BrowserScreenshotTool));
         reg.register(Arc::new(browser_tools::BrowserCloseTool));
         reg.register(Arc::new(browser_tools::WebFetchTool));
+        // Web Research & SQLite Hybrid RAG tools
+        reg.register(Arc::new(rag_tools::WebSearchTool));
+        reg.register(Arc::new(rag_tools::RagIngestLocalTool));
+        reg.register(Arc::new(rag_tools::RagIngestWebTool));
+        reg.register(Arc::new(rag_tools::RagResearchTool));
+        reg.register(Arc::new(rag_tools::RagSearchTool));
+        reg.register(Arc::new(rag_tools::RagManageTool));
         // Memory tools
         reg.register(Arc::new(memory_tools::MemoryStoreTool));
         reg.register(Arc::new(memory_tools::MemorySearchTool));
@@ -483,6 +506,14 @@ impl ToolRegistry {
         // MCP bridge tools
         reg.register(Arc::new(mcp_client::McpListToolsTool));
         reg.register(Arc::new(mcp_client::McpCallTool));
+        // Native Headless Blender 3D Scene / Maker tools
+        reg.register(Arc::new(blender_tools::BlenderInfoTool));
+        reg.register(Arc::new(blender_tools::BlenderExecuteTool));
+        reg.register(Arc::new(blender_tools::BlenderValidateGeometryTool));
+        reg.register(Arc::new(blender_tools::BlenderRepairGeometryTool));
+        reg.register(Arc::new(blender_tools::BlenderRenderTool));
+        reg.register(Arc::new(blender_tools::BlenderExportTool));
+        reg.register(Arc::new(blender_tools::BlenderSceneResetTool));
         reg
     }
 
@@ -698,7 +729,7 @@ impl ToolRegistry {
                     matched_domain = true;
                 }
 
-                // Browser / Web cues
+                // Browser / Web / RAG / Research cues
                 if contains_any(
                     &p,
                     &[
@@ -714,12 +745,30 @@ impl ToolRegistry {
                         "page",
                         "scrape",
                         "fetch",
+                        "rag",
+                        "knowledge",
+                        "research",
+                        "ingest",
+                        "index",
+                        "docs",
+                        "doc",
+                        "wiki",
                         "ブラウザ",
                         "サイト",
                         "ページ",
                         "検索",
                         "調べて",
+                        "調査",
+                        "リサーチ",
                         "リンク",
+                        "ネット",
+                        "蓄積",
+                        "ナレッジ",
+                        "知識",
+                        "収集",
+                        "取り込",
+                        "文献",
+                        "資料",
                     ],
                 ) {
                     cats.insert(ToolCategory::Browser);
@@ -805,10 +854,21 @@ impl ToolRegistry {
                     matched_domain = true;
                 }
 
-                // Maker / CAD / 3D print cues
+                // Maker / CAD / 3D / Blender cues
                 if contains_any(
                     &p,
                     &[
+                        "blender",
+                        "bpy",
+                        "glb",
+                        "gltf",
+                        "ply",
+                        "obj",
+                        "mesh",
+                        "render",
+                        "cycles",
+                        "eevee",
+                        "animation",
                         "cad",
                         "stl",
                         "3mf",
@@ -818,6 +878,11 @@ impl ToolRegistry {
                         "pcb",
                         "3d",
                         "print",
+                        "ブレンダー",
+                        "レンダリング",
+                        "メッシュ",
+                        "シーン",
+                        "アニメーション",
                         "造形",
                         "プリント",
                         "基板",
@@ -880,7 +945,7 @@ mod tests {
     async fn test_fs_patch_undo_and_workspace_boundary() {
         let (root, ctx) = make_test_ctx();
         let reg = ToolRegistry::with_default_tools();
-        assert_eq!(reg.names().len(), 38);
+        assert_eq!(reg.names().len(), 51);
 
         let out = reg
             .get("write_file")
@@ -1203,6 +1268,358 @@ mod tests {
             .await
             .unwrap();
         assert!(close.ok);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_blender_3d_scene_qa_repair_render_export_lifecycle() {
+        assert_eq!(blender_tools::sanitize_scene_name(None), "default");
+        assert_eq!(
+            blender_tools::sanitize_scene_name(Some("../bad scene/1")),
+            "___bad_scene_1"
+        );
+
+        let reg = ToolRegistry::with_default_tools();
+        let cats = ToolRegistry::select_categories(
+            ExecutionMode::Auto,
+            "Blender で 3D シーンを作ってレンダリングして",
+            &BTreeSet::new(),
+        );
+        assert!(cats.contains(&ToolCategory::Maker));
+        let defs = reg.definitions_for_categories(&cats);
+        assert!(defs.iter().any(|d| d.function.name == "blender_execute"));
+        assert!(defs.iter().any(|d| d.function.name == "blender_render"));
+        assert!(defs
+            .iter()
+            .any(|d| d.function.name == "blender_validate_geometry"));
+
+        // Run real headless Blender E2E test whenever Blender is installed on this host
+        if blender_tools::find_blender_binary().is_none() {
+            return;
+        }
+
+        let (root, ctx) = make_test_ctx();
+
+        // 1. Create a cube with unapplied non-uniform scale in a fresh scene
+        let exec_out = reg
+            .get("blender_execute")
+            .unwrap()
+            .execute(
+                json!({
+                    "scene": "unit_test",
+                    "reset": true,
+                    "clear_default": true,
+                    "code": "import bpy\nbpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, 0.5))\nobj = bpy.context.active_object\nobj.name = 'TestBox'\nobj.scale = (1.5, 1.0, 2.0)\nprint('CREATED_TESTBOX')\n"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(exec_out.ok, "blender_execute failed: {}", exec_out.content);
+        assert!(exec_out.content.contains("CREATED_TESTBOX"));
+        assert!(exec_out.content.contains("TestBox"));
+
+        // 2. Validate geometry -> detects unapplied_scale
+        let qa_before = reg
+            .get("blender_validate_geometry")
+            .unwrap()
+            .execute(json!({ "scene": "unit_test", "target": "TestBox" }), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            qa_before.ok,
+            "validate before failed: {}",
+            qa_before.content
+        );
+        assert!(
+            qa_before.content.contains("\"unapplied_scale\": true")
+                && qa_before.content.contains("\"is_manifold\": true"),
+            "qa_before={}",
+            qa_before.content
+        );
+
+        // 3. Repair geometry -> applies scale & confirms clean
+        let repair_out = reg
+            .get("blender_repair_geometry")
+            .unwrap()
+            .execute(
+                json!({
+                    "scene": "unit_test",
+                    "target": "TestBox",
+                    "operations": ["apply_scale", "merge_doubles", "recalc_normals_outside"]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(repair_out.ok, "repair failed: {}", repair_out.content);
+
+        let qa_after = reg
+            .get("blender_validate_geometry")
+            .unwrap()
+            .execute(json!({ "scene": "unit_test", "target": "TestBox" }), &ctx)
+            .await
+            .unwrap();
+        assert!(qa_after.ok);
+        assert!(
+            qa_after.content.contains("\"all_clean\": true")
+                && qa_after.content.contains("\"unapplied_scale\": false"),
+            "qa_after={}",
+            qa_after.content
+        );
+
+        // 4. Export GLB & STL and verify real binary magic / non-empty output
+        let glb_out = reg
+            .get("blender_export")
+            .unwrap()
+            .execute(
+                json!({
+                    "scene": "unit_test",
+                    "format": "glb",
+                    "output_path": "exports/test_box.glb"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(glb_out.ok, "glb export failed: {}", glb_out.content);
+        let glb_bytes = std::fs::read(root.join("exports/test_box.glb")).unwrap();
+        assert!(glb_bytes.len() > 64 && &glb_bytes[0..4] == b"glTF");
+
+        let stl_out = reg
+            .get("blender_export")
+            .unwrap()
+            .execute(
+                json!({
+                    "scene": "unit_test",
+                    "format": "stl",
+                    "output_path": "exports/test_box.stl"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(stl_out.ok, "stl export failed: {}", stl_out.content);
+        assert!(
+            std::fs::metadata(root.join("exports/test_box.stl"))
+                .unwrap()
+                .len()
+                > 84
+        );
+
+        // 5. Render quick orbit PNG preview with CYCLES_CPU (8 samples, 256x192)
+        let ren_out = reg
+            .get("blender_render")
+            .unwrap()
+            .execute(
+                json!({
+                    "scene": "unit_test",
+                    "engine": "CYCLES_CPU",
+                    "camera_mode": "orbit",
+                    "samples": 4,
+                    "width": 256,
+                    "height": 192,
+                    "filename": "test_box_preview.png"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(ren_out.ok, "render failed: {}", ren_out.content);
+        let png_path = ren_out.artifact_path.expect("missing render artifact_path");
+        let png_bytes = std::fs::read(&png_path).unwrap();
+        assert!(png_bytes.len() > 100 && &png_bytes[0..8] == b"\x89PNG\r\n\x1a\n");
+
+        // 6. Undo scene backup works
+        let undo_out = reg
+            .get("blender_scene_reset")
+            .unwrap()
+            .execute(json!({ "scene": "unit_test", "action": "undo" }), &ctx)
+            .await
+            .unwrap();
+        assert!(undo_out.ok, "undo failed: {}", undo_out.content);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_rag_local_web_crawl_research_and_hybrid_retrieval() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let reg = ToolRegistry::with_default_tools();
+        let cats = ToolRegistry::select_categories(
+            ExecutionMode::Auto,
+            "ネットとローカルを調査してRAGに蓄積検索して",
+            &BTreeSet::new(),
+        );
+        assert!(cats.contains(&ToolCategory::Research));
+        let defs = reg.definitions_for_categories(&cats);
+        for expected in [
+            "web_search",
+            "rag_ingest_local",
+            "rag_ingest_web",
+            "rag_research",
+            "rag_search",
+            "rag_manage",
+        ] {
+            assert!(
+                defs.iter().any(|d| d.function.name == expected),
+                "missing {expected} in Research category"
+            );
+        }
+
+        // Verify DuckDuckGo HTML parser & uddg redirect unwrapping
+        let sample_ddg = r#"
+          <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.rs%2Faxum%2Flatest%2F&amp;rut=1">Axum Docs</a>
+          <a class="result__snippet">Ergonomic web framework for Rust &amp; Tokio.</a>
+        "#;
+        let parsed = rag_tools::parse_ddg_html_results(sample_ddg, 5);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].url, "https://docs.rs/axum/latest/");
+        assert!(parsed[0].snippet.contains("Rust & Tokio"));
+
+        let (root, ctx) = make_test_ctx();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(
+            root.join("docs/kv_cache.md"),
+            "# Hybrid KV Cache\n\nGlobal層はQ4_1、Sliding WindowのLocal層はFP16で保持することで長文推論VRAMを大幅削減できる。\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("docs/binary.bin"), [0u8, 1, 2, 3, 0, 255]).unwrap();
+
+        // 1. Ingest local directory into RAG
+        let loc_out = reg
+            .get("rag_ingest_local")
+            .unwrap()
+            .execute(
+                json!({
+                    "path": "docs",
+                    "collection": "engine-notes",
+                    "tags": ["kv", "vram"]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(loc_out.ok, "rag_ingest_local failed: {}", loc_out.content);
+        assert!(loc_out.content.contains("\"created\": 1"));
+
+        // 2. Spin up local mock HTTP server with two linked pages and test rag_ingest_web + follow_links
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("GET /page2 ") {
+                        "<html><head><title>Page 2 Spec</title></head><body><h2>DFlash-2 Speculative</h2><p>DFlash-2 draft head runs on GPU1 RTX 3060.</p></body></html>"
+                    } else {
+                        "<html><head><title>Index Doc</title></head><body><h1>NINE-Core Architecture</h1><p>Asymmetric Tensor Split 65:35 across RTX 4070 Ti SUPER and RTX 3060.</p><a href=\"/page2\">Next</a></body></html>"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let web_out = reg
+            .get("rag_ingest_web")
+            .unwrap()
+            .execute(
+                json!({
+                    "url": format!("http://{addr}/"),
+                    "collection": "engine-notes",
+                    "follow_links": true,
+                    "max_pages": 3
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(web_out.ok, "rag_ingest_web failed: {}", web_out.content);
+        assert!(
+            web_out.content.contains("\"created\": 2"),
+            "expected 2 crawled pages: {}",
+            web_out.content
+        );
+        srv.abort();
+
+        // 3. Hybrid Japanese & English RAG retrieval across both local and web sources
+        let ja_res = reg
+            .get("rag_search")
+            .unwrap()
+            .execute(
+                json!({
+                    "query": "Sliding WindowのLocal層 VRAM削減",
+                    "collection": "engine-notes"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(ja_res.ok && ja_res.content.contains("docs/kv_cache.md"));
+
+        let web_res = reg
+            .get("rag_search")
+            .unwrap()
+            .execute(
+                json!({
+                    "query": "DFlash-2 draft head RTX 3060",
+                    "source_type": "web"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(web_res.ok && web_res.content.contains("Page 2 Spec"));
+
+        // 4. rag_research (local mode) + rag_manage note/stats/delete
+        let res_tool = reg
+            .get("rag_research")
+            .unwrap()
+            .execute(
+                json!({
+                    "topic": "Hybrid KV Cache VRAM",
+                    "collection": "research-run",
+                    "sources": "local",
+                    "local_paths": ["docs"]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(res_tool.ok && res_tool.content.contains("\"retrieved_count\": 1"));
+
+        let note_out = reg
+            .get("rag_manage")
+            .unwrap()
+            .execute(
+                json!({
+                    "action": "add_note",
+                    "collection": "engine-notes",
+                    "title": "調査まとめ",
+                    "content": "Hybrid KV CacheとDFlash-2の併用で高速化可能。"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(note_out.ok && note_out.content.contains("\"status\": \"created\""));
+
+        let stats_out = reg
+            .get("rag_manage")
+            .unwrap()
+            .execute(json!({ "action": "stats" }), &ctx)
+            .await
+            .unwrap();
+        assert!(stats_out.ok && stats_out.content.contains("\"document_count\": 4"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

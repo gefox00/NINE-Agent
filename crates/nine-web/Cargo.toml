@@ -12,16 +12,17 @@ futures-util.workspace = true
 nine-agent-core.workspace = true
 nine-memory.workspace = true
 nine-protocol.workspace = true
+nine-tools.workspace = true
 qrcode.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 nine-context.workspace = true
 nine-core-client.workspace = true
-nine-tools.workspace = true
 tokio-tungstenite.workspace = true

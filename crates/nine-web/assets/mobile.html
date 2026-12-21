@@ -129,6 +129,7 @@
           <button class="m-chip" type="button" onclick="mQuick('memory_list で保存済みの記憶を見せて')">🧠 記憶</button>
           <button class="m-chip" type="button" onclick="mUndo()">↩ Undo</button>
           <button class="m-chip" type="button" onclick="mCompact()">🗜 圧縮</button>
+          <button id="mToggleToolsChip" class="m-chip" type="button" onclick="mToggleAllTools()">📂 ツール開閉</button>
           <button class="m-chip" type="button" onclick="mReloadSnapshot(activeSessionId, true)">🔄 再同期</button>
         </div>
 
@@ -376,6 +377,35 @@
             <div id="mMemList" class="m-list"></div>
           </div>
 
+          <!-- RAG Knowledge Base -->
+          <div class="m-card">
+            <div class="m-card-head">
+              <span>📚 RAG ナレッジベース</span>
+              <span id="mRagCountPill" class="m-pill">0 docs</span>
+            </div>
+            <div class="m-row" style="margin-bottom:8px;">
+              <input id="mRagSearch" type="search" placeholder="RAG を検索..." oninput="mLoadRag()" style="flex:1;" />
+              <select id="mRagColSel" onchange="mLoadRag()" style="max-width:120px;">
+                <option value="">すべて</option>
+              </select>
+            </div>
+            <details style="margin-bottom:8px;">
+              <summary class="m-muted" style="cursor:pointer;">＋ ローカル / Web をRAGへ取込</summary>
+              <div class="m-stack" style="margin-top:8px;">
+                <input id="mRagCol" type="text" placeholder="コレクション名 (既定: default)" />
+                <div class="m-row">
+                  <input id="mRagLocalPath" type="text" placeholder="ローカルパス (例: docs)" style="flex:1;" />
+                  <button class="m-btn sm ok" type="button" onclick="mIngestRagLocal()">📁 取込</button>
+                </div>
+                <div class="m-row">
+                  <input id="mRagWebUrl" type="url" placeholder="Web URL (https://...)" style="flex:1;" />
+                  <button class="m-btn sm primary" type="button" onclick="mIngestRagWeb()">🌐 取込</button>
+                </div>
+              </div>
+            </details>
+            <div id="mRagList" class="m-list"></div>
+          </div>
+
           <!-- Sessions -->
           <div class="m-card">
             <div class="m-card-head">
@@ -428,6 +458,7 @@
     </nav>
   </div>
 
+  <script src="/markdown.js"></script>
   <script src="/mobile.js"></script>
 </body>
 </html>

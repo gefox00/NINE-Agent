@@ -12,6 +12,8 @@ Project NINE-Agent was designed from scratch in Rust after directly inspecting t
    - Reference areas: Client-server multi-surface architecture (simultaneous TUI + Web IDE over local HTTP/WebSocket), SQLite-backed session persistence and resume, and native browser automation integration.
 4. **Cline (`cline/cline`)** — Apache-2.0
    - Reference areas: Automatic file checkpoints & one-click rollback (`/undo`), inline visual screenshot/diff inspection in the UI, and explicit tool-risk approval flows.
+5. **Blender Agent (`huggingface.co/spaces/suvadityamuk/blender-agent`)** — GPL-3.0 (workflow reference only; zero code copied)
+   - Reference areas: High-level headless Blender 3D scene agent workflow concepts (persistent `.blend` scenes across turns, evaluated `bmesh` manifold/geometry QA & automated repair loop, orbit-camera still/MP4 rendering, and `.glb`/`.stl`/`.ply`/`.blend` export). NINE-Agent's `crates/nine-tools/src/blender_tools.rs` is an original MIT-licensed clean-room Rust implementation that invokes the user's separately installed Blender CLI executable as an external subprocess.
 
 No GPL-licensed source code was copied into this repository.
 

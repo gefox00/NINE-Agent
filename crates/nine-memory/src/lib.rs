@@ -2,6 +2,11 @@
 //! Safe Schema Migrations with Pre-Migration Backups, Session Store, Archived Raw Messages,
 //! Durable Checkpoints, Crash-Recovery Turn Runs, and Workspace Rules Loader.
 
+pub mod rag;
+pub use rag::{
+    RagCollectionStat, RagDocInput, RagDocument, RagIngestOutcome, RagSearchHit, RagStats,
+};
+
 use chrono::{DateTime, Utc};
 use nine_protocol::{
     ChatMessage, FileCheckpoint, MemoryEntry, MemoryScope, SessionSummary, TurnRunRecord, TurnState,
@@ -13,7 +18,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tracing::{debug, warn};
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 2;
+pub const CURRENT_SCHEMA_VERSION: i32 = 3;
 
 #[derive(Debug, Error)]
 pub enum MemoryError {
@@ -1355,6 +1360,56 @@ fn migrate_schema(conn: &mut Connection, db_path: &Path) -> MemoryResult<()> {
             summary TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS rag_documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            collection TEXT NOT NULL DEFAULT 'default',
+            source_type TEXT NOT NULL DEFAULT 'note',
+            source_uri TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            content_hash TEXT NOT NULL,
+            char_count INTEGER NOT NULL DEFAULT 0,
+            chunk_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_rag_docs_collection ON rag_documents(collection, updated_at);
+
+        CREATE TABLE IF NOT EXISTS rag_chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id INTEGER NOT NULL REFERENCES rag_documents(id) ON DELETE CASCADE,
+            chunk_index INTEGER NOT NULL,
+            section TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL,
+            token_estimate INTEGER NOT NULL DEFAULT 0,
+            embedding_blob BLOB,
+            embedding_dim INTEGER NOT NULL DEFAULT 0,
+            embedding_model TEXT NOT NULL DEFAULT 'local-hybrid-cjk-v1'
+        );
+        CREATE INDEX IF NOT EXISTS idx_rag_chunks_doc ON rag_chunks(doc_id, chunk_index);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(
+            section, content,
+            content='rag_chunks', content_rowid='id'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS rag_chunks_ai AFTER INSERT ON rag_chunks BEGIN
+            INSERT INTO rag_chunks_fts(rowid, section, content)
+            VALUES (new.id, new.section, new.content);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS rag_chunks_ad AFTER DELETE ON rag_chunks BEGIN
+            INSERT INTO rag_chunks_fts(rag_chunks_fts, rowid, section, content)
+            VALUES ('delete', old.id, old.section, old.content);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS rag_chunks_au AFTER UPDATE ON rag_chunks BEGIN
+            INSERT INTO rag_chunks_fts(rag_chunks_fts, rowid, section, content)
+            VALUES ('delete', old.id, old.section, old.content);
+            INSERT INTO rag_chunks_fts(rowid, section, content)
+            VALUES (new.id, new.section, new.content);
+        END;
         ",
     )
     .map_err(|e| MemoryError::MigrationFailed {
@@ -1752,6 +1807,87 @@ mod tests {
             got.message.content.as_deref(),
             Some("重要な原文データ 12345")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_rag_ingest_dedup_japanese_and_english_hybrid_search() {
+        let dir = temp_dir("rag_store");
+        let store = AgentStore::open(dir.join("rag.db")).unwrap();
+
+        let doc1 = RagDocInput {
+            collection: "blender-notes".into(),
+            source_type: "web".into(),
+            source_uri: "https://example.org/blender-qa".into(),
+            title: "Blender 多様体メッシュ修復ガイド".into(),
+            content: "# 多様体チェック\n\nブーリアン演算の後は非多様体エッジや法線反転が起きやすいため、bmesh で重複頂点マージと外側法線再計算を実施する。\n\n## エクスポート設定\n\n3Dプリント向けには STL または GLB を出力する前にスケール適用（apply_scale）を完了させる。".into(),
+            tags: vec!["blender".into(), "3d".into()],
+            chunk_size: Some(260),
+            chunk_overlap: Some(40),
+        };
+        let out1 = store.rag_upsert_document(doc1.clone()).unwrap();
+        assert_eq!(out1.status, "created");
+        assert!(out1.chunk_count >= 1);
+
+        // Re-ingesting identical document must be skipped as unchanged
+        let out_dup = store.rag_upsert_document(doc1.clone()).unwrap();
+        assert_eq!(out_dup.status, "unchanged");
+        assert_eq!(out_dup.doc_id, out1.doc_id);
+
+        // Second document in another collection
+        let doc2 = RagDocInput {
+            collection: "rust-async".into(),
+            source_type: "local_file".into(),
+            source_uri: "docs/websocket.md".into(),
+            title: "Axum WebSocket Lag Recovery".into(),
+            content: "# Broadcast Lag\n\nWhen tokio::sync::broadcast returns RecvError::Lagged, replay missed envelopes from a bounded ring buffer rather than closing the socket.".into(),
+            tags: vec!["rust".into(), "ws".into()],
+            chunk_size: None,
+            chunk_overlap: None,
+        };
+        let out2 = store.rag_upsert_document(doc2).unwrap();
+        assert_eq!(out2.status, "created");
+
+        // Japanese hybrid search finds the exact relevant section even without spaces!
+        let ja_hits = store
+            .rag_search("非多様体エッジの法線反転修復", None, None, 5)
+            .unwrap();
+        assert!(!ja_hits.is_empty(), "expected Japanese RAG hits");
+        assert_eq!(ja_hits[0].doc_id, out1.doc_id);
+        assert_eq!(ja_hits[0].collection, "blender-notes");
+
+        // English technical search finds Rust WebSocket chunk
+        let en_hits = store
+            .rag_search("RecvError Lagged ring buffer replay", None, None, 5)
+            .unwrap();
+        assert!(!en_hits.is_empty());
+        assert_eq!(en_hits[0].doc_id, out2.doc_id);
+
+        // Collection filter isolates results cleanly
+        let filtered = store
+            .rag_search("Lagged", Some("blender-notes"), None, 5)
+            .unwrap();
+        assert!(filtered.iter().all(|h| h.collection == "blender-notes"));
+
+        // Updating document replaces chunks cleanly
+        let mut doc1_upd = doc1;
+        doc1_upd
+            .content
+            .push_str("\n\n## 追加メモ\n\nOptiX デノイザーを有効にすると高速。");
+        let upd = store.rag_upsert_document(doc1_upd).unwrap();
+        assert_eq!(upd.status, "updated");
+        let optix_hits = store.rag_search("OptiX デノイザー", None, None, 3).unwrap();
+        assert!(!optix_hits.is_empty());
+
+        let stats = store.rag_stats().unwrap();
+        assert_eq!(stats.document_count, 2);
+        assert_eq!(stats.collections.len(), 2);
+
+        assert!(store.rag_delete_document(out2.doc_id).unwrap());
+        assert_eq!(store.rag_document_count().unwrap(), 1);
+        assert_eq!(store.rag_delete_collection("blender-notes").unwrap(), 1);
+        assert_eq!(store.rag_document_count().unwrap(), 0);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

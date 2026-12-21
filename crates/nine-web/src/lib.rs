@@ -20,10 +20,14 @@ use axum::{Json, Router};
 use chrono::{Local, Utc};
 use futures_util::{SinkExt, StreamExt};
 use nine_agent_core::{AgentRuntime, ReplayResult};
-use nine_memory::MemoryCreate;
+use nine_memory::rag::normalize_collection;
+use nine_memory::{MemoryCreate, RagDocInput};
 use nine_protocol::{
     AgentEvent, ApprovalDecision, ApprovalMode, EventEnvelope, ExecutionMode, PendingApprovalInfo,
     TurnRequest,
+};
+use nine_tools::rag_tools::{
+    ingest_local_path, ingest_web_urls, LocalIngestOptions, WebIngestOptions,
 };
 use qrcode::render::{svg, unicode};
 use qrcode::QrCode;
@@ -39,6 +43,7 @@ use tracing::{debug, warn};
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const STYLES_CSS: &str = include_str!("../assets/styles.css");
+const MARKDOWN_JS: &str = include_str!("../assets/markdown.js");
 const APP_JS: &str = include_str!("../assets/app.js");
 const MOBILE_HTML: &str = include_str!("../assets/mobile.html");
 const MOBILE_CSS: &str = include_str!("../assets/mobile.css");
@@ -196,6 +201,18 @@ pub fn build_router_with_state(state: AppState) -> Router {
             }),
         )
         .route(
+            "/markdown.js",
+            get(|| async {
+                (
+                    [(
+                        header::CONTENT_TYPE,
+                        "application/javascript; charset=utf-8",
+                    )],
+                    MARKDOWN_JS,
+                )
+            }),
+        )
+        .route(
             "/app.js",
             get(|| async {
                 (
@@ -271,6 +288,15 @@ pub fn build_router_with_state(state: AppState) -> Router {
         .route("/api/memory", get(api_memory_list).post(api_memory_create))
         .route("/api/memory/{id}", delete(api_memory_delete))
         .route("/api/memory/{id}/pin", post(api_memory_pin))
+        .route("/api/rag", get(api_rag_list))
+        .route("/api/rag/ingest/local", post(api_rag_ingest_local))
+        .route("/api/rag/ingest/web", post(api_rag_ingest_web))
+        .route("/api/rag/note", post(api_rag_note))
+        .route("/api/rag/doc/{id}", delete(api_rag_delete_doc))
+        .route(
+            "/api/rag/collection/{name}",
+            delete(api_rag_delete_collection),
+        )
         .route("/api/sessions", get(api_sessions).post(api_session_new))
         .route(
             "/api/sessions/{id}",
@@ -515,6 +541,7 @@ async fn auth_middleware(
             | "/m"
             | "/health"
             | "/styles.css"
+            | "/markdown.js"
             | "/app.js"
             | "/mobile.css"
             | "/mobile.js"
@@ -1095,6 +1122,7 @@ async fn api_state(
         }
     };
     let mem_cnt = rt.tool_ctx.store.memory_count().unwrap_or(0);
+    let rag_stats = rt.tool_ctx.store.rag_stats().ok();
     let budget = rt.budget_report_for(&sum.id).await;
     let all_pending = enrich_approvals(&rt, rt.pending_approvals_for(None).await).await;
     let always_approved = rt.always_approved_tools().await;
@@ -1114,6 +1142,8 @@ async fn api_state(
         "estimated_context_tokens": budget.total_used_tokens,
         "budget": budget,
         "memory_count": mem_cnt,
+        "rag_document_count": rag_stats.as_ref().map(|s| s.document_count).unwrap_or(0),
+        "rag_chunk_count": rag_stats.as_ref().map(|s| s.chunk_count).unwrap_or(0),
         "checkpoints": rt.checkpoints(),
         "pending_approvals": pending,
         "all_pending_approvals": all_pending,
@@ -1479,6 +1509,200 @@ async fn api_memory_pin(
     }
 }
 
+async fn api_rag_list(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let rt = state.runtime;
+    let query = q.get("q").map(|s| s.trim()).unwrap_or("");
+    let col = q
+        .get("collection")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
+
+    let stats = match rt.tool_ctx.store.rag_stats() {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            )
+        }
+    };
+    let docs = rt
+        .tool_ctx
+        .store
+        .rag_list_documents(col, limit)
+        .unwrap_or_default();
+    let hits = if query.is_empty() {
+        Vec::new()
+    } else {
+        rt.tool_ctx
+            .store
+            .rag_search(query, col, None, 10)
+            .unwrap_or_default()
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "stats": stats,
+            "documents": docs,
+            "hits": hits,
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct RagIngestLocalReq {
+    path: String,
+    #[serde(default)]
+    collection: Option<String>,
+    #[serde(default)]
+    max_files: Option<usize>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+async fn api_rag_ingest_local(
+    State(state): State<AppState>,
+    Json(req): Json<RagIngestLocalReq>,
+) -> impl IntoResponse {
+    let rt = state.runtime;
+    let mut opts = LocalIngestOptions::default();
+    if let Some(c) = req.collection.filter(|s| !s.trim().is_empty()) {
+        opts.collection = c;
+    }
+    if let Some(m) = req.max_files {
+        opts.max_files = m;
+    }
+    opts.tags = req.tags;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    match ingest_local_path(&rt.tool_ctx, &req.path, opts, &cancel) {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "report": report })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct RagIngestWebReq {
+    url: String,
+    #[serde(default)]
+    collection: Option<String>,
+    #[serde(default)]
+    follow_links: bool,
+    #[serde(default)]
+    max_pages: Option<usize>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+async fn api_rag_ingest_web(
+    State(state): State<AppState>,
+    Json(req): Json<RagIngestWebReq>,
+) -> impl IntoResponse {
+    let rt = state.runtime;
+    let mut opts = WebIngestOptions {
+        follow_links: req.follow_links,
+        tags: req.tags,
+        ..WebIngestOptions::default()
+    };
+    if let Some(c) = req.collection.filter(|s| !s.trim().is_empty()) {
+        opts.collection = c;
+    }
+    if let Some(m) = req.max_pages {
+        opts.max_pages = m;
+    }
+    let cancel = tokio_util::sync::CancellationToken::new();
+    match ingest_web_urls(&rt.tool_ctx, &[req.url], opts, cancel).await {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "report": report })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct RagNoteReq {
+    title: String,
+    content: String,
+    #[serde(default)]
+    collection: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+async fn api_rag_note(
+    State(state): State<AppState>,
+    Json(req): Json<RagNoteReq>,
+) -> impl IntoResponse {
+    let rt = state.runtime;
+    let col = normalize_collection(req.collection.as_deref());
+    let slug = normalize_collection(Some(&req.title));
+    match rt.tool_ctx.store.rag_upsert_document(RagDocInput {
+        collection: col,
+        source_type: "note".into(),
+        source_uri: format!("note://{slug}"),
+        title: req.title,
+        content: req.content,
+        tags: req.tags,
+        chunk_size: None,
+        chunk_overlap: None,
+    }) {
+        Ok(out) => (StatusCode::OK, Json(json!({ "ok": true, "outcome": out }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn api_rag_delete_doc(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<i64>,
+) -> impl IntoResponse {
+    let rt = state.runtime;
+    match rt.tool_ctx.store.rag_delete_document(id) {
+        Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn api_rag_delete_collection(
+    State(state): State<AppState>,
+    AxPath(name): AxPath<String>,
+) -> impl IntoResponse {
+    let rt = state.runtime;
+    match rt.tool_ctx.store.rag_delete_collection(&name) {
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "deleted": deleted })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
 async fn api_sessions(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime;
     Json(json!({
@@ -1656,15 +1880,51 @@ async fn api_session_events(
 async fn api_artifact(
     State(state): State<AppState>,
     AxPath(filename): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let rt = state.runtime;
     let safe_name = std::path::Path::new(&filename)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
-    let path = rt.config.artifacts_dir.join(safe_name);
+    let path = rt.config.artifacts_dir.join(&safe_name);
+    let content_type = match std::path::Path::new(&safe_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("mp4") => "video/mp4",
+        Some("glb") => "model/gltf-binary",
+        Some("gltf") => "model/gltf+json",
+        Some("stl") => "model/stl",
+        _ => "application/octet-stream",
+    };
+    let force_download = q
+        .get("download")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
     match std::fs::read(&path) {
-        Ok(bytes) => (StatusCode::OK, [(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
+        Ok(bytes) => {
+            let mut resp = (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, content_type)],
+                bytes,
+            )
+                .into_response();
+            if force_download {
+                let sanitized = safe_name.replace('"', "_");
+                if let Ok(val) =
+                    HeaderValue::from_str(&format!("attachment; filename=\"{sanitized}\""))
+                {
+                    resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+                }
+            }
+            resp
+        }
         Err(_) => (StatusCode::NOT_FOUND, "Artifact not found").into_response(),
     }
 }
@@ -1745,6 +2005,9 @@ mod tests {
         assert!(http_get(addr, "/styles.css")
             .await
             .starts_with("HTTP/1.1 200 OK"));
+        let md_js = http_get(addr, "/markdown.js").await;
+        assert!(md_js.starts_with("HTTP/1.1 200 OK"));
+        assert!(md_js.contains("NineMarkdown"));
         assert!(http_get(addr, "/app.js")
             .await
             .starts_with("HTTP/1.1 200 OK"));
@@ -1756,10 +2019,34 @@ mod tests {
                 && tools_resp.contains("pc_screenshot")
                 && tools_resp.contains("tool_search")
                 && tools_resp.contains("context_retrieve")
+                && tools_resp.contains("blender_execute")
+                && tools_resp.contains("blender_render")
+                && tools_resp.contains("rag_research")
+                && tools_resp.contains("rag_search")
+                && tools_resp.contains("web_search")
         );
 
         let mem_resp = http_get(addr, "/api/memory").await;
         assert!(mem_resp.starts_with("HTTP/1.1 200 OK"));
+
+        // Verify RAG REST API: add note -> hybrid search -> delete
+        let rag_note = http_req(
+            addr,
+            "POST",
+            "/api/rag/note",
+            "",
+            r#"{"title":"RAG APIテスト","content":"NINE-AgentのハイブリッドRAG検索は日本語バイグラムに対応します。","collection":"test-col"}"#,
+        )
+        .await;
+        assert!(
+            rag_note.starts_with("HTTP/1.1 200 OK"),
+            "rag_note={rag_note}"
+        );
+        let rag_q = http_get(addr, "/api/rag?q=%E6%97%A5%E6%9C%AC%E8%AA%9E%E3%83%90%E3%82%A4%E3%82%B0%E3%83%A9%E3%83%A0&collection=test-col").await;
+        assert!(
+            rag_q.starts_with("HTTP/1.1 200 OK") && rag_q.contains("RAG APIテスト"),
+            "rag_q={rag_q}"
+        );
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1794,6 +2081,9 @@ mod tests {
 
         assert!(http_get(addr, "/").await.starts_with("HTTP/1.1 307"));
         assert!(http_get(addr, "/m").await.starts_with("HTTP/1.1 200 OK"));
+        assert!(http_get(addr, "/markdown.js")
+            .await
+            .starts_with("HTTP/1.1 200 OK"));
         assert!(http_get(addr, "/health")
             .await
             .starts_with("HTTP/1.1 200 OK"));

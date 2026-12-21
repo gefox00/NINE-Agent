@@ -34,7 +34,7 @@ use nine_tools::{CheckpointStack, ToolContext, ToolRegistry};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
@@ -276,6 +276,7 @@ pub struct AgentRuntime {
     execution_mode: RwLock<ExecutionMode>,
     always_approved: RwLock<HashSet<String>>,
     pending_approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
+    interactive_approvals: AtomicBool,
     turn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     active_cancels: Mutex<HashMap<String, (String, CancellationToken)>>,
     resource_locks: ResourceLocks,
@@ -357,6 +358,7 @@ impl AgentRuntime {
             execution_mode: RwLock::new(exec_mode),
             always_approved: RwLock::new(HashSet::new()),
             pending_approvals: Mutex::new(HashMap::new()),
+            interactive_approvals: AtomicBool::new(false),
             turn_locks: Mutex::new(HashMap::new()),
             active_cancels: Mutex::new(HashMap::new()),
             resource_locks: ResourceLocks::default(),
@@ -853,13 +855,19 @@ impl AgentRuntime {
 
     // ---------- Approval & Cancellation Controls ----------
 
+    /// Enables waiting for interactive approvals even when no WebSocket subscriber is currently
+    /// connected (e.g., smartphone screen sleep while HTTP `/api/approvals` server is active).
+    pub fn set_interactive_approvals_enabled(&self, enabled: bool) {
+        self.interactive_approvals.store(enabled, Ordering::Relaxed);
+    }
+
     pub async fn pending_approvals_for(
         &self,
         session_id: Option<&str>,
     ) -> Vec<PendingApprovalInfo> {
         let now = Utc::now();
         let guard = self.pending_approvals.lock().await;
-        guard
+        let mut items: Vec<PendingApprovalInfo> = guard
             .values()
             .filter(|e| e.info.expires_at > now)
             .filter(|e| match session_id {
@@ -867,35 +875,86 @@ impl AgentRuntime {
                 None => true,
             })
             .map(|e| e.info.clone())
-            .collect()
+            .collect();
+        items.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.request_id.cmp(&b.request_id))
+        });
+        items
     }
 
     /// Single-use atomic approval resolution (prevents duplicate approvals).
     pub async fn resolve_approval(&self, request_id: &str, decision: ApprovalDecision) -> bool {
-        let entry = self.pending_approvals.lock().await.remove(request_id);
-        let Some(entry) = entry else {
-            return false;
-        };
-        let sid = entry.info.session_id.clone();
+        self.resolve_approval_with_source(request_id, decision, None)
+            .await
+            .is_some()
+    }
+
+    /// Single-use atomic approval resolution recording the resolving device/client source.
+    pub async fn resolve_approval_with_source(
+        &self,
+        request_id: &str,
+        decision: ApprovalDecision,
+        source: Option<&str>,
+    ) -> Option<PendingApprovalInfo> {
+        let entry = self.pending_approvals.lock().await.remove(request_id)?;
+        let info = entry.info.clone();
+        let sid = info.session_id.clone();
         let _ = entry.tx.send(decision);
+        let reason = source
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("Resolved by {s}"));
         self.emit(AgentEvent::ApprovalResolved {
             session_id: sid,
             request_id: request_id.to_string(),
             decision,
-            reason: None,
+            reason,
         });
-        true
+        Some(info)
+    }
+
+    /// Returns the sorted list of tool names marked "always approve" in this runtime session.
+    pub async fn always_approved_tools(&self) -> Vec<String> {
+        let mut tools: Vec<String> = self.always_approved.read().await.iter().cloned().collect();
+        tools.sort();
+        tools
+    }
+
+    /// Revokes an "always approved" tool grant (pass `"*"` to clear all grants).
+    pub async fn revoke_always_approved(&self, tool_name: &str) -> bool {
+        let removed = {
+            let mut guard = self.always_approved.write().await;
+            if tool_name == "*" {
+                let had = !guard.is_empty();
+                guard.clear();
+                had
+            } else {
+                guard.remove(tool_name)
+            }
+        };
+        if removed {
+            let sid = self.session_id().await;
+            self.emit(AgentEvent::Info {
+                session_id: sid,
+                message: if tool_name == "*" {
+                    "All always-approved tool grants revoked".into()
+                } else {
+                    format!("Revoked always-approved grant for `{tool_name}`")
+                },
+            });
+        }
+        removed
     }
 
     async fn deny_all_approvals_for_session(&self, sid: &str, reason: &str) {
         let to_deny: Vec<PendingApprovalEntry> = {
             let mut guard = self.pending_approvals.lock().await;
-            let keys: Vec<String> = guard
-                .iter()
-                .filter(|(_, v)| v.info.session_id == sid)
-                .map(|(k, _)| k.clone())
-                .collect();
-            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+            guard
+                .extract_if(|_, v| v.info.session_id == sid)
+                .map(|(_, v)| v)
+                .collect()
         };
         for entry in to_deny {
             let req_id = entry.info.request_id.clone();
@@ -963,8 +1022,11 @@ impl AgentRuntime {
             return ApprovalDecision::ApproveOnce;
         }
 
-        // If nobody is listening for events (e.g. headless mode without UI), deny unsafe action
-        if self.events.receiver_count() == 0 {
+        // If nobody is listening for events (e.g. headless mode without UI), deny unsafe action.
+        // When an interactive Web/Mobile UI server is attached, keep waiting so a sleeping phone
+        // can wake up and approve via HTTP `/api/approvals`.
+        if self.events.receiver_count() == 0 && !self.interactive_approvals.load(Ordering::Relaxed)
+        {
             return ApprovalDecision::Deny;
         }
 
@@ -2224,7 +2286,7 @@ mod tests {
                 .store
                 .turn_run_upsert(&nine_protocol::TurnRunRecord {
                     turn_id: "crashed_turn_1".into(),
-                    session_id: sid.clone(),
+                    session_id: sid,
                     state: TurnState::ExecutingTool,
                     user_input: "modify important file".into(),
                     executed_side_effects: vec!["write_file(WorkspaceFile)".into()],

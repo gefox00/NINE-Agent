@@ -5,16 +5,98 @@ let lastSeq = 0;
 let curAssistant = null;
 let curContent = null;
 let curReason = null;
-let pendingReqId = null;
 let authRequired = false;
 let currentDir = ".";
 let initialReplayed = false;
 let activeSessionId = null;
 let activeTurnId = null;
 let activeTurnState = "idle";
+let currentApprovalMode = "auto-edit";
 let sessionBusy = false;
 let speechRec = null;
+let toastTimer = null;
 const clientId = `mobile-${Math.random().toString(36).slice(2, 8)}`;
+
+// Cross-session global approval state
+const pendingApprovals = new Map(); // request_id -> enriched approval object
+const sessionTitles = new Map(); // session_id -> title
+const dismissedModalIds = new Set(); // request_ids user explicitly minimized
+const submittingApprovalIds = new Set(); // double-tap lock per request_id
+const seenApprovalIds = new Set(); // avoid re-buzzing already alerted requests
+let modalOpen = false;
+let modalReqId = null;
+let alwaysApprovedTools = [];
+const approvalHistory = []; // local recent resolution log (max 30)
+
+const apprPrefs = {
+  autoPopup: true,
+  vibrate: true,
+  sound: false,
+};
+
+function loadApprPrefs() {
+  try {
+    const raw = localStorage.getItem("nine_mobile_appr_prefs");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed.autoPopup === "boolean") apprPrefs.autoPopup = parsed.autoPopup;
+      if (typeof parsed.vibrate === "boolean") apprPrefs.vibrate = parsed.vibrate;
+      if (typeof parsed.sound === "boolean") apprPrefs.sound = parsed.sound;
+    }
+  } catch {}
+  const pPop = document.getElementById("mPrefAutoPopup");
+  const pVib = document.getElementById("mPrefVibrate");
+  const pSnd = document.getElementById("mPrefSound");
+  if (pPop) pPop.checked = apprPrefs.autoPopup;
+  if (pVib) pVib.checked = apprPrefs.vibrate;
+  if (pSnd) pSnd.checked = apprPrefs.sound;
+}
+
+function mSaveApprPrefs(playTestChime = false) {
+  const pPop = document.getElementById("mPrefAutoPopup");
+  const pVib = document.getElementById("mPrefVibrate");
+  const pSnd = document.getElementById("mPrefSound");
+  if (pPop) apprPrefs.autoPopup = pPop.checked;
+  if (pVib) apprPrefs.vibrate = pVib.checked;
+  if (pSnd) apprPrefs.sound = pSnd.checked;
+  try {
+    localStorage.setItem("nine_mobile_appr_prefs", JSON.stringify(apprPrefs));
+  } catch {}
+  if (playTestChime && apprPrefs.sound) {
+    playApprovalChime();
+  }
+  showToast("通知設定を保存しました", "ok");
+}
+
+function playApprovalChime() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const osc1 = ctx.createOscillator();
+    const gain1 = ctx.createGain();
+    osc1.type = "sine";
+    osc1.frequency.setValueAtTime(784, now);
+    osc1.frequency.setValueAtTime(1046.5, now + 0.11);
+    gain1.gain.setValueAtTime(0.08, now);
+    gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+    osc1.connect(gain1);
+    gain1.connect(ctx.destination);
+    osc1.start(now);
+    osc1.stop(now + 0.29);
+    setTimeout(() => { try { ctx.close(); } catch {} }, 400);
+  } catch {}
+}
+
+function alertNewApproval() {
+  if (apprPrefs.vibrate && typeof navigator.vibrate === "function") {
+    try { navigator.vibrate([120, 60, 120]); } catch {}
+  }
+  if (apprPrefs.sound) {
+    playApprovalChime();
+  }
+}
 
 function escHtml(s) {
   return String(s ?? "")
@@ -29,6 +111,17 @@ function escJsStr(s) {
   return String(s ?? "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 }
 
+function showToast(msg, kind = "") {
+  const el = document.getElementById("mToast");
+  if (!el) return;
+  el.textContent = msg;
+  el.className = `m-toast show ${kind}`.trim();
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.classList.remove("show");
+  }, 3200);
+}
+
 function isTurnActive(state) {
   return ["queued", "running", "waiting_for_approval", "executing_tool", "compacting", "cancelling"].includes(state);
 }
@@ -37,10 +130,16 @@ function mUpdateTurnState(state, detail) {
   activeTurnState = state || "idle";
   const pill = document.getElementById("mTurnState");
   if (pill) {
-    pill.textContent = detail ? `${activeTurnState}` : activeTurnState;
-    pill.className = isTurnActive(activeTurnState)
-      ? "m-pill ok"
-      : "m-pill";
+    pill.textContent = activeTurnState === "waiting_for_approval"
+      ? "承認待ち"
+      : (detail ? `${activeTurnState}` : activeTurnState);
+    if (activeTurnState === "waiting_for_approval") {
+      pill.className = "m-pill warn";
+    } else if (isTurnActive(activeTurnState)) {
+      pill.className = "m-pill ok";
+    } else {
+      pill.className = "m-pill";
+    }
   }
   const active = isTurnActive(activeTurnState);
   const sendBtn = document.getElementById("mSendBtn");
@@ -64,19 +163,695 @@ function mHidePersistBanner() {
   if (b) b.style.display = "none";
 }
 
-function mApplyPendingApprovals(pending) {
-  const sheet = document.getElementById("mApprovalSheet");
-  if (!Array.isArray(pending) || pending.length === 0) {
-    sheet.style.display = "none";
-    pendingReqId = null;
+// ---------- Approval Metadata & Smart Formatting ----------
+
+function riskMeta(risk) {
+  switch (String(risk || "").toLowerCase()) {
+    case "system_action":
+      return { label: "🔴 システム操作", cls: "bad" };
+    case "workspace_edit":
+      return { label: "🟡 ファイル変更", cls: "warn" };
+    case "read_only":
+      return { label: "🟢 読み取り", cls: "ok" };
+    default:
+      return { label: `⚠ ${risk || "不明"}`, cls: "warn" };
+  }
+}
+
+function sideEffectMeta(se) {
+  switch (String(se || "").toLowerCase()) {
+    case "process_exec": return "💻 コマンド実行";
+    case "desktop_input": return "🖱 PC画面・入力操作";
+    case "browser_state": return "🌐 ブラウザ操作";
+    case "workspace_file": return "📝 ファイル書込";
+    case "memory_write": return "🧠 記憶更新";
+    case "engine_config": return "⚡ エンジン設定";
+    case "external_mcp": return "🔌 外部MCP";
+    case "none": return "👁 副作用なし";
+    default: return se ? `⚙ ${se}` : "";
+  }
+}
+
+function toolDescriptionJa(toolName) {
+  const map = {
+    run_command: "PC上でシェル / PowerShell コマンドを実行します",
+    write_file: "ワークスペース内のファイルを新規作成または上書きします",
+    edit_file: "ワークスペース内のファイルを部分編集します",
+    apply_patch: "ワークスペース内のファイルへ差分パッチを適用します",
+    delete_file: "ワークスペース内のファイルを削除します",
+    pc_click: "Windows 画面上の指定座標をクリックします",
+    pc_double_click: "Windows 画面上の指定座標をダブルクリックします",
+    pc_move: "Windows のマウスカーソルを移動します",
+    pc_type: "アクティブウィンドウへキーボード文字入力を送信します",
+    pc_hotkey: "ショートカットキーを送信します",
+    pc_scroll: "画面をスクロールします",
+    pc_focus_window: "指定したウィンドウを前面へ切り替えます",
+    browser_navigate: "ブラウザで指定 URL を開きます",
+    browser_click: "ブラウザ上の要素をクリックします",
+    browser_type: "ブラウザ上の入力欄へテキストを入力します",
+    browser_eval: "ブラウザ上で JavaScript を実行します",
+    nine_core_switch_profile: "NINE-Core 推論エンジンの動作プロファイルを切り替えます",
+  };
+  return map[toolName] || "エージェントが外部ツールを実行しようとしています";
+}
+
+function parseArgsSafe(raw) {
+  if (!raw) return null;
+  if (typeof raw === "object") return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function renderSmartArgPreview(toolName, rawArgs) {
+  const parsed = parseArgsSafe(rawArgs);
+  if (!parsed || typeof parsed !== "object") {
+    const txt = String(rawArgs || "").trim();
+    if (!txt) return `<div class="m-appr-preview"><span class="m-muted">(引数なし)</span></div>`;
+    return `<div class="m-appr-preview">${escHtml(txt.slice(0, 1200))}</div>`;
+  }
+
+  // Shell command execution
+  if (parsed.command || parsed.cmd) {
+    const cmd = parsed.command || parsed.cmd;
+    const cwd = parsed.cwd || parsed.working_dir;
+    return `<div class="m-appr-preview">
+      <div class="m-appr-preview-label">実行コマンド${cwd ? ` (cwd: ${escHtml(cwd)})` : ""}</div>
+      <div class="m-appr-preview-cmd">$ ${escHtml(cmd)}</div>
+    </div>`;
+  }
+
+  // Patch / Diff / File Write
+  if (parsed.patch || parsed.diff) {
+    const body = String(parsed.patch || parsed.diff);
+    const path = parsed.path || parsed.file_path || "";
+    return `<div class="m-appr-preview">
+      ${path ? `<div class="m-appr-preview-label">対象ファイル: ${escHtml(path)}</div>` : ""}
+      <div>${renderDiffHtml(body.slice(0, 2400))}</div>
+    </div>`;
+  }
+  if ((parsed.path || parsed.file_path) && (parsed.content !== undefined || parsed.new_text !== undefined || parsed.replacement !== undefined)) {
+    const path = parsed.path || parsed.file_path;
+    const body = parsed.content ?? parsed.new_text ?? parsed.replacement ?? "";
+    return `<div class="m-appr-preview">
+      <div class="m-appr-preview-label">📄 ${escHtml(path)}</div>
+      <div>${escHtml(String(body).slice(0, 1400))}${String(body).length > 1400 ? "\n…(省略)" : ""}</div>
+    </div>`;
+  }
+
+  // PC Use / Browser / Generic key-value summary
+  const rows = Object.entries(parsed).slice(0, 8).map(([k, v]) => {
+    const val = typeof v === "string" ? v : JSON.stringify(v);
+    const clipped = val.length > 260 ? `${val.slice(0, 260)}…` : val;
+    return `<div><span class="m-muted">${escHtml(k)}:</span> ${escHtml(clipped)}</div>`;
+  }).join("");
+  return `<div class="m-appr-preview">${rows || '<span class="m-muted">(パラメータなし)</span>'}</div>`;
+}
+
+function normalizeApproval(raw) {
+  const nowMs = Date.now();
+  let remainingSecs = typeof raw.remaining_secs === "number" ? raw.remaining_secs : null;
+  let ttlSecs = typeof raw.ttl_secs === "number" && raw.ttl_secs > 0 ? raw.ttl_secs : 300;
+  if (remainingSecs === null && raw.expires_at) {
+    const expMs = Date.parse(raw.expires_at);
+    if (!Number.isNaN(expMs)) {
+      remainingSecs = Math.max(0, Math.round((expMs - nowMs) / 1000));
+    }
+  }
+  if (remainingSecs === null) remainingSecs = 300;
+  ttlSecs = Math.max(ttlSecs, remainingSecs, 1);
+  const localDeadlineMs = nowMs + remainingSecs * 1000;
+  const sid = raw.session_id || "";
+  return {
+    request_id: raw.request_id,
+    session_id: sid,
+    session_title: raw.session_title || sessionTitles.get(sid) || sid || "不明なセッション",
+    turn_id: raw.turn_id || "",
+    call_id: raw.call_id || "",
+    tool_name: raw.tool_name || "tool",
+    arguments: raw.arguments || "",
+    risk: raw.risk || "system_action",
+    side_effect: raw.side_effect || "",
+    reason: raw.reason || "",
+    created_at: raw.created_at || null,
+    expires_at: raw.expires_at || null,
+    ttl_secs: ttlSecs,
+    local_deadline_ms: localDeadlineMs,
+  };
+}
+
+function remainingSecondsFor(item) {
+  return Math.max(0, Math.ceil((item.local_deadline_ms - Date.now()) / 1000));
+}
+
+function formatCountdown(secs) {
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function orderedPendingApprovals() {
+  return Array.from(pendingApprovals.values());
+}
+
+function decisionLabelJa(decision) {
+  switch (decision) {
+    case "approve_once": return "1回許可";
+    case "approve_always_for_tool": return "常時許可";
+    case "deny": return "拒否";
+    default: return String(decision || "");
+  }
+}
+
+function formatSourceLabel(reason) {
+  if (!reason) return "";
+  if (reason.includes(clientId)) return "このスマホ";
+  if (reason.includes("mobile-")) return "別スマホ";
+  if (reason.includes("desktop-")) return "PC側";
+  if (reason.toLowerCase().includes("timed out")) return "期限切れ";
+  if (reason.toLowerCase().includes("cancelled")) return "ターン中断";
+  return reason;
+}
+
+function recordApprovalHistory(entry) {
+  approvalHistory.unshift({
+    time: new Date().toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+    ...entry,
+  });
+  if (approvalHistory.length > 30) approvalHistory.length = 30;
+  renderApprovalHistory();
+}
+
+function renderApprovalDetailsHtml(item, includeInlineActions = false) {
+  const rm = riskMeta(item.risk);
+  const seLabel = sideEffectMeta(item.side_effect);
+  const isOther = Boolean(item.session_id && activeSessionId && item.session_id !== activeSessionId);
+  const rem = remainingSecondsFor(item);
+  const pct = Math.max(0, Math.min(100, (rem / Math.max(1, item.ttl_secs)) * 100));
+  const ttlCls = rem <= 20 ? "urgent" : rem <= 60 ? "warn" : "";
+  const parsedRaw = parseArgsSafe(item.arguments);
+  const prettyRaw = parsedRaw ? JSON.stringify(parsedRaw, null, 2) : String(item.arguments || "(なし)");
+  const safeReqId = escJsStr(item.request_id);
+  const safeSid = escJsStr(item.session_id);
+  const busy = submittingApprovalIds.has(item.request_id);
+
+  let html = `
+    <div class="m-appr-card ${isOther ? "other-session" : ""}" data-req-id="${escHtml(item.request_id)}">
+      <div class="m-appr-badges">
+        <span class="m-pill ${rm.cls}">${escHtml(rm.label)}</span>
+        ${seLabel ? `<span class="m-pill accent">${escHtml(seLabel)}</span>` : ""}
+        ${isOther ? `<span class="m-pill warn">🖥 PC / 別セッション</span>` : `<span class="m-pill">現在のセッション</span>`}
+      </div>
+
+      <div class="m-appr-session-row">
+        <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+          <span class="m-muted">セッション:</span>
+          <b>${escHtml(item.session_title)}</b>
+          <span class="m-mono m-muted">(${escHtml(item.session_id)})</span>
+        </div>
+        ${isOther ? `<button class="m-btn xs sec" type="button" onclick="mJumpToApprovalSession('${safeSid}')">会話を見る</button>` : ""}
+      </div>
+
+      <div class="m-appr-tool-box">
+        <div class="m-appr-tool-name">⚙ ${escHtml(item.tool_name)}</div>
+        <div class="m-appr-tool-desc">${escHtml(toolDescriptionJa(item.tool_name))}</div>
+      </div>
+
+      ${renderSmartArgPreview(item.tool_name, item.arguments)}
+
+      <div class="m-appr-ttl-wrap">
+        <div class="m-appr-ttl-row">
+          <span>応答期限</span>
+          <span class="m-appr-ttl-text" data-ttl-req="${escHtml(item.request_id)}">残り ${formatCountdown(rem)}</span>
+        </div>
+        <div class="m-appr-ttl-track">
+          <div class="m-appr-ttl-fill ${ttlCls}" data-ttl-bar="${escHtml(item.request_id)}" style="width:${pct.toFixed(1)}%"></div>
+        </div>
+      </div>
+
+      <details class="m-appr-raw">
+        <summary>生パラメータ (JSON) をすべて表示</summary>
+        <pre>${escHtml(prettyRaw)}</pre>
+      </details>
+
+      ${item.reason ? `<div class="m-appr-reason">${escHtml(item.reason)}</div>` : ""}
+  `;
+
+  if (includeInlineActions) {
+    html += `
+      <div class="m-appr-primary-row" style="margin-top:4px;">
+        <button class="m-btn ok lg" type="button" ${busy ? "disabled" : ""} onclick="mApproveRequest('${safeReqId}', 'approve_once')">${busy ? "送信中..." : "✔ 1回だけ許可"}</button>
+        <button class="m-btn bad lg" type="button" ${busy ? "disabled" : ""} onclick="mApproveRequest('${safeReqId}', 'deny')">${busy ? "送信中..." : "✖ 拒否する"}</button>
+      </div>
+      <div class="m-appr-secondary-row">
+        <button class="m-btn sec-accent" type="button" ${busy ? "disabled" : ""} onclick="mApproveRequest('${safeReqId}', 'approve_always_for_tool')">★ このツールを常時許可</button>
+        <button class="m-btn sec sm" type="button" onclick="mInspectPcBeforeApprove()">📷 PC画面</button>
+      </div>
+    `;
+  }
+
+  html += `</div>`;
+  return html;
+}
+
+function renderPolicyUi() {
+  const mode = currentApprovalMode || "auto-edit";
+  const badge = document.getElementById("mPolicyBadge");
+  if (badge) {
+    badge.textContent = mode;
+    badge.className = mode === "suggest" ? "m-pill ok" : mode === "full-auto" ? "m-pill warn" : "m-pill accent";
+  }
+  const sel = document.getElementById("mModeSel");
+  if (sel) sel.value = mode;
+  document.querySelectorAll("#mPolicyGrid .m-policy-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.getAttribute("data-mode") === mode);
+  });
+  const hint = document.getElementById("mApprPolicyHint");
+  if (hint) {
+    if (mode === "suggest") {
+      hint.textContent = "現在: suggest（都度確認）— ファイル編集・コマンド・PC/ブラウザ操作の前にここへ承認要求が届きます。";
+    } else if (mode === "auto-edit") {
+      hint.textContent = "現在: auto-edit（編集自動）— シェルコマンド実行・PC操作・ブラウザ操作の前にここへ承認要求が届きます。";
+    } else {
+      hint.textContent = "現在: full-auto（自律実行）— 自動実行モードのため承認要求は発生しません。確認したい場合は suggest または auto-edit に切り替えてください。";
+    }
+  }
+}
+
+function renderAlwaysTools() {
+  const list = document.getElementById("mAlwaysToolsList");
+  const revokeAll = document.getElementById("mRevokeAllBtn");
+  if (!list) return;
+  if (!Array.isArray(alwaysApprovedTools) || alwaysApprovedTools.length === 0) {
+    if (revokeAll) revokeAll.style.display = "none";
+    list.innerHTML = `<div class="m-muted">常時許可に登録されたツールはありません。</div>`;
     return;
   }
-  const req = pending[0];
-  pendingReqId = req.request_id;
-  document.getElementById("mApprovalText").textContent =
-    `[${req.risk}${req.side_effect ? ` / ${req.side_effect}` : ""}] ${req.tool_name} ${(req.arguments || "").slice(0, 220)}`;
-  sheet.style.display = "block";
+  if (revokeAll) revokeAll.style.display = "inline-block";
+  list.innerHTML = alwaysApprovedTools.map((tool) => {
+    const safeTool = escJsStr(tool);
+    return `<div class="m-item">
+      <div class="m-row" style="justify-content:space-between;">
+        <b class="m-mono">★ ${escHtml(tool)}</b>
+        <button class="m-btn xs bad" type="button" onclick="mRevokeAlways('${safeTool}')">解除</button>
+      </div>
+    </div>`;
+  }).join("");
 }
+
+function renderApprovalHistory() {
+  const el = document.getElementById("mApprHistoryList");
+  if (!el) return;
+  if (approvalHistory.length === 0) {
+    el.innerHTML = `<div class="m-muted">まだ承認履歴はありません。</div>`;
+    return;
+  }
+  el.innerHTML = approvalHistory.map((h) => {
+    const icon = h.decision === "deny" ? "✖" : h.decision === "approve_always_for_tool" ? "★" : "✔";
+    const cls = h.decision === "deny" ? "bad" : "ok";
+    return `<div class="m-item">
+      <div class="m-row" style="justify-content:space-between;">
+        <b class="m-mono">${icon} ${escHtml(h.tool_name || h.request_id)}</b>
+        <span class="m-pill ${cls}">${escHtml(decisionLabelJa(h.decision))}</span>
+      </div>
+      <div class="m-muted" style="margin-top:3px;">${escHtml(h.time)}${h.source ? ` • ${escHtml(h.source)}` : ""}${h.session_title ? ` • ${escHtml(h.session_title)}` : ""}</div>
+    </div>`;
+  }).join("");
+}
+
+function renderApprovalsUI() {
+  const list = orderedPendingApprovals();
+  const count = list.length;
+
+  // Document title badge
+  document.title = count > 0 ? `(${count}) 承認待ち — NINE-Agent` : "NINE-Agent Mobile";
+
+  // Header approval button
+  const hdrBtn = document.getElementById("mApprHdrBtn");
+  const hdrTxt = document.getElementById("mApprHdrText");
+  if (hdrBtn && hdrTxt) {
+    if (count > 0) {
+      hdrBtn.className = "m-appr-pill pending";
+      hdrTxt.textContent = `承認 ${count}`;
+    } else {
+      hdrBtn.className = "m-appr-pill";
+      hdrTxt.textContent = currentApprovalMode === "suggest" ? "確認" : "0";
+    }
+  }
+
+  // Bottom tab badge
+  const tabBadge = document.getElementById("mApprTabBadge");
+  const tabBtn = document.getElementById("mTabApprovals");
+  if (tabBadge) {
+    tabBadge.style.display = count > 0 ? "inline-block" : "none";
+    tabBadge.textContent = String(count);
+  }
+  if (tabBtn) {
+    tabBtn.classList.toggle("has-pending", count > 0);
+  }
+
+  // Global sticky banner (visible on ALL tabs!)
+  const bar = document.getElementById("mGlobalApprBar");
+  if (bar) {
+    if (count > 0) {
+      const top = list[0];
+      const rem = formatCountdown(remainingSecondsFor(top));
+      const extra = count > 1 ? ` (+他${count - 1}件)` : "";
+      const isOther = top.session_id && activeSessionId && top.session_id !== activeSessionId;
+      document.getElementById("mGlobalApprTitle").textContent =
+        `承認待ち: ${top.tool_name}${extra}`;
+      document.getElementById("mGlobalApprMeta").textContent =
+        `${isOther ? "[PC/別セッション] " : ""}${top.session_title} • 残り ${rem}`;
+      bar.style.display = "flex";
+    } else {
+      bar.style.display = "none";
+    }
+  }
+
+  // Queue count badge in Approval Center tab
+  const qBadge = document.getElementById("mApprQueueBadge");
+  if (qBadge) {
+    qBadge.textContent = `${count}件`;
+    qBadge.className = count > 0 ? "m-pill warn" : "m-pill ok";
+  }
+
+  // Queue list in Approval Center tab
+  const qList = document.getElementById("mApprQueueList");
+  if (qList) {
+    if (count === 0) {
+      qList.innerHTML = `<div class="m-empty-appr">
+        <div class="m-empty-ico">✅</div>
+        <div class="m-empty-title">現在、承認待ちの操作はありません</div>
+        <div id="mApprPolicyHint" class="m-muted"></div>
+      </div>`;
+      renderPolicyUi();
+    } else {
+      qList.innerHTML = list.map((item) => renderApprovalDetailsHtml(item, true)).join("");
+    }
+  }
+
+  // Bottom-sheet modal
+  const modal = document.getElementById("mApprovalModal");
+  if (!modal) return;
+  if (count === 0) {
+    modalOpen = false;
+    modalReqId = null;
+    modal.style.display = "none";
+    return;
+  }
+
+  if (!modalReqId || !pendingApprovals.has(modalReqId)) {
+    modalReqId = list[0].request_id;
+  }
+
+  if (modalOpen) {
+    const idx = Math.max(0, list.findIndex((x) => x.request_id === modalReqId));
+    const cur = list[idx] || list[0];
+    modalReqId = cur.request_id;
+
+    const qNav = document.getElementById("mSheetQueueNav");
+    const qCnt = document.getElementById("mSheetQueueCount");
+    if (qNav && qCnt) {
+      qNav.style.display = count > 1 ? "inline-flex" : "none";
+      qCnt.textContent = `${idx + 1}/${count}`;
+    }
+
+    const sub = document.getElementById("mSheetSubtitle");
+    if (sub) {
+      const isOther = cur.session_id && activeSessionId && cur.session_id !== activeSessionId;
+      sub.textContent = isOther
+        ? `PC / 別セッション (${cur.session_title}) からの承認要求`
+        : `セッション「${cur.session_title}」からの承認要求`;
+    }
+
+    document.getElementById("mSheetBody").innerHTML = renderApprovalDetailsHtml(cur, false);
+    const busy = submittingApprovalIds.has(cur.request_id);
+    const bOk = document.getElementById("mModalBtnApprove");
+    const bDeny = document.getElementById("mModalBtnDeny");
+    const bAlw = document.getElementById("mModalBtnAlways");
+    if (bOk) { bOk.disabled = busy; bOk.textContent = busy ? "送信中..." : "✔ 1回だけ許可"; }
+    if (bDeny) { bDeny.disabled = busy; bDeny.textContent = busy ? "送信中..." : "✖ 拒否する"; }
+    if (bAlw) { bAlw.disabled = busy; }
+
+    modal.style.display = "flex";
+  } else {
+    modal.style.display = "none";
+  }
+}
+
+function updateApprovalCountdownsTick() {
+  if (pendingApprovals.size === 0) return;
+  let expiredAny = false;
+  for (const item of pendingApprovals.values()) {
+    const rem = remainingSecondsFor(item);
+    if (rem <= 0) expiredAny = true;
+    const pct = Math.max(0, Math.min(100, (rem / Math.max(1, item.ttl_secs)) * 100));
+    const cls = rem <= 20 ? "m-appr-ttl-fill urgent" : rem <= 60 ? "m-appr-ttl-fill warn" : "m-appr-ttl-fill";
+    document.querySelectorAll(`[data-ttl-req="${CSS.escape(item.request_id)}"]`).forEach((el) => {
+      el.textContent = `残り ${formatCountdown(rem)}`;
+    });
+    document.querySelectorAll(`[data-ttl-bar="${CSS.escape(item.request_id)}"]`).forEach((el) => {
+      el.style.width = `${pct.toFixed(1)}%`;
+      el.className = cls;
+    });
+  }
+  const list = orderedPendingApprovals();
+  if (list.length > 0) {
+    const top = list[0];
+    const isOther = top.session_id && activeSessionId && top.session_id !== activeSessionId;
+    const metaEl = document.getElementById("mGlobalApprMeta");
+    if (metaEl) {
+      metaEl.textContent = `${isOther ? "[PC/別セッション] " : ""}${top.session_title} • 残り ${formatCountdown(remainingSecondsFor(top))}`;
+    }
+  }
+  if (expiredAny && !authRequired) {
+    mSyncApprovals(false).catch(() => {});
+  }
+}
+
+function upsertPendingApproval(raw, fromLiveEvent = false) {
+  if (!raw || !raw.request_id) return;
+  const norm = normalizeApproval(raw);
+  const isNew = !seenApprovalIds.has(norm.request_id);
+  seenApprovalIds.add(norm.request_id);
+  pendingApprovals.set(norm.request_id, norm);
+
+  if (isNew) {
+    alertNewApproval();
+    if (apprPrefs.autoPopup && !dismissedModalIds.has(norm.request_id)) {
+      modalReqId = norm.request_id;
+      modalOpen = true;
+    } else if (fromLiveEvent) {
+      showToast(`⚠ 承認待ち: ${norm.tool_name}`, "warn");
+    }
+  }
+  renderApprovalsUI();
+}
+
+function syncPendingApprovalSnapshot(list) {
+  if (!Array.isArray(list)) return;
+  const serverIds = new Set();
+  let newlyArrived = null;
+
+  for (const raw of list) {
+    if (!raw || !raw.request_id) continue;
+    serverIds.add(raw.request_id);
+    const norm = normalizeApproval(raw);
+    if (!seenApprovalIds.has(norm.request_id)) {
+      seenApprovalIds.add(norm.request_id);
+      newlyArrived = norm;
+    }
+    pendingApprovals.set(norm.request_id, norm);
+  }
+
+  for (const id of Array.from(pendingApprovals.keys())) {
+    if (!serverIds.has(id)) {
+      pendingApprovals.delete(id);
+      dismissedModalIds.delete(id);
+      submittingApprovalIds.delete(id);
+    }
+  }
+
+  if (newlyArrived) {
+    alertNewApproval();
+    if (apprPrefs.autoPopup && !dismissedModalIds.has(newlyArrived.request_id)) {
+      modalReqId = newlyArrived.request_id;
+      modalOpen = true;
+    }
+  }
+  renderApprovalsUI();
+}
+
+function mHeaderApprovalTap() {
+  if (pendingApprovals.size > 0) {
+    mOpenApprovalModal();
+  } else {
+    mTab("approvals", document.getElementById("mTabApprovals"));
+  }
+}
+
+function mOpenApprovalModal(requestId = null) {
+  if (pendingApprovals.size === 0) {
+    mTab("approvals", document.getElementById("mTabApprovals"));
+    return;
+  }
+  if (requestId && pendingApprovals.has(requestId)) {
+    modalReqId = requestId;
+  } else if (!modalReqId || !pendingApprovals.has(modalReqId)) {
+    modalReqId = orderedPendingApprovals()[0].request_id;
+  }
+  dismissedModalIds.delete(modalReqId);
+  modalOpen = true;
+  renderApprovalsUI();
+}
+
+function mMinimizeApprovalModal() {
+  if (modalReqId) dismissedModalIds.add(modalReqId);
+  modalOpen = false;
+  renderApprovalsUI();
+}
+
+function mStepModalApproval(delta) {
+  const list = orderedPendingApprovals();
+  if (list.length <= 1) return;
+  const idx = Math.max(0, list.findIndex((x) => x.request_id === modalReqId));
+  const next = (idx + delta + list.length) % list.length;
+  modalReqId = list[next].request_id;
+  renderApprovalsUI();
+}
+
+function mInspectPcBeforeApprove() {
+  mMinimizeApprovalModal();
+  mTab("pc", document.getElementById("mTabPc"));
+  mCapturePc().catch(() => {});
+}
+
+async function mJumpToApprovalSession(sid) {
+  mMinimizeApprovalModal();
+  if (sid && sid !== activeSessionId) {
+    await mResumeSession(sid);
+  } else {
+    mTab("chat", document.getElementById("mTabChat"));
+  }
+}
+
+function mApproveActive(decision) {
+  if (!modalReqId) return;
+  mApproveRequest(modalReqId, decision);
+}
+
+async function mApproveRequest(requestId, decision) {
+  if (!requestId || submittingApprovalIds.has(requestId)) return;
+  const item = pendingApprovals.get(requestId);
+  submittingApprovalIds.add(requestId);
+  renderApprovalsUI();
+
+  try {
+    const resp = await mFetch(`/api/approvals/${encodeURIComponent(requestId)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision, client_id: clientId }),
+    });
+    const data = await resp.json().catch(() => ({}));
+
+    if (resp.ok && data.ok) {
+      pendingApprovals.delete(requestId);
+      dismissedModalIds.delete(requestId);
+      const toolLabel = (item && item.tool_name) || data.tool_name || "ツール";
+      recordApprovalHistory({
+        request_id: requestId,
+        tool_name: toolLabel,
+        session_title: item ? item.session_title : "",
+        decision,
+        source: "このスマホ",
+      });
+      showToast(
+        decision === "deny"
+          ? `✖ ${toolLabel} を拒否しました`
+          : `✔ ${toolLabel} を${decisionLabelJa(decision)}しました`,
+        decision === "deny" ? "bad" : "ok"
+      );
+      if (decision === "approve_always_for_tool") {
+        mSyncApprovals(false).catch(() => {});
+      }
+      // Advance modal to next queued approval automatically, or close if empty
+      const remaining = orderedPendingApprovals();
+      if (remaining.length > 0) {
+        modalReqId = remaining[0].request_id;
+      } else {
+        modalOpen = false;
+        modalReqId = null;
+      }
+    } else if (resp.status === 409) {
+      pendingApprovals.delete(requestId);
+      dismissedModalIds.delete(requestId);
+      showToast("すでに別端末で処理済み、または期限切れです", "warn");
+      await mSyncApprovals(false);
+    } else {
+      throw new Error(data.error || `HTTP ${resp.status}`);
+    }
+  } catch (err) {
+    // Fallback to WS if HTTP failed transiently while WS happens to be open
+    if (err.message !== "unauthorized" && ws && ws.readyState === 1) {
+      ws.send(JSON.stringify({
+        action: "approve",
+        request_id: requestId,
+        decision,
+        client_id: clientId,
+      }));
+      pendingApprovals.delete(requestId);
+      showToast("WebSocket 経由で承認を送信しました", "ok");
+    } else if (err.message !== "unauthorized") {
+      showToast(`送信失敗: ${err.message}（再試行してください）`, "bad");
+    }
+  } finally {
+    submittingApprovalIds.delete(requestId);
+    renderApprovalsUI();
+  }
+}
+
+async function mSyncApprovals(showFeedback = false) {
+  if (authRequired) return;
+  try {
+    const r = await mFetch("/api/approvals").then((x) => x.json());
+    if (r.approval_mode) {
+      currentApprovalMode = r.approval_mode;
+      renderPolicyUi();
+    }
+    if (Array.isArray(r.always_approved_tools)) {
+      alwaysApprovedTools = r.always_approved_tools;
+      renderAlwaysTools();
+    }
+    syncPendingApprovalSnapshot(r.approvals || []);
+    if (showFeedback) {
+      showToast(
+        (r.approvals || []).length > 0
+          ? `承認待ち ${r.approvals.length} 件を同期しました`
+          : "承認待ちはありません",
+        "ok"
+      );
+    }
+  } catch {}
+}
+
+async function mRevokeAlways(toolName) {
+  try {
+    const r = await mFetch(`/api/approvals/always/${encodeURIComponent(toolName)}`, {
+      method: "DELETE",
+    }).then((x) => x.json());
+    if (Array.isArray(r.always_approved_tools)) {
+      alwaysApprovedTools = r.always_approved_tools;
+      renderAlwaysTools();
+    }
+    showToast(toolName === "*" ? "常時許可をすべて解除しました" : `${toolName} の常時許可を解除しました`, "ok");
+  } catch (e) {
+    showToast(`解除失敗: ${e.message}`, "bad");
+  }
+}
+
+// ---------- Networking & Auth ----------
 
 async function mFetch(url, opts = {}) {
   const r = await fetch(url, { credentials: "same-origin", ...opts });
@@ -141,6 +916,8 @@ function connectWs() {
   ws.onopen = () => {
     wsBackoffMs = 1200;
     setWsDot(true);
+    // Always resync pending approvals immediately on reconnect (catches PC approvals during phone sleep)
+    mSyncApprovals(false).catch(() => {});
   };
   ws.onmessage = (e) => {
     try { handleEvent(JSON.parse(e.data)); } catch {}
@@ -155,6 +932,8 @@ function connectWs() {
   };
   ws.onerror = () => setWsDot(false);
 }
+
+// ---------- Chat Rendering ----------
 
 function renderDiffHtml(diff) {
   return String(diff || "").split("\n").map((l) => {
@@ -205,7 +984,7 @@ function renderMobileHistory(messages) {
   if (!Array.isArray(messages) || messages.length === 0) {
     const sys = document.createElement("div");
     sys.className = "m-sys";
-    sys.textContent = "NINE-Agent v0.2.0 モバイル UI 準備完了。";
+    sys.textContent = "NINE-Agent モバイル UI 準備完了。PC 側で発生した承認要求もリアルタイムで届きます。";
     log.appendChild(sys);
     return;
   }
@@ -260,6 +1039,8 @@ function closeImgModal() {
   document.getElementById("imgModal").style.display = "none";
 }
 
+// ---------- WebSocket Event Handling ----------
+
 function handleEvent(ev) {
   if (!ev || typeof ev !== "object") return;
 
@@ -271,7 +1052,7 @@ function handleEvent(ev) {
     if (ev.seq > lastSeq) lastSeq = ev.seq;
   }
 
-  // Global events
+  // Global events (ALWAYS processed regardless of activeSessionId!)
   if (ev.type === "telemetry_updated") {
     renderTel(ev.telemetry);
     return;
@@ -284,14 +1065,13 @@ function handleEvent(ev) {
     if (activeSessionId) {
       mReloadSnapshot(activeSessionId, true).catch(() => {});
     }
+    mSyncApprovals(false).catch(() => {});
     return;
   }
   if (ev.type === "session_updated") {
     mLoadSessions().catch(() => {});
     return;
   }
-
-  // Always show persistence failure alerts
   if (ev.type === "persistence_failed") {
     const sidTag = ev.session_id ? ` [${ev.session_id}]` : "";
     const msg = `⚠ 保存失敗${sidTag} (${ev.operation}): ${ev.message}`;
@@ -302,7 +1082,44 @@ function handleEvent(ev) {
     return;
   }
 
-  // Strict session isolation: never pollute the mobile session with PC session events
+  // CRITICAL: Handle approvals GLOBALLY across ALL sessions so PC-initiated approvals ALWAYS reach the phone!
+  if (ev.type === "approval_required") {
+    upsertPendingApproval(ev, true);
+    if (ev.session_id && activeSessionId && ev.session_id === activeSessionId) {
+      mUpdateTurnState("waiting_for_approval");
+    }
+    mLoadSessions().catch(() => {});
+    return;
+  }
+  if (ev.type === "approval_resolved") {
+    const prev = pendingApprovals.get(ev.request_id);
+    pendingApprovals.delete(ev.request_id);
+    dismissedModalIds.delete(ev.request_id);
+    submittingApprovalIds.delete(ev.request_id);
+    const srcLabel = formatSourceLabel(ev.reason);
+    const resolvedByMe = Boolean(ev.reason && ev.reason.includes(clientId));
+    if (prev && !resolvedByMe) {
+      recordApprovalHistory({
+        request_id: ev.request_id,
+        tool_name: prev.tool_name,
+        session_title: prev.session_title,
+        decision: ev.decision,
+        source: srcLabel || "他端末",
+      });
+      showToast(
+        `${srcLabel ? `${srcLabel}で` : ""}${decisionLabelJa(ev.decision)}: ${prev.tool_name}`,
+        ev.decision === "deny" ? "warn" : "ok"
+      );
+    }
+    renderApprovalsUI();
+    if (ev.decision === "approve_always_for_tool") {
+      mSyncApprovals(false).catch(() => {});
+    }
+    mLoadSessions().catch(() => {});
+    return;
+  }
+
+  // Strict chat-stream session isolation: don't mix another session's chat stream into viewed chat
   if (ev.session_id && activeSessionId && ev.session_id !== activeSessionId) {
     if (["turn_started", "turn_completed", "turn_cancelled", "turn_state_changed"].includes(ev.type)) {
       mLoadSessions().catch(() => {});
@@ -348,19 +1165,6 @@ function handleEvent(ev) {
       scrollChat();
       break;
     }
-    case "approval_required":
-      pendingReqId = ev.request_id;
-      document.getElementById("mApprovalText").textContent =
-        `[${ev.risk}${ev.side_effect ? ` / ${ev.side_effect}` : ""}] ${ev.tool_name} ${(ev.arguments || "").slice(0, 220)}`;
-      document.getElementById("mApprovalSheet").style.display = "block";
-      scrollChat();
-      break;
-    case "approval_resolved":
-      if (!pendingReqId || pendingReqId === ev.request_id) {
-        document.getElementById("mApprovalSheet").style.display = "none";
-        pendingReqId = null;
-      }
-      break;
     case "tool_call_completed": {
       const log = document.getElementById("mChatLog");
       const card = document.getElementById(`mtc-${ev.call_id}`) || document.createElement("div");
@@ -385,8 +1189,6 @@ function handleEvent(ev) {
       curAssistant = null;
       activeTurnId = null;
       mUpdateTurnState("completed");
-      document.getElementById("mApprovalSheet").style.display = "none";
-      pendingReqId = null;
       const t = ev.timings || {};
       const acc = t.draft_n > 0 ? ` | DFlash ${((t.draft_n_accepted / t.draft_n) * 100).toFixed(0)}%` : "";
       appendMsg("info", `完了 (${ev.steps}step | ${(t.predicted_per_second || 0).toFixed(1)} t/s | TTFT ${(t.ttft_ms || 0).toFixed(0)}ms${acc})`);
@@ -397,8 +1199,6 @@ function handleEvent(ev) {
       curAssistant = null;
       activeTurnId = null;
       mUpdateTurnState("cancelled");
-      document.getElementById("mApprovalSheet").style.display = "none";
-      pendingReqId = null;
       appendMsg("info", `⏹ 中断しました: ${ev.reason || "cancelled"}`);
       mRefreshState().catch(() => {});
       break;
@@ -410,12 +1210,12 @@ function handleEvent(ev) {
       curAssistant = null;
       activeTurnId = null;
       mUpdateTurnState("failed");
-      document.getElementById("mApprovalSheet").style.display = "none";
-      pendingReqId = null;
       appendMsg("err", ev.message);
       break;
   }
 }
+
+// ---------- User Actions ----------
 
 function mSend() {
   const inp = document.getElementById("mPrompt");
@@ -459,23 +1259,22 @@ function mQuick(text) {
 }
 
 function mQuickSwitch(text) {
-  const firstTab = document.querySelector(".m-tab");
-  mTab("chat", firstTab);
+  mTab("chat", document.getElementById("mTabChat"));
   mQuick(text);
-}
-
-function mApprove(decision) {
-  if (!pendingReqId || !ws || ws.readyState !== 1) return;
-  ws.send(JSON.stringify({ action: "approve", request_id: pendingReqId, decision }));
-  document.getElementById("mApprovalSheet").style.display = "none";
-  pendingReqId = null;
 }
 
 function mTab(name, btn) {
   document.querySelectorAll(".m-tab").forEach((b) => b.classList.remove("active"));
   document.querySelectorAll(".m-view").forEach((v) => v.classList.remove("active"));
   if (btn) btn.classList.add("active");
-  document.getElementById(`view-${name}`).classList.add("active");
+  const view = document.getElementById(`view-${name}`);
+  if (view) view.classList.add("active");
+  if (name === "approvals") {
+    mSyncApprovals(false).catch(() => {});
+    renderPolicyUi();
+    renderAlwaysTools();
+    renderApprovalHistory();
+  }
   if (name === "files") mLoadFiles(currentDir);
   if (name === "control") {
     mRefreshState();
@@ -563,6 +1362,7 @@ async function mLoadGitDiff() {
 async function mUndo() {
   const r = await mFetch("/api/undo", { method: "POST" }).then((x) => x.json());
   appendMsg(r.ok ? "info" : "err", r.message);
+  showToast(r.message, r.ok ? "ok" : "bad");
   mRefreshState();
 }
 
@@ -579,12 +1379,18 @@ async function mCompact() {
 }
 
 async function mChangeMode(mode) {
-  await mFetch("/api/mode", {
+  const r = await mFetch("/api/mode", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ mode }),
-  });
-  appendMsg("info", `承認モードを ${mode} に変更しました`);
+  }).then((x) => x.json());
+  if (r.approval_mode) {
+    currentApprovalMode = r.approval_mode;
+    renderPolicyUi();
+    renderApprovalsUI();
+    appendMsg("info", `承認モードを ${r.approval_mode} に変更しました`);
+    showToast(`承認モード: ${r.approval_mode}`, "ok");
+  }
 }
 
 async function mChangeExecMode(mode) {
@@ -667,10 +1473,15 @@ async function mLoadSessions() {
   const r = await mFetch("/api/sessions").then((x) => x.json());
   if (!activeSessionId && r.active) activeSessionId = r.active;
   const selected = activeSessionId || r.active;
+  for (const s of (r.sessions || [])) {
+    sessionTitles.set(s.id, s.title || s.id);
+  }
   document.getElementById("mSessList").innerHTML = (r.sessions || []).map((s) => {
     const active = s.id === selected;
     const safeId = escJsStr(s.id);
+    const hasAppr = Array.from(pendingApprovals.values()).some((a) => a.session_id === s.id);
     const flags = [
+      hasAppr ? "⚠承認待ち" : "",
       isTurnActive(s.turn_state) ? "⏳" : "",
       s.unsaved ? "⚠未保存" : "",
     ].filter(Boolean).join(" ");
@@ -687,6 +1498,7 @@ async function mReloadSnapshot(id, renderMessages) {
   const r = await mFetch(`/api/sessions/${encodeURIComponent(id)}`).then((x) => x.json());
   if (!r.ok) return false;
   activeSessionId = r.session_id;
+  if (r.title) sessionTitles.set(r.session_id, r.title);
   if (typeof r.latest_seq === "number" && r.latest_seq > lastSeq) {
     lastSeq = r.latest_seq;
   }
@@ -700,11 +1512,12 @@ async function mReloadSnapshot(id, renderMessages) {
   } else {
     mHidePersistBanner();
   }
-  mApplyPendingApprovals(r.pending_approvals || []);
   if (renderMessages) {
     initialReplayed = true;
     renderMobileHistory(r.messages || []);
   }
+  // Sync ALL approvals across sessions (not just current session!)
+  await mSyncApprovals(false);
   return true;
 }
 
@@ -715,7 +1528,7 @@ async function mResumeSession(id) {
     const ok = await mReloadSnapshot(id, true);
     if (ok) {
       await mLoadSessions();
-      mTab("chat", document.querySelector(".m-tab"));
+      mTab("chat", document.getElementById("mTabChat"));
     }
   } finally {
     sessionBusy = false;
@@ -747,11 +1560,11 @@ async function mClearSession() {
     initialReplayed = true;
     mUpdateTurnState("idle");
     mHidePersistBanner();
-    mApplyPendingApprovals([]);
     document.getElementById("mChatLog").innerHTML = "";
     appendMsg("info", `新しいセッションを開始しました (${r.session_id})`);
     mLoadSessions();
-    mTab("chat", document.querySelector(".m-tab"));
+    mTab("chat", document.getElementById("mTabChat"));
+    renderApprovalsUI();
   }
 }
 
@@ -814,6 +1627,11 @@ async function mRefreshState() {
   }
   const wsName = (st.workspace || "").split(/[\\/]/).filter(Boolean).pop() || st.workspace;
   if (!activeSessionId && st.session_id) activeSessionId = st.session_id;
+  if (Array.isArray(st.sessions)) {
+    for (const s of st.sessions) {
+      sessionTitles.set(s.id, s.title || s.id);
+    }
+  }
   if (typeof st.latest_seq === "number" && !initialReplayed) {
     lastSeq = Math.max(lastSeq, st.latest_seq);
   }
@@ -823,14 +1641,21 @@ async function mRefreshState() {
   if (mId) mId.textContent = st.session_id || "-";
   document.getElementById("mWsSub").textContent =
     `${wsName} • ${st.execution_mode || "auto"} • ${st.approval_mode} • ${st.tool_count} tools`;
-  if (st.approval_mode) document.getElementById("mModeSel").value = st.approval_mode;
+  if (st.approval_mode) {
+    currentApprovalMode = st.approval_mode;
+    renderPolicyUi();
+  }
   const execSel = document.getElementById("mExecModeSel");
   if (execSel && st.execution_mode) execSel.value = st.execution_mode;
   mUpdateTurnState(st.turn_state || "idle");
   if (st.unsaved) {
     mShowPersistBanner(`⚠ セッション ${st.session_id} に未保存変更があります`);
   }
-  mApplyPendingApprovals(st.pending_approvals || []);
+  if (Array.isArray(st.always_approved_tools)) {
+    alwaysApprovedTools = st.always_approved_tools;
+    renderAlwaysTools();
+  }
+  syncPendingApprovalSnapshot(st.all_pending_approvals || st.pending_approvals || []);
   renderTel(st.telemetry);
   document.getElementById("mCpList").innerHTML = (st.checkpoints || []).slice().reverse().map((c) =>
     `<div class="m-item m-mono">${escHtml(c.timestamp)} ${escHtml(c.summary)}</div>`
@@ -888,11 +1713,35 @@ promptEl.addEventListener("keydown", (e) => {
   }
 });
 
+// Immediately recover approvals & WS whenever smartphone wakes from lock/background
+function handlePhoneResume() {
+  if (authRequired) return;
+  if (!ws || ws.readyState !== 1) connectWs();
+  mSyncApprovals(false).catch(() => {});
+  mRefreshState().catch(() => {});
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") handlePhoneResume();
+});
+window.addEventListener("focus", handlePhoneResume);
+window.addEventListener("online", handlePhoneResume);
+
 async function bootMobile() {
+  loadApprPrefs();
   await mRefreshState();
   mLoadSessions().catch(() => {});
   connectWs();
 }
 
 bootMobile().catch(() => {});
-setInterval(() => { if (!authRequired) mRefreshState().catch(() => {}); }, 5000);
+setInterval(() => {
+  if (!authRequired && document.visibilityState === "visible") {
+    mSyncApprovals(false).catch(() => {});
+  }
+}, 2500);
+setInterval(() => {
+  if (!authRequired && document.visibilityState === "visible") {
+    mRefreshState().catch(() => {});
+  }
+}, 6000);
+setInterval(updateApprovalCountdownsTick, 1000);

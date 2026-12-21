@@ -17,12 +17,13 @@ use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use chrono::Local;
+use chrono::{Local, Utc};
 use futures_util::{SinkExt, StreamExt};
 use nine_agent_core::{AgentRuntime, ReplayResult};
 use nine_memory::MemoryCreate;
 use nine_protocol::{
-    AgentEvent, ApprovalDecision, ApprovalMode, EventEnvelope, ExecutionMode, TurnRequest,
+    AgentEvent, ApprovalDecision, ApprovalMode, EventEnvelope, ExecutionMode, PendingApprovalInfo,
+    TurnRequest,
 };
 use qrcode::render::{svg, unicode};
 use qrcode::QrCode;
@@ -179,6 +180,7 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
 }
 
 pub fn build_router_with_state(state: AppState) -> Router {
+    state.runtime.set_interactive_approvals_enabled(true);
     Router::new()
         .route("/", get(page_root))
         .route("/desktop", get(page_desktop))
@@ -246,6 +248,12 @@ pub fn build_router_with_state(state: AppState) -> Router {
         .route("/api/auth/logout", post(api_auth_logout))
         .route("/ws", get(ws_handler))
         .route("/api/state", get(api_state))
+        .route("/api/approvals", get(api_approvals_list))
+        .route("/api/approvals/{request_id}", post(api_approval_resolve))
+        .route(
+            "/api/approvals/always/{tool_name}",
+            delete(api_approval_revoke_always),
+        )
         .route("/api/mobile/info", get(api_mobile_info))
         .route("/api/tools", get(api_tools))
         .route("/api/mode", post(api_set_mode))
@@ -550,7 +558,7 @@ async fn ws_handler(
     Query(q): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     let initial_last_seq = q.get("last_seq").and_then(|s| s.parse::<u64>().ok());
     let initial_session = q.get("session_id").cloned();
     ws.on_upgrade(move |socket| handle_ws(socket, rt, initial_last_seq, initial_session))
@@ -577,6 +585,8 @@ enum ClientWsAction {
     Approve {
         request_id: String,
         decision: ApprovalDecision,
+        #[serde(default)]
+        client_id: Option<String>,
     },
     SetMode {
         mode: String,
@@ -860,8 +870,10 @@ async fn handle_ws(
                 Ok(ClientWsAction::Approve {
                     request_id,
                     decision,
+                    client_id,
                 }) => {
-                    rt.resolve_approval(&request_id, decision).await;
+                    rt.resolve_approval_with_source(&request_id, decision, client_id.as_deref())
+                        .await;
                 }
                 Ok(ClientWsAction::SetMode { mode }) => {
                     if let Some(m) = ApprovalMode::parse(&mode) {
@@ -927,11 +939,130 @@ async fn queue_resync_envelopes(
 
 // ---------- REST API Handlers ----------
 
+async fn enrich_approvals(rt: &AgentRuntime, items: Vec<PendingApprovalInfo>) -> Vec<Value> {
+    let summaries = rt.session_summaries().await;
+    let titles: HashMap<String, String> = summaries.into_iter().map(|s| (s.id, s.title)).collect();
+    let now = Utc::now();
+    items
+        .into_iter()
+        .map(|item| {
+            let session_title = titles
+                .get(&item.session_id)
+                .cloned()
+                .unwrap_or_else(|| item.session_id.clone());
+            let remaining_secs = (item.expires_at - now).num_seconds().max(0);
+            let ttl_secs = (item.expires_at - item.created_at).num_seconds().max(1);
+            json!({
+                "request_id": item.request_id,
+                "session_id": item.session_id,
+                "session_title": session_title,
+                "turn_id": item.turn_id,
+                "call_id": item.call_id,
+                "tool_name": item.tool_name,
+                "arguments": item.arguments,
+                "risk": item.risk,
+                "side_effect": item.side_effect,
+                "reason": item.reason,
+                "created_at": item.created_at,
+                "expires_at": item.expires_at,
+                "remaining_secs": remaining_secs,
+                "ttl_secs": ttl_secs,
+            })
+        })
+        .collect()
+}
+
+async fn api_approvals_list(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let rt = state.runtime;
+    let session_filter = q
+        .get("session_id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let pending = rt.pending_approvals_for(session_filter).await;
+    let enriched = enrich_approvals(&rt, pending).await;
+    let always = rt.always_approved_tools().await;
+    Json(json!({
+        "ok": true,
+        "approval_mode": rt.approval_mode().await.as_str(),
+        "server_time": Utc::now(),
+        "count": enriched.len(),
+        "approvals": enriched,
+        "always_approved_tools": always,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ResolveApprovalReq {
+    decision: ApprovalDecision,
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+async fn api_approval_resolve(
+    State(state): State<AppState>,
+    AxPath(request_id): AxPath<String>,
+    Json(req): Json<ResolveApprovalReq>,
+) -> impl IntoResponse {
+    let rt = state.runtime;
+    let source = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http-client");
+    match rt
+        .resolve_approval_with_source(&request_id, req.decision, Some(source))
+        .await
+    {
+        Some(info) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "request_id": info.request_id,
+                "session_id": info.session_id,
+                "tool_name": info.tool_name,
+                "decision": req.decision,
+                "resolved_by": source,
+            })),
+        ),
+        None => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "request_id": request_id,
+                "error": "Approval request is no longer pending (already resolved, cancelled, or expired)",
+            })),
+        ),
+    }
+}
+
+async fn api_approval_revoke_always(
+    State(state): State<AppState>,
+    AxPath(tool_name): AxPath<String>,
+) -> Json<Value> {
+    let rt = state.runtime;
+    let removed = rt.revoke_always_approved(&tool_name).await;
+    let always = rt.always_approved_tools().await;
+    Json(json!({
+        "ok": true,
+        "removed": removed,
+        "always_approved_tools": always,
+    }))
+}
+
 async fn api_state(
     State(state): State<AppState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
-    let rt = state.runtime.clone();
+    let mobile_enabled = state
+        .mobile_info
+        .as_ref()
+        .map(|m| m.enabled)
+        .unwrap_or(false);
+    let rt = state.runtime;
     let tel = rt.fetch_telemetry().await;
     let caps = rt.backend_capabilities().await;
     let sid = match q.get("session_id").filter(|s| !s.trim().is_empty()) {
@@ -965,6 +1096,8 @@ async fn api_state(
     };
     let mem_cnt = rt.tool_ctx.store.memory_count().unwrap_or(0);
     let budget = rt.budget_report_for(&sum.id).await;
+    let all_pending = enrich_approvals(&rt, rt.pending_approvals_for(None).await).await;
+    let always_approved = rt.always_approved_tools().await;
 
     Json(json!({
         "session_id": sum.id,
@@ -973,6 +1106,7 @@ async fn api_state(
         "unsaved": sum.unsaved,
         "summary_version": sum.summary_version,
         "latest_seq": rt.latest_event_seq(),
+        "server_time": Utc::now(),
         "sessions": rt.session_summaries().await,
         "workspace": rt.config.workspace.to_string_lossy(),
         "approval_mode": rt.approval_mode().await.as_str(),
@@ -982,12 +1116,14 @@ async fn api_state(
         "memory_count": mem_cnt,
         "checkpoints": rt.checkpoints(),
         "pending_approvals": pending,
+        "all_pending_approvals": all_pending,
+        "always_approved_tools": always_approved,
         "recovered_interrupted": rt.recovered_interrupted,
         "tool_count": rt.registry.names().len(),
         "api_base": rt.config.client.api_base,
         "model": rt.config.client.model,
         "capabilities": caps,
-        "mobile_enabled": state.mobile_info.as_ref().map(|m| m.enabled).unwrap_or(false),
+        "mobile_enabled": mobile_enabled,
         "telemetry": tel,
         "messages": msgs,
     }))
@@ -1012,7 +1148,7 @@ async fn api_mobile_info(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn api_tools(State(state): State<AppState>) -> Json<Value> {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     Json(json!({ "tools": rt.registry.definitions() }))
 }
 
@@ -1024,7 +1160,7 @@ async fn api_set_mode(
     State(state): State<AppState>,
     Json(req): Json<ModeReq>,
 ) -> impl IntoResponse {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     if let Some(m) = ApprovalMode::parse(&req.mode) {
         rt.set_approval_mode(m).await;
         (StatusCode::OK, Json(json!({ "approval_mode": m.as_str() })))
@@ -1040,7 +1176,7 @@ async fn api_set_exec_mode(
     State(state): State<AppState>,
     Json(req): Json<ModeReq>,
 ) -> impl IntoResponse {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     if let Some(m) = ExecutionMode::parse(&req.mode) {
         rt.set_execution_mode(m).await;
         (
@@ -1065,7 +1201,7 @@ async fn api_switch_profile(
     State(state): State<AppState>,
     Json(req): Json<ProfileReq>,
 ) -> impl IntoResponse {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     match rt.backend.switch_profile(&req.profile, req.ctx).await {
         Ok(v) => (StatusCode::OK, Json(v)),
         Err(e) => (
@@ -1076,7 +1212,7 @@ async fn api_switch_profile(
 }
 
 async fn api_undo(State(state): State<AppState>) -> Json<Value> {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     match rt.tool_ctx.checkpoints.undo_last() {
         Ok(Some(msg)) => Json(json!({ "ok": true, "message": msg })),
         Ok(None) => Json(json!({ "ok": false, "message": "No checkpoints to undo" })),
@@ -1094,7 +1230,7 @@ async fn api_compact(
     State(state): State<AppState>,
     body: Option<Json<SessionOptReq>>,
 ) -> Json<Value> {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     let sid = match body.and_then(|b| b.0.session_id) {
         Some(id) if !id.trim().is_empty() => id,
         _ => rt.session_id().await,
@@ -1106,13 +1242,13 @@ async fn api_compact(
 }
 
 async fn api_clear(State(state): State<AppState>) -> Json<Value> {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     let id = rt.new_session().await;
     Json(json!({ "ok": true, "session_id": id }))
 }
 
 async fn api_pc_screenshot(State(state): State<AppState>) -> Json<Value> {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     let Some(tool) = rt.registry.get("pc_screenshot") else {
         return Json(json!({ "ok": false, "error": "pc_screenshot tool unavailable" }));
     };
@@ -1139,7 +1275,7 @@ async fn api_pc_screenshot(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn api_pc_windows(State(state): State<AppState>) -> Json<Value> {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     let Some(tool) = rt.registry.get("pc_list_windows") else {
         return Json(json!({ "ok": false, "error": "pc_list_windows tool unavailable" }));
     };
@@ -1150,7 +1286,7 @@ async fn api_pc_windows(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn api_git_diff(State(state): State<AppState>) -> Json<Value> {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     let Some(tool) = rt.registry.get("git_diff") else {
         return Json(json!({ "ok": false, "error": "git_diff tool unavailable" }));
     };
@@ -1164,7 +1300,7 @@ async fn api_files(
     State(state): State<AppState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     let rel = q.get("path").map(|s| s.as_str()).unwrap_or(".");
     let dir = match rt.tool_ctx.resolve_path(rel, false) {
         Ok(d) => d,
@@ -1200,7 +1336,7 @@ async fn api_read_file(
     State(state): State<AppState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     let raw = q.get("path").map(|s| s.as_str()).unwrap_or("");
     match rt
         .tool_ctx
@@ -1219,7 +1355,7 @@ async fn api_archive_get(
     State(state): State<AppState>,
     AxPath(archive_id): AxPath<String>,
 ) -> impl IntoResponse {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     match rt.tool_ctx.store.get_archived_message(&archive_id) {
         Ok(Some(arch)) => (
             StatusCode::OK,
@@ -1247,7 +1383,7 @@ async fn api_memory_list(
     State(state): State<AppState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     let query = q.get("q").map(|s| s.as_str()).unwrap_or("");
     let res = if query.trim().is_empty() {
         rt.tool_ctx
@@ -1291,7 +1427,7 @@ async fn api_memory_create(
     State(state): State<AppState>,
     Json(req): Json<CreateMemoryReq>,
 ) -> impl IntoResponse {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     let scope = req
         .scope
         .as_deref()
@@ -1314,7 +1450,7 @@ async fn api_memory_delete(
     State(state): State<AppState>,
     AxPath(id): AxPath<i64>,
 ) -> impl IntoResponse {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     match rt.tool_ctx.store.memory_delete(id) {
         Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))),
         Err(e) => (
@@ -1333,7 +1469,7 @@ async fn api_memory_pin(
     AxPath(id): AxPath<i64>,
     Json(req): Json<PinReq>,
 ) -> impl IntoResponse {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     match rt.tool_ctx.store.memory_set_pinned(id, req.pinned) {
         Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))),
         Err(e) => (
@@ -1344,7 +1480,7 @@ async fn api_memory_pin(
 }
 
 async fn api_sessions(State(state): State<AppState>) -> Json<Value> {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     Json(json!({
         "active": rt.session_id().await,
         "sessions": rt.session_summaries().await,
@@ -1352,7 +1488,7 @@ async fn api_sessions(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn api_session_new(State(state): State<AppState>) -> Json<Value> {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     let id = rt.new_session().await;
     Json(json!({
         "ok": true,
@@ -1366,7 +1502,7 @@ async fn api_session_get(
     State(state): State<AppState>,
     AxPath(id): AxPath<String>,
 ) -> impl IntoResponse {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     match rt.get_session_snapshot(&id).await {
         Ok((sum, msgs, pending)) => (
             StatusCode::OK,
@@ -1393,7 +1529,7 @@ async fn api_session_switch(
     State(state): State<AppState>,
     AxPath(id): AxPath<String>,
 ) -> impl IntoResponse {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     match rt.switch_session(&id).await {
         Ok(()) => match rt.get_session_snapshot(&id).await {
             Ok((sum, msgs, pending)) => (
@@ -1425,7 +1561,7 @@ async fn api_session_delete(
     State(state): State<AppState>,
     AxPath(id): AxPath<String>,
 ) -> impl IntoResponse {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     match rt.delete_session(&id).await {
         Ok(()) => (
             StatusCode::OK,
@@ -1446,7 +1582,7 @@ async fn api_session_resume(
     State(state): State<AppState>,
     AxPath(id): AxPath<String>,
 ) -> impl IntoResponse {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     match rt.resume_session(&id).await {
         Ok(sum) => {
             let msgs = rt.messages_for(&sum.id).await;
@@ -1473,7 +1609,7 @@ async fn api_session_cancel(
     State(state): State<AppState>,
     AxPath(id): AxPath<String>,
 ) -> Json<Value> {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     let cancelled = rt.cancel_turn(&id, None).await;
     Json(json!({ "ok": true, "cancelled": cancelled, "session_id": id }))
 }
@@ -1482,7 +1618,7 @@ async fn api_session_compact(
     State(state): State<AppState>,
     AxPath(id): AxPath<String>,
 ) -> Json<Value> {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     match rt.compact_session(&id).await {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })),
         Err(e) => Json(json!({ "ok": false, "message": e.to_string() })),
@@ -1494,7 +1630,7 @@ async fn api_session_events(
     AxPath(id): AxPath<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     let since = q
         .get("since")
         .and_then(|s| s.parse::<u64>().ok())
@@ -1521,7 +1657,7 @@ async fn api_artifact(
     State(state): State<AppState>,
     AxPath(filename): AxPath<String>,
 ) -> impl IntoResponse {
-    let rt = state.runtime.clone();
+    let rt = state.runtime;
     let safe_name = std::path::Path::new(&filename)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -1832,6 +1968,184 @@ mod tests {
 
         let _ = ws_pc.close(None).await;
         let _ = ws_mob.close(None).await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_mobile_http_approval_cross_session_auth_and_ws_sync() {
+        use nine_core_client::MockTurnStep;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "nine_web_mob_appr_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = AgentConfig::for_workspace(tmp.clone());
+        cfg.approval_mode = ApprovalMode::Suggest;
+        cfg.execution_mode = ExecutionMode::AllTools;
+        let mock = MockInferenceBackend::new(vec![
+            MockTurnStep::tool_call(
+                "call_wf_1",
+                "write_file",
+                r#"{"path":"hello_mobile.txt","content":"approved from phone"}"#,
+            ),
+            MockTurnStep::text("file written after mobile approval"),
+        ]);
+        let rt = AgentRuntime::with_backend(cfg, Arc::new(mock)).unwrap();
+        let s_pc = rt.new_session().await;
+        let s_phone = rt.new_session().await;
+
+        let info = MobileAccessInfo::build("0.0.0.0", 9196, Some("mob-secret".into()));
+        let state = AppState {
+            runtime: rt.clone(),
+            web_token: Some("mob-secret".into()),
+            mobile_default_root: true,
+            mobile_info: Some(info),
+        };
+        let app = build_router_with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Verify mobile UI assets contain rebuilt approval sheet, global bar, and approval tab
+        let m_html = http_get(addr, "/m").await;
+        assert!(m_html.contains("mApprovalModal"));
+        assert!(m_html.contains("mGlobalApprBar"));
+        assert!(m_html.contains("view-approvals"));
+        let m_js = http_get(addr, "/mobile.js").await;
+        assert!(m_js.contains("/api/approvals"));
+
+        // Connect a desktop WS client to verify instant ApprovalResolved broadcast when phone approves
+        let (mut ws_pc, _) = connect_async(format!("ws://{addr}/ws?token=mob-secret"))
+            .await
+            .unwrap();
+
+        // Start a PC turn that requires approval in s_pc (different from s_phone!)
+        let rt_turn = rt.clone();
+        let s_pc_c = s_pc.clone();
+        let turn_handle = tokio::spawn(async move {
+            rt_turn
+                .run_turn_request(TurnRequest::new(&s_pc_c, "write hello_mobile.txt"))
+                .await
+                .unwrap()
+        });
+
+        // Wait briefly for ApprovalRequired to be registered
+        let mut req_id = None;
+        for _ in 0..40 {
+            let pending = rt.pending_approvals_for(None).await;
+            if let Some(first) = pending.first() {
+                req_id = Some(first.request_id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let req_id = req_id.expect("expected pending approval to be created");
+
+        // 1. Unauthenticated phone request MUST be rejected with 401
+        let unauth = http_get(addr, "/api/approvals").await;
+        assert!(unauth.starts_with("HTTP/1.1 401"), "unauth={unauth}");
+
+        // 2. Authenticated phone GET /api/approvals returns PC's pending approval across sessions
+        let list_resp = http_get_auth(addr, "/api/approvals", Some("mob-secret")).await;
+        assert!(list_resp.starts_with("HTTP/1.1 200 OK"), "list={list_resp}");
+        assert!(list_resp.contains(&req_id));
+        assert!(list_resp.contains(&s_pc));
+        assert!(list_resp.contains("write_file"));
+        assert!(list_resp.contains("remaining_secs"));
+
+        // 3. Even when phone queries /api/state?session_id={s_phone}, all_pending_approvals includes s_pc's approval!
+        let state_resp = http_get_auth(
+            addr,
+            &format!("/api/state?session_id={s_phone}"),
+            Some("mob-secret"),
+        )
+        .await;
+        assert!(state_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            state_resp.contains("all_pending_approvals") && state_resp.contains(&req_id),
+            "all_pending_approvals missing cross-session request: {state_resp}"
+        );
+
+        // 4. Smartphone resolves approval over HTTP POST /api/approvals/{request_id}
+        let resolve_resp = http_req(
+            addr,
+            "POST",
+            &format!("/api/approvals/{req_id}"),
+            "Authorization: Bearer mob-secret\r\n",
+            r#"{"decision":"approve_always_for_tool","client_id":"mobile-phone01"}"#,
+        )
+        .await;
+        assert!(
+            resolve_resp.starts_with("HTTP/1.1 200 OK"),
+            "resolve={resolve_resp}"
+        );
+        assert!(resolve_resp.contains("mobile-phone01"));
+
+        // 5. Duplicate approval tap returns 409 Conflict (idempotent single-use safety)
+        let dup_resp = http_req(
+            addr,
+            "POST",
+            &format!("/api/approvals/{req_id}"),
+            "Authorization: Bearer mob-secret\r\n",
+            r#"{"decision":"approve_once","client_id":"mobile-phone01"}"#,
+        )
+        .await;
+        assert!(dup_resp.starts_with("HTTP/1.1 409"), "dup={dup_resp}");
+
+        // 6. PC turn completes cleanly and desktop WS receives ApprovalResolved with mobile client_id!
+        let outcome = tokio::time::timeout(Duration::from_secs(5), turn_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.state, nine_protocol::TurnState::Completed);
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("hello_mobile.txt")).unwrap(),
+            "approved from phone"
+        );
+
+        let mut saw_mobile_resolved = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), ws_pc.next()).await {
+                Ok(Some(Ok(TungMsg::Text(txt)))) => {
+                    if txt.contains("approval_resolved")
+                        && txt.contains(&req_id)
+                        && txt.contains("mobile-phone01")
+                    {
+                        saw_mobile_resolved = true;
+                        break;
+                    }
+                }
+                Ok(Some(Ok(TungMsg::Ping(_)))) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            saw_mobile_resolved,
+            "Desktop WS did not receive ApprovalResolved broadcast from mobile!"
+        );
+
+        // 7. Verify always_approved_tools contains write_file and DELETE revokes it cleanly
+        let after_list = http_get_auth(addr, "/api/approvals", Some("mob-secret")).await;
+        assert!(after_list.contains("\"write_file\""));
+        let revoke_resp = http_req(
+            addr,
+            "DELETE",
+            "/api/approvals/always/write_file",
+            "Authorization: Bearer mob-secret\r\n",
+            "",
+        )
+        .await;
+        assert!(revoke_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(revoke_resp.contains("\"removed\":true"));
+        assert!(!revoke_resp.contains("\"write_file\""));
+
+        let _ = ws_pc.close(None).await;
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }

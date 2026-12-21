@@ -617,7 +617,7 @@ impl AgentTool for WebFetchTool {
         let status = resp.status();
         let body = resp.text().await?;
         // `regex` crate does not support backreferences, so strip each block type separately.
-        let mut no_script = body.clone();
+        let mut no_script = body;
         for tag in ["script", "style", "noscript"] {
             let re = regex::Regex::new(&format!(r"(?is)<{tag}[^>]*>.*?</{tag}>"))?;
             no_script = re.replace_all(&no_script, " ").into_owned();

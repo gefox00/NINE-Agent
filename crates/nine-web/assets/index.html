@@ -33,6 +33,7 @@
         <button class="btn sm sec" onclick="newSession()" title="新しいセッション">＋ 新規</button>
         <button class="btn sm sec" onclick="showLeft('sessions', document.querySelectorAll('.ptab')[1])" title="セッション一覧">🕘 セッション</button>
         <button class="btn sm sec" onclick="openMobileModal()" title="スマホ接続 QR / URL">📱 スマホ接続</button>
+        <button id="desktopApprPill" class="pill warn" type="button" style="display:none;cursor:pointer;" onclick="focusPendingApproval()" title="承認待ちの操作を確認">⚠ 承認待ち 0</button>
         <span id="wsPill" class="pill muted" title="WebSocket 接続状態">WS: 接続中</span>
         <span id="ncPill" class="pill muted">NINE-Core: 確認中...</span>
         <select id="execModeSel" onchange="changeExecMode(this.value)" title="実行モード（動的ツール選択）">
@@ -110,11 +111,17 @@
         <button class="btn xs sec" type="button" onclick="hidePersistBanner()">閉じる</button>
       </div>
       <div id="approvalBanner" class="appr-banner">
-        <div id="approvalText">ツール承認待ち</div>
-        <div class="row-sm">
-          <button class="btn sm ok" onclick="sendApproval('approve_once')">✔ 1回許可</button>
-          <button class="btn sm" onclick="sendApproval('approve_always_for_tool')">★ このツール常時許可</button>
-          <button class="btn sm bad" onclick="sendApproval('deny')">✖ 拒否</button>
+        <div class="appr-main">
+          <div id="approvalHeader" class="appr-hdr-row">
+            <span id="approvalText">ツール承認待ち</span>
+            <span id="approvalMeta" class="mono muted"></span>
+          </div>
+          <div id="approvalPreview" class="appr-preview" style="display:none;"></div>
+        </div>
+        <div class="row-sm appr-btns">
+          <button id="btnApprOnce" class="btn sm ok" onclick="sendApproval('approve_once')">✔ 1回許可</button>
+          <button id="btnApprAlways" class="btn sm" onclick="sendApproval('approve_always_for_tool')">★ 常時許可</button>
+          <button id="btnApprDeny" class="btn sm bad" onclick="sendApproval('deny')">✖ 拒否</button>
         </div>
       </div>
       <div id="chatLog" class="chat-log">

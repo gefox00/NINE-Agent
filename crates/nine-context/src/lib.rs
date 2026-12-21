@@ -867,7 +867,7 @@ pub fn deterministic_extract_summary(
 
                 // Completed vs Pending
                 if l.contains("完了") || lower.contains("completed") || lower.contains("done:") {
-                    new_incoming.completed_tasks.push(short.clone());
+                    new_incoming.completed_tasks.push(short);
                 } else if l.contains("残り")
                     || l.contains("TODO")
                     || l.contains("次に")
@@ -875,7 +875,7 @@ pub fn deterministic_extract_summary(
                     || lower.contains("next:")
                 {
                     new_incoming.pending_tasks.push(short.clone());
-                    new_incoming.next_actions.push(short.clone());
+                    new_incoming.next_actions.push(short);
                 }
 
                 // File paths mentioned in diffs / summaries

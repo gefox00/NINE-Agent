@@ -6,10 +6,10 @@
   <meta name="theme-color" content="#0c1426" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="NINE-Agent" />
+  <meta name="apple-mobile-web-app-title" content="Sept / NINE-Agent" />
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-  <title>NINE-Agent Mobile</title>
+  <title>Sept（セプト） / NINE-Agent Mobile</title>
   <link rel="stylesheet" href="/mobile.css" />
 </head>
 <body>
@@ -104,7 +104,7 @@
       <div class="m-hdr-left">
         <span class="m-logo">9A</span>
         <div class="m-hdr-titles">
-          <div class="m-brand">NINE-Agent</div>
+          <div class="m-brand">Sept / NINE-Agent</div>
           <div id="mWsSub" class="m-sub">接続中...</div>
         </div>
       </div>
@@ -443,6 +443,15 @@
           </div>
 
           <!-- Sessions -->
+          <div class="m-card">
+            <div class="m-card-head">
+              <span>🧩 スキル & 経験 (Sept)</span>
+              <button class="m-btn xs sec" type="button" onclick="mLoadSeptManagers()">更新</button>
+            </div>
+            <div id="mSkillList" class="m-list"></div>
+            <div id="mExpList" class="m-list" style="margin-top:8px;"></div>
+          </div>
+
           <div class="m-card">
             <div class="m-card-head">
               <span>🕘 セッション履歴</span>

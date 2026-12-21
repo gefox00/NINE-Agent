@@ -9,6 +9,8 @@
 //! - Explicit `session_id` on `Send` & `Cancel` (eliminating global `active_session_id` races)
 //! - Strictly read-only `GET /api/sessions/{id}`
 
+pub mod sept_routes;
+
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path as AxPath, Query, State};
@@ -193,7 +195,7 @@ pub fn build_router(runtime: Arc<AgentRuntime>) -> Router {
 
 pub fn build_router_with_state(state: AppState) -> Router {
     state.runtime.set_interactive_approvals_enabled(true);
-    Router::new()
+    let router = Router::new()
         .route("/", get(page_root))
         .route("/desktop", get(page_desktop))
         .route("/m", get(page_mobile))
@@ -331,7 +333,9 @@ pub fn build_router_with_state(state: AppState) -> Router {
         .route("/api/sessions/{id}/cancel", post(api_session_cancel))
         .route("/api/sessions/{id}/compact", post(api_session_compact))
         .route("/api/sessions/{id}/events", get(api_session_events))
-        .route("/api/artifacts/{filename}", get(api_artifact))
+        .route("/api/artifacts/{filename}", get(api_artifact));
+    let router = sept_routes::attach_sept_routes(router);
+    router
         .layer(from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state)
 }
@@ -1900,6 +1904,7 @@ async fn api_file_upload(
                     .workspace
                     .to_string_lossy()
                     .to_string(),
+                layer: "semantic".to_string(),
                 category: "learned_file".to_string(),
                 title: format!("学習済み: {safe_name}"),
                 content: format!(
@@ -2123,6 +2128,7 @@ async fn api_file_learn(
                 .workspace
                 .to_string_lossy()
                 .to_string(),
+            layer: "semantic".to_string(),
             category: "learned_file".to_string(),
             title: format!("学習済み: {title}"),
             content: format!(

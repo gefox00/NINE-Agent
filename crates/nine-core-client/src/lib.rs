@@ -169,6 +169,58 @@ impl InferencePolicy {
     }
 }
 
+/// Verified auxiliary inference capabilities reported by `GET /nine/capabilities`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CoreAuxCapabilities {
+    pub connected: bool,
+    pub vision_active: bool,
+    pub vision_mmproj_on_disk: bool,
+    pub embeddings_available: bool,
+    pub embeddings_model: Option<String>,
+    pub embeddings_dim: Option<usize>,
+    pub embeddings_device: Option<String>,
+    pub embeddings_multilingual: bool,
+    pub rerank_available: bool,
+    pub rerank_mode: String,
+    pub tokenize_exact_available: bool,
+    pub auxiliary_priority_policy: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbedResponse {
+    pub embeddings: Vec<Vec<f32>>,
+    pub model: String,
+    pub dim: usize,
+    pub backend: String,
+    pub device: String,
+    pub multilingual: bool,
+    pub latency_ms: f64,
+    pub cached_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RerankResultItem {
+    pub index: usize,
+    pub score: f32,
+    pub lexical_score: f32,
+    pub dense_score: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RerankResponse {
+    pub results: Vec<RerankResultItem>,
+    pub method: String,
+    pub cross_encoder_loaded: bool,
+    pub latency_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenizeResponse {
+    pub count: usize,
+    pub is_estimated: bool,
+    pub source: String,
+}
+
 #[derive(Clone)]
 pub struct LlmClient {
     http: Client,
@@ -651,6 +703,237 @@ impl LlmClient {
         }
         Ok(val)
     }
+
+    /// Queries NINE-Core's verified `/nine/capabilities` endpoint.
+    pub async fn fetch_core_capabilities(&self) -> CoreAuxCapabilities {
+        let base = self.config.nine_core_base.trim_end_matches('/');
+        let url = format!("{base}/nine/capabilities");
+        let Ok(resp) = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+        else {
+            return CoreAuxCapabilities::default();
+        };
+        if !resp.status().is_success() {
+            return CoreAuxCapabilities::default();
+        }
+        let Ok(v) = resp.json::<Value>().await else {
+            return CoreAuxCapabilities::default();
+        };
+        CoreAuxCapabilities {
+            connected: true,
+            vision_active: v
+                .pointer("/vision/supported_active")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            vision_mmproj_on_disk: v
+                .pointer("/vision/mmproj_available_on_disk")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            embeddings_available: v
+                .pointer("/embeddings/available")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            embeddings_model: v
+                .pointer("/embeddings/model")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            embeddings_dim: v
+                .pointer("/embeddings/dim")
+                .and_then(|x| x.as_u64())
+                .map(|n| n as usize),
+            embeddings_device: v
+                .pointer("/embeddings/info/device")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            embeddings_multilingual: v
+                .pointer("/embeddings/multilingual")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            rerank_available: v
+                .pointer("/rerank/available")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            rerank_mode: v
+                .pointer("/rerank/mode")
+                .and_then(|x| x.as_str())
+                .unwrap_or("none")
+                .to_string(),
+            tokenize_exact_available: v
+                .pointer("/tokenize/exact_available")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            auxiliary_priority_policy: v
+                .get("auxiliary_priority_policy")
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown")
+                .to_string(),
+        }
+    }
+
+    /// Calls `POST /nine/embeddings` on NINE-Core (OpenVINO NPU/CPU auxiliary worker).
+    pub async fn embed_texts(&self, texts: &[String]) -> Result<EmbedResponse> {
+        let base = self.config.nine_core_base.trim_end_matches('/');
+        let url = format!("{base}/nine/embeddings");
+        let resp = self
+            .http
+            .post(&url)
+            .json(&json!({ "input": texts, "use_cache": true }))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .with_context(|| format!("Failed to reach {url}"))?;
+        let status = resp.status();
+        let val = resp.json::<Value>().await?;
+        if !status.is_success() {
+            return Err(anyhow!("NINE-Core embeddings failed ({status}): {val}"));
+        }
+        let mut embeddings = Vec::new();
+        if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+            for item in arr {
+                let vec: Vec<f32> = item
+                    .get("embedding")
+                    .and_then(|e| e.as_array())
+                    .map(|nums| {
+                        nums.iter()
+                            .filter_map(|n| n.as_f64().map(|f| f as f32))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                embeddings.push(vec);
+            }
+        }
+        Ok(EmbedResponse {
+            embeddings,
+            model: val
+                .get("model")
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown")
+                .to_string(),
+            dim: val.get("dim").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+            backend: val
+                .get("backend")
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown")
+                .to_string(),
+            device: val
+                .get("device")
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown")
+                .to_string(),
+            multilingual: val
+                .get("multilingual")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            latency_ms: val
+                .get("latency_ms")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0),
+            cached_count: val
+                .get("cached_count")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0) as usize,
+        })
+    }
+
+    /// Calls `POST /nine/rerank` on NINE-Core.
+    pub async fn rerank_texts(
+        &self,
+        query: &str,
+        documents: &[String],
+        top_n: usize,
+    ) -> Result<RerankResponse> {
+        let base = self.config.nine_core_base.trim_end_matches('/');
+        let url = format!("{base}/nine/rerank");
+        let resp = self
+            .http
+            .post(&url)
+            .json(&json!({
+                "query": query,
+                "documents": documents,
+                "top_n": top_n,
+                "use_dense": true
+            }))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .with_context(|| format!("Failed to reach {url}"))?;
+        let status = resp.status();
+        let val = resp.json::<Value>().await?;
+        if !status.is_success() {
+            return Err(anyhow!("NINE-Core rerank failed ({status}): {val}"));
+        }
+        let results = val
+            .get("results")
+            .and_then(|r| r.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|it| RerankResultItem {
+                        index: it.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+                        score: it.get("score").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                        lexical_score: it
+                            .get("lexical_score")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(0.0) as f32,
+                        dense_score: it
+                            .get("dense_score")
+                            .and_then(|x| x.as_f64())
+                            .map(|f| f as f32),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(RerankResponse {
+            results,
+            method: val
+                .get("method")
+                .and_then(|x| x.as_str())
+                .unwrap_or("lexical_only")
+                .to_string(),
+            cross_encoder_loaded: val
+                .get("cross_encoder_loaded")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            latency_ms: val
+                .get("latency_ms")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0),
+        })
+    }
+
+    /// Calls `POST /nine/tokenize` on NINE-Core (exact when engine ready, else conservative estimate).
+    pub async fn tokenize_count(&self, text: &str) -> Result<TokenizeResponse> {
+        let base = self.config.nine_core_base.trim_end_matches('/');
+        let url = format!("{base}/nine/tokenize");
+        let resp = self
+            .http
+            .post(&url)
+            .json(&json!({ "text": text }))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .with_context(|| format!("Failed to reach {url}"))?;
+        let status = resp.status();
+        let val = resp.json::<Value>().await?;
+        if !status.is_success() {
+            return Err(anyhow!("NINE-Core tokenize failed ({status}): {val}"));
+        }
+        Ok(TokenizeResponse {
+            count: val.get("count").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+            is_estimated: val
+                .get("is_estimated")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true),
+            source: val
+                .get("source")
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown")
+                .to_string(),
+        })
+    }
 }
 
 /// Native Project NINE-Core backend implementation (falls back gracefully when management APIs are absent).
@@ -673,6 +956,7 @@ impl InferenceBackend for NineCoreBackend {
 
     async fn capabilities(&self) -> BackendCapabilities {
         let tel = self.client.fetch_nine_core_telemetry().await;
+        let aux = self.client.fetch_core_capabilities().await;
         if tel.connected {
             BackendCapabilities {
                 backend_name: "nine-core".to_string(),
@@ -682,6 +966,10 @@ impl InferenceBackend for NineCoreBackend {
                 supports_prefix_cache: true,
                 supports_profile_switching: true,
                 supports_telemetry: true,
+                supports_vision: aux.vision_active,
+                supports_embeddings: aux.embeddings_available,
+                supports_rerank: aux.rerank_available,
+                supports_tokenize: aux.tokenize_exact_available,
                 max_context_tokens: if tel.ctx > 0 {
                     tel.ctx as usize
                 } else {

@@ -2,14 +2,22 @@
 //! Safe Schema Migrations with Pre-Migration Backups, Session Store, Archived Raw Messages,
 //! Durable Checkpoints, Crash-Recovery Turn Runs, and Workspace Rules Loader.
 
+pub mod experience;
+pub mod knowledge;
 pub mod rag;
+pub use experience::{ExperienceInput, ExperienceRecord, RepeatedErrorCheck};
+pub use knowledge::{
+    wrap_untrusted_reference_xml, AttachmentRegistryRecord, EntityInput, KnowledgeDeleteReport,
+    KnowledgeDetail, KnowledgeMetadataUpdate, KnowledgeSearchOptions, RelationInput,
+};
 pub use rag::{
     RagCollectionStat, RagDocInput, RagDocument, RagIngestOutcome, RagSearchHit, RagStats,
 };
 
 use chrono::{DateTime, Utc};
 use nine_protocol::{
-    ChatMessage, FileCheckpoint, MemoryEntry, MemoryScope, SessionSummary, TurnRunRecord, TurnState,
+    ChatMessage, FileCheckpoint, MemoryEntry, MemoryLayer, MemoryScope, SessionSummary,
+    TurnRunRecord, TurnState,
 };
 use rusqlite::{params, Connection, ErrorCode};
 use std::path::{Path, PathBuf};
@@ -18,7 +26,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tracing::{debug, warn};
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 3;
+pub const CURRENT_SCHEMA_VERSION: i32 = 4;
 
 #[derive(Debug, Error)]
 pub enum MemoryError {
@@ -70,6 +78,7 @@ pub type MemoryResult<T> = std::result::Result<T, MemoryError>;
 #[derive(Debug, Clone)]
 pub struct MemoryCreate {
     pub scope: String,
+    pub layer: String,
     pub category: String,
     pub title: String,
     pub content: String,
@@ -88,9 +97,18 @@ impl MemoryCreate {
         title: impl Into<String>,
         content: impl Into<String>,
     ) -> Self {
+        let cat = category.into();
+        let default_layer = match cat.as_str() {
+            "procedure" | "skill" => MemoryLayer::Procedural,
+            "preference" => MemoryLayer::User,
+            "decision" | "codebase" => MemoryLayer::Project,
+            "error_fix" => MemoryLayer::Episodic,
+            _ => MemoryLayer::Semantic,
+        };
         Self {
             scope: scope.into(),
-            category: category.into(),
+            layer: default_layer.as_str().to_string(),
+            category: cat,
             title: title.into(),
             content: content.into(),
             tags: Vec::new(),
@@ -337,6 +355,10 @@ impl AgentStore {
         let conf = req.confidence.clamp(0.0, 1.0);
         let exp_s = req.expires_at.map(|d| d.to_rfc3339());
         let scope = normalize_scope(&req.scope);
+        let layer = MemoryLayer::parse(&req.layer)
+            .unwrap_or(MemoryLayer::Semantic)
+            .as_str()
+            .to_string();
         let norm_title = req.title.trim().to_lowercase();
 
         let inserted_or_updated = self.with_retry("memory_store", |conn| {
@@ -360,10 +382,11 @@ impl AgentStore {
                 if old_content.trim() == req.content.trim() {
                     tx.execute(
                         "UPDATE memories
-                         SET category = ?1, tags_json = ?2, importance = ?3, pinned = ?4,
-                             source = ?5, confidence = ?6, expires_at = ?7, updated_at = ?8
-                         WHERE id = ?9",
+                         SET layer = ?1, category = ?2, tags_json = ?3, importance = ?4, pinned = ?5,
+                             source = ?6, confidence = ?7, expires_at = ?8, updated_at = ?9
+                         WHERE id = ?10",
                         params![
+                            layer,
                             req.category,
                             tags_json,
                             imp,
@@ -377,7 +400,7 @@ impl AgentStore {
                     )?;
                     let entry = tx.query_row(
                         "SELECT id, scope, category, title, content, tags_json, importance, pinned,
-                                created_at, updated_at, source, confidence, last_accessed, superseded_by, expires_at
+                                created_at, updated_at, source, confidence, last_accessed, superseded_by, expires_at, layer
                          FROM memories WHERE id = ?1",
                         params![old_id],
                         row_to_memory,
@@ -387,11 +410,12 @@ impl AgentStore {
                 }
 
                 tx.execute(
-                    "INSERT INTO memories (scope, category, title, content, tags_json, importance, pinned,
+                    "INSERT INTO memories (scope, layer, category, title, content, tags_json, importance, pinned,
                                            created_at, updated_at, source, confidence, expires_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         scope,
+                        layer,
                         req.category,
                         req.title.trim(),
                         req.content,
@@ -415,11 +439,12 @@ impl AgentStore {
             }
 
             tx.execute(
-                "INSERT INTO memories (scope, category, title, content, tags_json, importance, pinned,
+                "INSERT INTO memories (scope, layer, category, title, content, tags_json, importance, pinned,
                                        created_at, updated_at, source, confidence, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     scope,
+                    layer,
                     req.category,
                     req.title.trim(),
                     req.content,
@@ -443,6 +468,7 @@ impl AgentStore {
             StoreOutcome::NewId(id) => MemoryEntry {
                 id,
                 scope,
+                layer,
                 category: req.category,
                 title: req.title.trim().to_string(),
                 content: req.content,
@@ -473,7 +499,7 @@ impl AgentStore {
             let tx = conn.transaction()?;
             let existing = tx.query_row(
                 "SELECT id, scope, category, title, content, tags_json, importance, pinned,
-                        created_at, updated_at, source, confidence, last_accessed, superseded_by, expires_at
+                        created_at, updated_at, source, confidence, last_accessed, superseded_by, expires_at, layer
                  FROM memories WHERE id = ?1",
                 params![id],
                 row_to_memory,
@@ -491,7 +517,7 @@ impl AgentStore {
             )?;
             let updated = tx.query_row(
                 "SELECT id, scope, category, title, content, tags_json, importance, pinned,
-                        created_at, updated_at, source, confidence, last_accessed, superseded_by, expires_at
+                        created_at, updated_at, source, confidence, last_accessed, superseded_by, expires_at, layer
                  FROM memories WHERE id = ?1",
                 params![id],
                 row_to_memory,
@@ -538,7 +564,7 @@ impl AgentStore {
                     let sql = "
                         SELECT m.id, m.scope, m.category, m.title, m.content, m.tags_json,
                                m.importance, m.pinned, m.created_at, m.updated_at,
-                               m.source, m.confidence, m.last_accessed, m.superseded_by, m.expires_at
+                               m.source, m.confidence, m.last_accessed, m.superseded_by, m.expires_at, m.layer
                         FROM memories_fts f
                         JOIN memories m ON m.id = f.rowid
                         WHERE memories_fts MATCH ?1
@@ -571,7 +597,7 @@ impl AgentStore {
                 let sql = "
                     SELECT id, scope, category, title, content, tags_json,
                            importance, pinned, created_at, updated_at,
-                           source, confidence, last_accessed, superseded_by, expires_at
+                           source, confidence, last_accessed, superseded_by, expires_at, layer
                     FROM memories
                     WHERE (?1 = '%%' OR title LIKE ?1 OR content LIKE ?1 OR tags_json LIKE ?1)
                       AND superseded_by IS NULL
@@ -610,7 +636,7 @@ impl AgentStore {
             let sql = "
                 SELECT id, scope, category, title, content, tags_json,
                        importance, pinned, created_at, updated_at,
-                       source, confidence, last_accessed, superseded_by, expires_at
+                       source, confidence, last_accessed, superseded_by, expires_at, layer
                 FROM memories
                 WHERE superseded_by IS NULL
                   AND (expires_at IS NULL OR expires_at > ?3)
@@ -636,7 +662,7 @@ impl AgentStore {
             let sql = "
                 SELECT id, scope, category, title, content, tags_json,
                        importance, pinned, created_at, updated_at,
-                       source, confidence, last_accessed, superseded_by, expires_at
+                       source, confidence, last_accessed, superseded_by, expires_at, layer
                 FROM memories
                 WHERE pinned = 1
                   AND superseded_by IS NULL
@@ -689,6 +715,78 @@ impl AgentStore {
         self.with_retry("memory_delete", |conn| {
             let n = conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
             Ok(n > 0)
+        })
+    }
+
+    pub fn memory_forget(&self, id: i64) -> MemoryResult<bool> {
+        self.memory_delete(id)
+    }
+
+    /// Detects potential conflicts & superseded history chains inside the memory store.
+    pub fn memory_conflicts(&self, scope: Option<&str>) -> MemoryResult<Vec<serde_json::Value>> {
+        let scope_owned = scope.map(normalize_scope);
+        self.with_retry("memory_conflicts", |conn| {
+            let mut conflicts = Vec::new();
+            // 1. Superseded entries (old -> new chain)
+            let mut sup_stmt = conn.prepare(
+                "SELECT old.id, old.scope, old.title, old.content, old.updated_at,
+                        new.id, new.content, new.updated_at, new.source
+                 FROM memories old
+                 JOIN memories new ON new.id = old.superseded_by
+                 WHERE (?1 IS NULL OR old.scope = ?1)
+                 ORDER BY new.updated_at DESC LIMIT 50",
+            )?;
+            let sup_rows = sup_stmt.query_map(params![scope_owned], |r| {
+                Ok(serde_json::json!({
+                    "kind": "superseded_chain",
+                    "scope": r.get::<_, String>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "old_id": r.get::<_, i64>(0)?,
+                    "old_excerpt": r.get::<_, String>(3)?.chars().take(160).collect::<String>(),
+                    "old_updated_at": r.get::<_, String>(4)?,
+                    "new_id": r.get::<_, i64>(5)?,
+                    "new_excerpt": r.get::<_, String>(6)?.chars().take(160).collect::<String>(),
+                    "new_updated_at": r.get::<_, String>(7)?,
+                    "new_source": r.get::<_, String>(8)?,
+                }))
+            })?;
+            for row in sup_rows {
+                conflicts.push(row?);
+            }
+
+            // 2. Active entries with matching title across different scopes (possible override ambiguity)
+            let mut amb_stmt = conn.prepare(
+                "SELECT a.id, a.scope, a.title, a.content, a.updated_at,
+                        b.id, b.scope, b.content, b.updated_at
+                 FROM memories a
+                 JOIN memories b ON lower(trim(a.title)) = lower(trim(b.title)) AND a.id < b.id
+                 WHERE a.superseded_by IS NULL AND b.superseded_by IS NULL
+                   AND a.content <> b.content
+                   AND (?1 IS NULL OR a.scope = ?1 OR b.scope = ?1)
+                 LIMIT 50",
+            )?;
+            let amb_rows = amb_stmt.query_map(params![scope_owned], |r| {
+                Ok(serde_json::json!({
+                    "kind": "active_content_divergence",
+                    "title": r.get::<_, String>(2)?,
+                    "entry_a": {
+                        "id": r.get::<_, i64>(0)?,
+                        "scope": r.get::<_, String>(1)?,
+                        "excerpt": r.get::<_, String>(3)?.chars().take(160).collect::<String>(),
+                        "updated_at": r.get::<_, String>(4)?,
+                    },
+                    "entry_b": {
+                        "id": r.get::<_, i64>(5)?,
+                        "scope": r.get::<_, String>(6)?,
+                        "excerpt": r.get::<_, String>(7)?.chars().take(160).collect::<String>(),
+                        "updated_at": r.get::<_, String>(8)?,
+                    }
+                }))
+            })?;
+            for row in amb_rows {
+                conflicts.push(row?);
+            }
+            Ok(conflicts)
         })
     }
 
@@ -1465,6 +1563,166 @@ fn migrate_schema(conn: &mut Connection, db_path: &Path) -> MemoryResult<()> {
         }
     }
 
+    // v4 additive columns & tables (Sept Knowledge & Skill Architecture v1.0)
+    let mem_v4_cols = [("layer", "TEXT NOT NULL DEFAULT 'semantic'")];
+    for (col, ddl) in mem_v4_cols {
+        let present =
+            table_has_column(&tx, "memories", col).map_err(|e| MemoryError::MigrationFailed {
+                from: cur_ver,
+                to: CURRENT_SCHEMA_VERSION,
+                message: e.to_string(),
+            })?;
+        if !present {
+            tx.execute(&format!("ALTER TABLE memories ADD COLUMN {col} {ddl}"), [])
+                .map_err(|e| MemoryError::MigrationFailed {
+                    from: cur_ver,
+                    to: CURRENT_SCHEMA_VERSION,
+                    message: e.to_string(),
+                })?;
+        }
+    }
+
+    let rag_doc_v4_cols = [
+        ("workspace", "TEXT NOT NULL DEFAULT ''"),
+        ("owner", "TEXT NOT NULL DEFAULT 'user'"),
+        ("visibility", "TEXT NOT NULL DEFAULT 'workspace'"),
+        ("summary", "TEXT NOT NULL DEFAULT ''"),
+        (
+            "trust_status",
+            "TEXT NOT NULL DEFAULT 'untrusted_reference'",
+        ),
+        ("expires_at", "TEXT"),
+        ("revision", "INTEGER NOT NULL DEFAULT 1"),
+        ("access_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_accessed_at", "TEXT"),
+        ("is_summary", "INTEGER NOT NULL DEFAULT 0"),
+    ];
+    for (col, ddl) in rag_doc_v4_cols {
+        let present = table_has_column(&tx, "rag_documents", col).map_err(|e| {
+            MemoryError::MigrationFailed {
+                from: cur_ver,
+                to: CURRENT_SCHEMA_VERSION,
+                message: e.to_string(),
+            }
+        })?;
+        if !present {
+            tx.execute(
+                &format!("ALTER TABLE rag_documents ADD COLUMN {col} {ddl}"),
+                [],
+            )
+            .map_err(|e| MemoryError::MigrationFailed {
+                from: cur_ver,
+                to: CURRENT_SCHEMA_VERSION,
+                message: e.to_string(),
+            })?;
+        }
+    }
+
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS rag_sources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_uri TEXT NOT NULL UNIQUE,
+            source_type TEXT NOT NULL DEFAULT 'note',
+            workspace TEXT NOT NULL DEFAULT '',
+            trust_status TEXT NOT NULL DEFAULT 'untrusted_reference',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS rag_revisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id INTEGER NOT NULL REFERENCES rag_documents(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL,
+            content_hash TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_rag_revisions_doc ON rag_revisions(doc_id, revision);
+
+        CREATE TABLE IF NOT EXISTS rag_entities (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id INTEGER NOT NULL REFERENCES rag_documents(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            entity_type TEXT NOT NULL DEFAULT 'symbol',
+            summary TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_rag_entities_doc ON rag_entities(doc_id);
+        CREATE INDEX IF NOT EXISTS idx_rag_entities_name ON rag_entities(name);
+
+        CREATE TABLE IF NOT EXISTS rag_relations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id INTEGER NOT NULL REFERENCES rag_documents(id) ON DELETE CASCADE,
+            from_entity TEXT NOT NULL,
+            relation_type TEXT NOT NULL,
+            to_entity TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_rag_relations_doc ON rag_relations(doc_id);
+
+        CREATE TABLE IF NOT EXISTS rag_chunk_embeddings (
+            chunk_id INTEGER NOT NULL REFERENCES rag_chunks(id) ON DELETE CASCADE,
+            model TEXT NOT NULL,
+            dim INTEGER NOT NULL,
+            embedding_blob BLOB NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (chunk_id, model)
+        );
+
+        CREATE TABLE IF NOT EXISTS experiences (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            workspace TEXT NOT NULL DEFAULT '',
+            task TEXT NOT NULL,
+            goal TEXT NOT NULL,
+            initial_state TEXT NOT NULL DEFAULT '',
+            constraints_text TEXT NOT NULL DEFAULT '',
+            selected_tools_json TEXT NOT NULL DEFAULT '[]',
+            applied_method TEXT NOT NULL DEFAULT '',
+            error_text TEXT NOT NULL DEFAULT '',
+            error_signature TEXT NOT NULL DEFAULT '',
+            root_cause TEXT NOT NULL DEFAULT '',
+            fix_text TEXT NOT NULL DEFAULT '',
+            verification TEXT NOT NULL DEFAULT '',
+            result_text TEXT NOT NULL DEFAULT '',
+            execution_time_ms INTEGER NOT NULL DEFAULT 0,
+            token_usage INTEGER NOT NULL DEFAULT 0,
+            user_feedback TEXT NOT NULL DEFAULT '',
+            reusability REAL NOT NULL DEFAULT 0.5,
+            status TEXT NOT NULL DEFAULT 'proposed',
+            repeat_count INTEGER NOT NULL DEFAULT 1,
+            embedding_blob BLOB,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_experiences_ws_status ON experiences(workspace, status);
+        CREATE INDEX IF NOT EXISTS idx_experiences_err_sig ON experiences(workspace, error_signature);
+
+        CREATE TABLE IF NOT EXISTS attachments_registry (
+            attachment_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL DEFAULT '',
+            workspace TEXT NOT NULL DEFAULT '',
+            filename TEXT NOT NULL,
+            stored_name TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            mime_type TEXT NOT NULL DEFAULT '',
+            detected_signature TEXT NOT NULL DEFAULT '',
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            version INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'ready',
+            analysis_summary TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            expires_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_attachments_sha ON attachments_registry(workspace, sha256);
+        ",
+    )
+    .map_err(|e| MemoryError::MigrationFailed {
+        from: cur_ver,
+        to: CURRENT_SCHEMA_VERSION,
+        message: e.to_string(),
+    })?;
+
     tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
         .map_err(|e| MemoryError::MigrationFailed {
             from: cur_ver,
@@ -1502,10 +1760,15 @@ fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEntry> {
         .get::<_, Option<String>>(14)?
         .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
         .map(|d| d.with_timezone(&Utc));
+    let layer: String = row
+        .get::<_, Option<String>>(15)
+        .unwrap_or(None)
+        .unwrap_or_else(|| "semantic".to_string());
 
     Ok(MemoryEntry {
         id: row.get(0)?,
         scope: row.get(1)?,
+        layer,
         category: row.get(2)?,
         title: row.get(3)?,
         content: row.get(4)?,

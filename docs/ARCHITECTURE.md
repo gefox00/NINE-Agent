@@ -1,4 +1,4 @@
-# Project NINE-Agent Architecture (v0.2.0 / `feat/v0.3.0-integration`)
+# Project NINE-Agent Architecture (Sept v1.0 / `feat/v0.3.0-integration`)
 
 ## 1. Design Philosophy
 
@@ -44,10 +44,9 @@ Core architectural invariants enforced across the workspace:
            ▼                          ▼     ▼                        ▼
    ┌───────────────┐        ┌──────────────┐ ┌────────────────┐ ┌─────────────────┐
    │  nine-tools   │        │ nine-context │ │nine-core-client│ │   nine-memory   │
-   │ 53 Rust Tools │        │ Budget 60/75 │ │ InferenceBackend│ │ SQLite WAL+FTS5 │
-   │ Dynamic Mode  │        │  /90% Policy │ │ NineCoreBackend│ │ Schema v1->v2->v3│
-   │ Blender/RAG/FI│        │ Structured   │ │ Multimodal Img │ │ Pre-Mig Backup  │
-   │ Checkpoints   │        │  Summary     │ │ Policy Cooldown│ │ RAG/Archives    │
+   │ 83 Rust Tools │        │ Budget 60/75 │ │ InferenceBackend│ │ SQLite WAL+FTS5 │
+   │ Analyzers/Skil│        │  /90% Policy │ │ Embed/Rerank/Tok│ │ Schema v1->v4   │
+   │ Eval/Blender  │        │ Dyn Alloc %  │ │ Policy Cooldown │ │ RRF/Exp/Sources │
    └───────┬───────┘        └──────┬───────┘ └───────┬────────┘ └────────┬────────┘
            └───────────────────────┴────────┬────────┴───────────────────┘
                                             ▼
@@ -64,12 +63,12 @@ Core architectural invariants enforced across the workspace:
 | Crate | Purpose |
 |---|---|
 | `nine-protocol` | Pure data contracts: `TurnRequest`, `TurnState`, `ExecutionMode`, `ToolCategory`, `SideEffectClass`, `EventEnvelope`, `AgentEvent`, `PendingApprovalInfo`, `MemoryScope`, `MemoryEntry`, `TurnRunRecord`, `BackendCapabilities`, `TokenBudgetReport`, `NineError`. |
-| `nine-memory` | SQLite WAL persistence (`AgentStore`), `PRAGMA busy_timeout = 5000`, exponential retry on `SQLITE_BUSY`/`LOCKED`, pre-migration backups (`schema v1 -> v2 -> v3`), `memories` + FTS5 + Japanese LIKE fallback, Hybrid RAG (`rag_documents`, `rag_chunks`, `rag_chunks_fts` in `rag.rs`), `sessions`, `archived_messages`, `turn_runs`, `checkpoints`, and `integrity_check()`. |
-| `nine-context` | `ContextManager`, `StructuredSummary` (versioned, tracking spec revisions & rejected alternatives), atomic `tool_calls` grouping, CJK-aware conservative token estimator, 60%/75%/90% budget evaluator, large tool output archiving, non-recursive LLM summarization with deterministic fallback. |
-| `nine-core-client` | `InferenceBackend` trait (`NineCoreBackend`, `OpenAICompatibleBackend`, `MockInferenceBackend`), cancellation-aware SSE streaming, model-preserving NINE-Core profile switching, `InferencePolicy` (cooldown & hysteresis), XML tool-call fallback parser. |
-| `nine-tools` | 53 built-in Rust tools across 11 categories (including 7 MIT clean-room Blender 3D Maker tools in `blender_tools.rs`, 6 Hybrid RAG/Web Research tools in `rag_tools.rs`, and `analyze_file`/`learn_file` in `file_intel.rs`), `ToolRegistry` with deterministic `BTreeMap` ordering, `Arc`-cached schema subsets, `ExecutionMode` dynamic selection, durable `CheckpointStack`, Win32 PC-Use (safe null-checked GDI/Clipboard), pure-Rust CDP browser driver, and MCP stdio manager. |
-| `nine-agent-core` | `AgentRuntime` orchestration: per-session turn locks, independent `ResourceLocks` (`workspace_fs`, `desktop`, `browser`), `EventHub` sequenced broadcast + 2048-event replay ring, `CancellationToken` lifecycle + `cancel_all_turns()`, crash recovery (`Interrupted`), session-bound single-use TTL approvals (`interactive_approvals`), `/rag` command & budget-capped RAG prompt injection. |
-| `nine-web` | Axum Desktop Web IDE (`127.0.0.1:9195`) and Smartphone PWA (`0.0.0.0:9196`), constant-time token/cookie auth + QR code, offline XSS-safe GFM `markdown.js`, collapsible `<details>` tool logs, cross-device `/api/approvals`, `/api/rag/*` (+ `/export`), `/api/files/*`, multi-format `/api/artifacts/{filename}`, auth-protected kill switch (`/api/system/{cancel-all,shutdown}`) with graceful Axum shutdown, fluid responsive CSS, `DeltaCoalescer`, `RecvError::Lagged` replay / `ResyncRequired`, 20s WS ping heartbeat, strictly read-only `GET /api/sessions/{id}`. |
+| `nine-memory` | SQLite WAL persistence (`AgentStore`), schema v1→v4 migrations with `.bak_v*` backups, `memories` (`MemoryLayer`, `memory_update`, `memory_forget`, `memory_conflicts`), Hybrid RRF RAG (`knowledge.rs`: `rag_sources`, `rag_revisions`, `rag_entities`, `rag_relations`, `rag_chunk_embeddings`, cascading delete, `<untrusted_reference>` wrapping), `experiences` (`experience.rs`), `attachments_registry`, `sessions`, `archived_messages`, `turn_runs`, `checkpoints`. |
+| `nine-context` | `ContextManager`, `StructuredSummary`, atomic `tool_calls` grouping, CJK-aware conservative token estimator, 60%/75%/90% budget evaluator, dynamic `BudgetAllocation` (10/25/15/20/10/10/10% defaults), large tool output archiving, non-recursive LLM summarization with deterministic fallback. |
+| `nine-core-client` | `InferenceBackend` trait, cancellation-aware SSE streaming, model-preserving NINE-Core profile switching, `InferencePolicy`, auxiliary endpoints (`fetch_core_capabilities`, `embed_texts`, `rerank_texts`, `tokenize_count`). |
+| `nine-tools` | 83 built-in Rust tools across 11 categories (`analyzers.rs`, `skills.rs`, `evaluation.rs`, `sept_tools.rs`, `blender_tools.rs`, `rag_tools.rs`, `file_intel.rs`, FS/Git/Shell/PC-Use/CDP Browser/MCP), `ToolRegistry` with deterministic `BTreeMap` ordering & `Arc` schema cache. |
+| `nine-agent-core` | `AgentRuntime` orchestration + `SeptProfile` (`sept.rs`: display/behavior profile, immutable approval precedence), per-session locks, `ResourceLocks`, `EventHub`, `CancellationToken`, crash recovery, TTL approvals, progressive-disclosure skill/experience/knowledge prompt injection, `/sept` `/skills` `/exp` `/kb` `/attach` slash commands. |
+| `nine-web` | Axum Desktop Web IDE (`127.0.0.1:9195`) and Smartphone PWA (`0.0.0.0:9196`), `sept_routes.rs` (streaming 4 MiB chunked uploads, `/api/sept`, `/api/capabilities`, `/api/knowledge*`, `/api/memory/conflicts`, `/api/skills*`, `/api/experiences*`), offline GFM `markdown.js`, collapsible `<details>` tool logs, cross-device approvals, kill switch, WS coalescer + replay. |
 | `nine-tui` | Ratatui terminal UI with RAII `TerminalGuard`, `TryRecvError::Lagged` recovery, seq deduplication, `Ctrl+X` turn cancellation, `Shift+Enter` / `Ctrl+J` multiline input, and `AtomicBool`-guarded background telemetry polling. |
 | `nine-cli` | Clap CLI (`tui`, `web`, `mobile`, `run`, `doctor`), redacted daily-rotating JSON tracing logs, and expanded `doctor` health checks (backend, SQLite integrity, MCP, disk space, interrupted runs, recent errors). |
 

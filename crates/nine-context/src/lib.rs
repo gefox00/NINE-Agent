@@ -219,6 +219,74 @@ fn merge_unique(target: &mut Vec<String>, incoming: Vec<String>, cap: usize) {
     }
 }
 
+/// Configurable Sept context allocation ratios (initial defaults per Mission §15, dynamically reallocatable).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetAllocation {
+    pub system_identity_pct: f64,
+    pub conversation_pct: f64,
+    pub working_state_pct: f64,
+    pub knowledge_pct: f64,
+    pub skills_pct: f64,
+    pub tool_results_pct: f64,
+    pub generation_reserve_pct: f64,
+}
+
+impl Default for BudgetAllocation {
+    fn default() -> Self {
+        Self {
+            system_identity_pct: 0.10,
+            conversation_pct: 0.25,
+            working_state_pct: 0.15,
+            knowledge_pct: 0.20,
+            skills_pct: 0.10,
+            tool_results_pct: 0.10,
+            generation_reserve_pct: 0.10,
+        }
+    }
+}
+
+impl BudgetAllocation {
+    /// Computes concrete token caps for a given context limit while dynamically reallocating
+    /// unused slack toward knowledge/conversation when a task has zero loaded skills.
+    pub fn token_caps(
+        &self,
+        context_limit: usize,
+        has_active_skills: bool,
+    ) -> BTreeMap<String, usize> {
+        let total = context_limit.max(2048) as f64;
+        let skill_pct = if has_active_skills {
+            self.skills_pct
+        } else {
+            0.02
+        };
+        let slack = (self.skills_pct - skill_pct).max(0.0);
+        let knowledge_pct = self.knowledge_pct + slack * 0.5;
+        let conv_pct = self.conversation_pct + slack * 0.5;
+
+        let mut map = BTreeMap::new();
+        map.insert(
+            "system_identity".into(),
+            (total * self.system_identity_pct).round() as usize,
+        );
+        map.insert("conversation".into(), (total * conv_pct).round() as usize);
+        map.insert(
+            "working_state".into(),
+            (total * self.working_state_pct).round() as usize,
+        );
+        map.insert("knowledge".into(), (total * knowledge_pct).round() as usize);
+        map.insert("skills".into(), (total * skill_pct).round() as usize);
+        map.insert(
+            "tool_results".into(),
+            (total * self.tool_results_pct).round() as usize,
+        );
+        map.insert(
+            "generation_reserve".into(),
+            (total * self.generation_reserve_pct).round() as usize,
+        );
+        map
+    }
+}
+
 /// Configurable token budget policy (default 60% preventive / 75% compress / 90% hard limit).
 #[derive(Debug, Clone)]
 pub struct ContextBudgetConfig {
@@ -1136,5 +1204,17 @@ mod tests {
         assert_eq!(orig.message.content.as_deref(), Some(huge_output.as_str()));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_budget_allocation_dynamic_reallocation() {
+        let alloc = BudgetAllocation::default();
+        let caps_no_skill = alloc.token_caps(10_000, false);
+        let caps_with_skill = alloc.token_caps(10_000, true);
+        assert_eq!(caps_with_skill["system_identity"], 1_000);
+        assert_eq!(caps_with_skill["knowledge"], 2_000);
+        assert_eq!(caps_with_skill["skills"], 1_000);
+        assert!(caps_no_skill["knowledge"] > caps_with_skill["knowledge"]);
+        assert!(caps_no_skill["conversation"] > caps_with_skill["conversation"]);
     }
 }

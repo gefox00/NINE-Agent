@@ -27,7 +27,7 @@ nine-agent [GLOBAL OPTIONS] [COMMAND]
 | `nine-agent mobile [--host 0.0.0.0] [--port 9196] [--token <TOK>]` | Launch dedicated Smartphone PWA server (auto-generates random 128-bit hex token if omitted; reads `NINE_AGENT_MOBILE_TOKEN`) |
 | `nine-agent exec "<PROMPT>" [--json]` | Run a single non-interactive coding agent task (optionally emitting NDJSON events) |
 | `nine-agent doctor` | Comprehensive diagnostics: backend connectivity & capabilities, SQLite integrity & schema version, interrupted runs, MCP config, workspace disk free space, registered tools, recent log errors |
-| `nine-agent tools` | List all 53 registered native Rust tools |
+| `nine-agent tools` | List all 83 registered native Rust tools |
 | `nine-agent sessions` | List saved sessions in `<workspace>/.nine-agent/agent.db` |
 | `nine-agent memory [--search <Q>] [--add-title <T> --add-content <C>] [--pin]` | Query, list, or store persistent memories from the CLI |
 
@@ -63,7 +63,10 @@ Dynamic tool selection (`--exec-mode`) NEVER weakens or bypasses approval polici
 All runtime state is stored under `<workspace>/.nine-agent/`:
 
 - `agent.db` (+ `-wal` / `-shm`): SQLite database (memories, RAG documents/chunks/FTS5, sessions, archived messages, turn runs, checkpoints)
-- `agent.db.bak_v*`: Automatic pre-migration backup created before schema upgrades (`v1 -> v2 -> v3`)
+- `agent.db.bak_v*`: Automatic pre-migration backup created before schema upgrades (`v1 -> v2 -> v3 -> v4`)
+- `agents/sept/`: Sept profile files (`identity.md`, `personality.md`, `instructions.md`, `preferences.toml`)
+- `upload_staging/`: Temporary chunk staging directory for resumable streaming uploads (`PUT /api/attachments/{id}/chunk/{idx}`)
+- `skills/<id>/`: Dynamic Skill System packages (`SKILL.md`, `manifest.json`, `.revisions/`)
 - `uploads/`: Uploaded user attachments stored safely (sanitized filenames, max 25 MiB, hydrated server-side for WS turns)
 - `artifacts/`: Multi-format outputs served via `/api/artifacts/{filename}` (`.png`, `.jpg`, `.webp`, `.mp4`, `.glb`, `.gltf`, `.stl`, `.ply`, `.obj`, `.blend`; supports `?download=1`)
 - `logs/nine_agent.log`: Redacted rotating structured JSON logs
@@ -74,6 +77,8 @@ Key Web/Mobile API & slash-command additions:
 - **Cross-device approvals**: `GET /api/approvals`, `POST /api/approvals/{request_id}`, `DELETE /api/approvals/always/{tool_name}` (controlled via `interactive_approvals` state toggle)
 - **File attach / analyze / learn**: `POST /api/files/upload`, `GET /api/files/uploads`, `DELETE /api/files/uploads/{name}`, `POST /api/files/analyze`, `POST /api/files/learn` (36 MiB JSON limit)
 - **Hybrid RAG**: `/rag [status|search|clear]` slash command plus `GET /api/rag`, `GET /api/rag/export`, `POST /api/rag/ingest/local`, `POST /api/rag/ingest/web`, `POST /api/rag/note`, `DELETE /api/rag/doc/{id}`, `DELETE /api/rag/collection/{name}`
+- **Sept v1.0 APIs**: `GET /api/sept`, `GET /api/capabilities`, `/api/attachments/{init,{id}/chunk/{idx},{id}/complete,{id}/cancel,{id}}`, `/api/knowledge{,/{id},/{id}/reindex}`, `GET /api/memory/conflicts`, `POST /api/memory/{id}/update`, `/api/skills{,/{id},/{id}/validate,{id}/activate,{id}/deprecate,{id}/rollback}`, `/api/experiences{,/{id}/verify}`
+- **Slash commands**: `/sept`, `/skills`, `/exp`, `/kb [query]`, `/attach`
 - **Kill switch (auth-protected on Mobile)**: `POST /api/system/cancel-all`, `POST /api/system/shutdown` (`mode`: `"agent_only"` | `"all"`)
 
 Workspace instructions automatically injected into the system prompt (when present):

@@ -33,6 +33,16 @@
    - 6 スコープ記憶（`global`/`user`/`workspace`/`project`/`session`/`temporary`）、重複抑止・旧仕様の自動 supersede・トークン予算付き pinned 注入。
    - シークレット自動マスク付きローテーション JSON ログ（`.nine-agent/logs/nine_agent.log`）と拡張 `nine-agent doctor`。
 
+### Project NINE / Sept — Knowledge & Skill Architecture v1.0（`feat/v0.3.0-integration`）
+- **Sept（セプト）プロファイル**（`crates/nine-agent-core/src/sept.rs`）：既存リポジトリ・API・Crate 名を変更せず、表示名/人格/指示プロファイル（`.nine-agent/agents/sept/`）を分離導入。承認ポリシー変更は不可。
+- **ストリーミング分割アップロード & 専門解析基盤**（`sept_routes.rs`, `analyzers.rs`）：4 MiB チャンク・最大 128 MiB 再開可能アップロード、ストリーミング SHA-256、マジックバイト実行ファイル拒否、ZIP-Slip/爆弾防御、コードシンボルチャンキング、隔離読取専用 Blender 解析 (`--factory-startup --disable-autoexec`)、`trimesh` CAD/3D 解析（実測/推定分離）、`ffprobe` メディア解析、画像 RGB/EXIF/正直 OCR 判定。
+- **Knowledge Base v4 & RRF Hybrid RAG**（`knowledge.rs`）：スキーマ `v3 → v4` 自動バックアップ付きマイグレーション、FTS5 + CJK 256 次元 + OpenVINO NPU 384 次元ニューラル埋め込み（`NINE-Core /nine/embeddings`）+ エンティティの RRF (`k=60`) 融合、必須 `Citation` 出典、`<untrusted_reference>` XML 隔離、ワークスペース分離、完全カスケード削除。
+- **記憶階層 & 経験学習**（`experience.rs`）：6 認知記憶層、`memory_update` / `memory_forget` / `memory_conflicts`、正規化エラー署名による反復エラー検知と検証済み修正の検索。
+- **Dynamic Skill System & 自己検証ループ**（`skills.rs`, `evaluation.rs`）：`skills/<id>/` 階層・段階的開示（概要検索→必要時のみ `SKILL.md` 読込）・`draft → active` ライフサイクル・権限昇格拒否・`.revisions/` ロールバック、`Plan→Execute→Observe→Evaluate→Diagnose→Repair→Verify→Record` 評価ループ、**合計 83 ツール**。
+- **Desktop / Mobile / TUI 管理UI**：スキル管理・経験学習・記憶矛盾・KB v4 ステータスを統合（スラッシュコマンド `/sept`, `/skills`, `/exp`, `/kb`, `/attach` 対応）。
+
+詳細ドキュメント：[SEPT.md](docs/SEPT.md) / [ATTACHMENTS.md](docs/ATTACHMENTS.md) / [FILE_ANALYZERS.md](docs/FILE_ANALYZERS.md) / [MULTIMODAL.md](docs/MULTIMODAL.md) / [KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md) / [RAG.md](docs/RAG.md) / [SKILLS.md](docs/SKILLS.md) / [EXPERIENCE_LEARNING.md](docs/EXPERIENCE_LEARNING.md) / [SECURITY.md](docs/SECURITY.md) / [KNOWLEDGE_RESULTS.md](docs/benchmarks/KNOWLEDGE_RESULTS.md)
+
 ### `feat/v0.3.0-integration` 追加機能（`Cargo.toml` バージョンは `0.2.0` 据え置き）
 8. **クロスデバイス承認 UI（PC ⇔ スマホ同期）**:
    - HTTP 承認 API（`GET /api/approvals`, `POST /api/approvals/{request_id}`, `DELETE /api/approvals/always/{tool_name}`）および `interactive_approvals` 切替を追加。

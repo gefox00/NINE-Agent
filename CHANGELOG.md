@@ -4,6 +4,17 @@ All notable changes to Project NINE-Agent are documented in this file.
 
 ## [Unreleased] — `feat/v0.3.0-integration`
 
+### Added — Project NINE / Sept Knowledge & Skill Architecture v1.0
+- **Sept Profile (`crates/nine-agent-core/src/sept.rs`)**: Added `.nine-agent/agents/sept/{identity.md,personality.md,instructions.md,preferences.toml}` display/behavior profile with immutable approval precedence, `GET /api/sept`, and `/sept`.
+- **Knowledge Base v4 & Hybrid RRF RAG (`crates/nine-memory/src/knowledge.rs`)**: Migrated SQLite schema `v3 -> v4` (with `.bak_v3_*` backup) adding `rag_sources`, `rag_revisions`, `rag_entities`, `rag_relations`, `rag_chunk_embeddings`, `experiences`, and `attachments_registry`. Implemented RRF (`k=60`) fusion across FTS5, 256-dim CJK, optional 384-dim OpenVINO NPU vectors, exact phrase, and entities, mandatory `Citation` output, `<untrusted_reference>` XML prompt-injection wrapping, workspace isolation, and full cascading deletion.
+- **Cognitive Memory Layers & Experience Learning (`crates/nine-memory/src/experience.rs`)**: Added `MemoryLayer`, `memory_update`, `memory_forget`, `memory_conflicts`, and `experiences` table with normalized `error_signature` repeated-error detection.
+- **Dynamic Skill System & Self-Verification (`crates/nine-tools/src/{skills.rs,evaluation.rs}`)**: Added `skills/<id>/` layout, progressive disclosure, `draft -> active` approval gating, policy-escalation rejection, `.revisions/` rollback, `VerificationLoopState`, and `artifact_{inspect,validate,compare}` + `render_compare`.
+- **Streaming Chunked Uploads & Specialized Analyzers (`crates/nine-web/src/sept_routes.rs`, `crates/nine-tools/src/analyzers.rs`)**: Added 4 MiB chunked resumable uploads (up to 128 MiB, streaming FIPS 180-4 SHA-256, magic-byte PE/ELF rejection, async analysis queue), unified `FileAnalyzer` trait (`code_symbol_analyzer`, isolated read-only `blender_readonly_analyzer`, `cad_mesh_analyzer` via `trimesh`, `safe_zip_analyzer`, `media_ffprobe_analyzer`, `image_meta_analyzer`).
+- **30 Canonical Agent Tools (Total: 83)**: Added `attachment_*`, `knowledge_*`, `memory_{update,forget,conflicts}`, `skill_*`, `experience_*`, `artifact_*`, `render_compare` plus `/sept`, `/skills`, `/exp`, `/kb`, `/attach` slash commands.
+- **Dynamic Budget Allocation (`crates/nine-context`)**: Added `BudgetAllocation` (10/25/15/20/10/10/10% defaults with dynamic slack reallocation).
+- **Web IDE / Mobile PWA / TUI Managers**: Added Sept branding, Skill/Experience/Conflict/Capability cards, and `NINE-Core` auxiliary client bindings (`/nine/{capabilities,embeddings,rerank,tokenize}`).
+- **NINE-Core Auxiliary Inference**: Added `NINE-Core/src/backends/openvino/embed_service.py` (OpenVINO NPU/CPU + ONNX Runtime CPU persistent worker, LRU cache, zero CUDA VRAM) and `/nine/{capabilities,embeddings,rerank,tokenize}` + `/v1/embeddings` fallback.
+
 ### Added
 - **Cross-Device Smartphone Approval UI & HTTP API (`8157eab`)**:
   - Added `GET /api/approvals`, `POST /api/approvals/{request_id}`, `DELETE /api/approvals/always/{tool_name}`, and `interactive_approvals` toggle in `nine-web` / `nine-agent-core`.

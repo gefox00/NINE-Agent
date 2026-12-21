@@ -1584,6 +1584,7 @@ impl AgentTool for LearnFileTool {
         if args["pin_memory"].as_bool().unwrap_or(false) {
             let mem = ctx.store.memory_store(MemoryCreate {
                 scope: ctx.workspace.to_string_lossy().to_string(),
+                layer: "semantic".to_string(),
                 category: "learned_file".to_string(),
                 title: format!("学習済み: {title}"),
                 content: format!(

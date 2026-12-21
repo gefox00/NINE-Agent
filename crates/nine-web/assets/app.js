@@ -1469,3 +1469,94 @@ document.addEventListener("visibilitychange", () => {
     syncDesktopApprovals().catch(() => {});
   }
 });
+
+
+// ---------- Sept v1.0 Managers (Skills / Experiences / Capabilities / Memory Conflicts) ----------
+
+async function loadSkills() {
+  const el = document.getElementById("skillList");
+  if (!el) return;
+  try {
+    const d = await apiFetch("/api/skills").then((r) => r.json());
+    el.innerHTML = (d.skills || []).map((s) => {
+      const safeId = escJsStr(s.id);
+      const badgeCls = s.lifecycle === "active" ? "ok" : "muted";
+      return `<div class="item">
+        <div class="row-sm">
+          <b>${escHtml(s.name)} <span class="mono muted">v${escHtml(s.version)}</span></b>
+          <span class="pill ${badgeCls}">${escHtml(s.lifecycle)}</span>
+        </div>
+        <div class="muted">${escHtml(s.description)} (ok=${Number(s.success_count)} / fail=${Number(s.failure_count)})</div>
+        <div class="row-sm" style="margin-top:4px;gap:4px;">
+          <button class="btn xs sec" type="button" onclick="validateSkillUi('${safeId}')">検証</button>
+          <button class="btn xs ok" type="button" onclick="activateSkillUi('${safeId}')">有効化</button>
+          <button class="btn xs bad" type="button" onclick="deprecateSkillUi('${safeId}')">非推奨</button>
+        </div>
+      </div>`;
+    }).join("") || `<div class="muted">登録スキルなし (skills/)</div>`;
+  } catch (e) {
+    el.innerHTML = `<div class="muted">取得エラー: ${escHtml(e.message || e)}</div>`;
+  }
+}
+
+async function validateSkillUi(id) {
+  const r = await apiFetch(`/api/skills/${encodeURIComponent(id)}/validate`, { method: "POST" }).then((x) => x.json());
+  appendMsg(r.valid ? "info" : "err", `スキル検証 (${id}): ${r.valid ? "PASS" : JSON.stringify(r.errors || r.error)}`);
+  loadSkills();
+}
+
+async function activateSkillUi(id) {
+  const r = await apiFetch(`/api/skills/${encodeURIComponent(id)}/activate`, { method: "POST" }).then((x) => x.json());
+  appendMsg(r.error ? "err" : "info", r.error ? `有効化失敗 (${id}): ${r.error}` : `スキル '${id}' を有効化しました`);
+  loadSkills();
+}
+
+async function deprecateSkillUi(id) {
+  await apiFetch(`/api/skills/${encodeURIComponent(id)}/deprecate`, { method: "POST" });
+  loadSkills();
+}
+
+async function loadExperiences() {
+  const el = document.getElementById("expList");
+  if (!el) return;
+  try {
+    const d = await apiFetch("/api/experiences").then((r) => r.json());
+    el.innerHTML = (d.experiences || []).map((it) => {
+      const e = it.experience;
+      return `<div class="item">
+        <div class="row-sm">
+          <b>#${Number(e.id)} ${escHtml(e.task)}</b>
+          <span class="pill ${e.status === "verified" ? "ok" : "muted"}">${escHtml(e.status)}</span>
+        </div>
+        <div class="muted">rep=${Number(e.repeat_count)} | fix: ${escHtml((e.fix || e.result || "").slice(0, 120))}</div>
+      </div>`;
+    }).join("") || `<div class="muted">経験記録なし</div>`;
+  } catch (e) {
+    el.innerHTML = `<div class="muted">取得エラー: ${escHtml(e.message || e)}</div>`;
+  }
+}
+
+async function loadSeptExtras() {
+  const capEl = document.getElementById("septCapBox");
+  const cfEl = document.getElementById("memConflictBox");
+  try {
+    const [cap, cf] = await Promise.all([
+      apiFetch("/api/capabilities").then((r) => r.json()),
+      apiFetch("/api/memory/conflicts").then((r) => r.json()),
+    ]);
+    if (capEl) {
+      const c = cap.core || {};
+      capEl.innerHTML = `Embed: <b>${c.embeddings_available ? `${escHtml(c.embeddings_model || "ready")} (${escHtml(c.embeddings_device || "auto")})` : "OFF"}</b><br/>Vision: ${c.vision_active ? "ACTIVE" : (c.vision_mmproj_on_disk ? "mmproj on disk" : "OFF")} | Blender: ${cap.blender_available ? "OK" : "OFF"} | Tools: ${Number(cap.tool_count || 0)}`;
+    }
+    if (cfEl) {
+      const arr = cf.conflicts || [];
+      cfEl.innerHTML = arr.map((x) =>
+        `<div class="item muted">[${escHtml(x.kind)}] ${escHtml(x.title)}</div>`
+      ).join("") || `<div class="muted">矛盾・競合なし</div>`;
+    }
+  } catch {}
+  loadSkills();
+  loadExperiences();
+}
+
+setTimeout(() => { if (!authRequired) loadSeptExtras(); }, 1500);

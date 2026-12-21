@@ -9,8 +9,10 @@
 //! - Generic JSON-RPC 2.0 stdio MCP client
 //! - Dynamic Tool Registry (`ToolCategory`, `ExecutionMode`, schema cache, `tool_search`, `tool_enable_category`, `context_retrieve`)
 
+pub mod analyzers;
 pub mod blender_tools;
 pub mod browser_tools;
+pub mod evaluation;
 pub mod file_intel;
 pub mod fs_tools;
 pub mod git_tools;
@@ -19,7 +21,11 @@ pub mod memory_tools;
 pub mod nine_core_tools;
 pub mod pcuse_tools;
 pub mod rag_tools;
+#[cfg(test)]
+mod sept_tests;
+pub mod sept_tools;
 pub mod shell_tools;
+pub mod skills;
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -517,6 +523,37 @@ impl ToolRegistry {
         reg.register(Arc::new(blender_tools::BlenderRenderTool));
         reg.register(Arc::new(blender_tools::BlenderExportTool));
         reg.register(Arc::new(blender_tools::BlenderSceneResetTool));
+        // Sept Knowledge & Skill Architecture v1.0 tools (30 canonical additions -> 83 total)
+        reg.register(Arc::new(sept_tools::AttachmentListTool));
+        reg.register(Arc::new(sept_tools::AttachmentInspectTool));
+        reg.register(Arc::new(sept_tools::AttachmentPreviewTool));
+        reg.register(Arc::new(sept_tools::AttachmentExtractTool));
+        reg.register(Arc::new(sept_tools::KnowledgeIngestTool));
+        reg.register(Arc::new(sept_tools::KnowledgeSearchTool));
+        reg.register(Arc::new(sept_tools::KnowledgeFetchTool));
+        reg.register(Arc::new(sept_tools::KnowledgeUpdateTool));
+        reg.register(Arc::new(sept_tools::KnowledgeReindexTool));
+        reg.register(Arc::new(sept_tools::KnowledgeCollectionsTool));
+        reg.register(Arc::new(sept_tools::KnowledgeStatsTool));
+        reg.register(Arc::new(sept_tools::MemoryUpdateTool));
+        reg.register(Arc::new(sept_tools::MemoryForgetTool));
+        reg.register(Arc::new(sept_tools::MemoryConflictsTool));
+        reg.register(Arc::new(sept_tools::SkillSearchTool));
+        reg.register(Arc::new(sept_tools::SkillInspectTool));
+        reg.register(Arc::new(sept_tools::SkillLoadTool));
+        reg.register(Arc::new(sept_tools::SkillCreateTool));
+        reg.register(Arc::new(sept_tools::SkillValidateTool));
+        reg.register(Arc::new(sept_tools::SkillTestTool));
+        reg.register(Arc::new(sept_tools::SkillUpdateTool));
+        reg.register(Arc::new(sept_tools::SkillRollbackTool));
+        reg.register(Arc::new(sept_tools::ExperienceSearchTool));
+        reg.register(Arc::new(sept_tools::ExperienceRecordTool));
+        reg.register(Arc::new(sept_tools::ExperienceVerifyTool));
+        reg.register(Arc::new(sept_tools::ExperienceCompareTool));
+        reg.register(Arc::new(evaluation::ArtifactInspectTool));
+        reg.register(Arc::new(evaluation::ArtifactValidateTool));
+        reg.register(Arc::new(evaluation::ArtifactCompareTool));
+        reg.register(Arc::new(evaluation::RenderCompareTool));
         reg
     }
 
@@ -948,7 +985,7 @@ mod tests {
     async fn test_fs_patch_undo_and_workspace_boundary() {
         let (root, ctx) = make_test_ctx();
         let reg = ToolRegistry::with_default_tools();
-        assert_eq!(reg.names().len(), 53);
+        assert_eq!(reg.names().len(), 83);
 
         let out = reg
             .get("write_file")
@@ -1631,7 +1668,7 @@ mod tests {
     async fn test_file_intel_analyze_learn_and_upload_safety() {
         let (root, ctx) = make_test_ctx();
         let reg = ToolRegistry::with_default_tools();
-        assert_eq!(reg.definitions().len(), 53);
+        assert_eq!(reg.definitions().len(), 83);
 
         // 1. Filename sanitization blocks traversal
         assert_eq!(

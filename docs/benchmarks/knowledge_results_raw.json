@@ -1,0 +1,1472 @@
+{
+  "timestamp": "2026-12-22T08:31:48",
+  "kohaku_challenge": {
+    "assets_present": {
+      "Kohaku_RedFox.blend": true,
+      "Kohaku_Motions.blend": true,
+      "red_fox.glb": true
+    },
+    "redfox_blend": {
+      "blender_version": "5.3.1",
+      "object_count": 18,
+      "total_vertices": 18692,
+      "total_faces": 17119,
+      "scene_dimensions": [
+        400.0,
+        400.0,
+        0.6355
+      ],
+      "armatures": [
+        {
+          "name": "Red Fox | Rig",
+          "bone_count": 47,
+          "tail_bone_count": 8,
+          "tail_bones": [
+            {
+              "name": "Tail.01",
+              "parent": "Pelvis",
+              "length": 0.0607,
+              "has_ik": false
+            },
+            {
+              "name": "Tail.02",
+              "parent": "Tail.01",
+              "length": 0.0743,
+              "has_ik": false
+            },
+            {
+              "name": "Tail.03",
+              "parent": "Tail.02",
+              "length": 0.087,
+              "has_ik": false
+            },
+            {
+              "name": "Tail.04",
+              "parent": "Tail.03",
+              "length": 0.0899,
+              "has_ik": false
+            },
+            {
+              "name": "Tail.05",
+              "parent": "Tail.04",
+              "length": 0.0901,
+              "has_ik": false
+            },
+            {
+              "name": "Tail.06",
+              "parent": "Tail.05",
+              "length": 0.0937,
+              "has_ik": false
+            },
+            {
+              "name": "Tail.07",
+              "parent": "Tail.06",
+              "length": 0.0822,
+              "has_ik": false
+            },
+            {
+              "name": "Tail.08",
+              "parent": "Tail.07",
+              "length": 0.0851,
+              "has_ik": false
+            }
+          ]
+        }
+      ],
+      "materials": [
+        {
+          "name": "01   /   Copper & cream   •   painted coat",
+          "use_nodes": true
+        },
+        {
+          "name": "02   /   Satin   •   painted details",
+          "use_nodes": true
+        },
+        {
+          "name": "03   /   Eyeliner",
+          "use_nodes": true
+        },
+        {
+          "name": "04   /   Nose leather",
+          "use_nodes": true
+        },
+        {
+          "name": "05   /   Nostrils & smile",
+          "use_nodes": true
+        },
+        {
+          "name": "06   /   Obsidian",
+          "use_nodes": true
+        },
+        {
+          "name": "07   /   Baltic amber",
+          "use_nodes": true
+        },
+        {
+          "name": "08   /   Eye lights",
+          "use_nodes": true
+        },
+        {
+          "name": "09   /   Paw pads",
+          "use_nodes": true
+        },
+        {
+          "name": "10   /   Whiskers",
+          "use_nodes": true
+        },
+        {
+          "name": "Backdrop  /  mist",
+          "use_nodes": true
+        }
+      ],
+      "actions": [
+        {
+          "name": "01   Stand  |  基本姿勢",
+          "frames": [
+            1.0,
+            1.0
+          ]
+        },
+        {
+          "name": "02   Curious  |  片足上げ",
+          "frames": [
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "objects": [
+        {
+          "name": "Red Fox | Rig",
+          "type": "ARMATURE",
+          "parent": null,
+          "dimensions": [
+            0.3367,
+            1.2845,
+            0.6347
+          ],
+          "modifiers": [],
+          "materials": [],
+          "bone_count": 47
+        },
+        {
+          "name": "Coat  /  body & legs",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.235,
+            0.6721,
+            0.4833
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "01   /   Copper & cream   •   painted coat"
+          ],
+          "vertices": 3252,
+          "edges": 6424,
+          "faces": 3174,
+          "tris": 0,
+          "quads": 3168,
+          "ngons": 6,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 23,
+          "shape_keys": []
+        },
+        {
+          "name": "Paws  /  pads & toes",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.1829,
+            0.5371,
+            0.0855
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "01   /   Copper & cream   •   painted coat",
+            "09   /   Paw pads"
+          ],
+          "vertices": 3168,
+          "edges": 5936,
+          "faces": 2832,
+          "tris": 0,
+          "quads": 2768,
+          "ngons": 64,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 4,
+          "shape_keys": []
+        },
+        {
+          "name": "Ruffs  /  collar & brisket",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.2205,
+            0.1867,
+            0.2535
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "01   /   Copper & cream   •   painted coat"
+          ],
+          "vertices": 1162,
+          "edges": 2128,
+          "faces": 994,
+          "tris": 0,
+          "quads": 966,
+          "ngons": 28,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 3,
+          "shape_keys": []
+        },
+        {
+          "name": "Head  /  mask & muzzle",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.2127,
+            0.2404,
+            0.1575
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "01   /   Copper & cream   •   painted coat"
+          ],
+          "vertices": 1472,
+          "edges": 2880,
+          "faces": 1410,
+          "tris": 0,
+          "quads": 1408,
+          "ngons": 2,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 1,
+          "shape_keys": []
+        },
+        {
+          "name": "Face  /  nose & smile",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.0959,
+            0.0968,
+            0.0291
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "04   /   Nose leather",
+            "05   /   Nostrils & smile",
+            "02   /   Satin   •   painted details"
+          ],
+          "vertices": 1040,
+          "edges": 1924,
+          "faces": 916,
+          "tris": 0,
+          "quads": 884,
+          "ngons": 32,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 1,
+          "shape_keys": []
+        },
+        {
+          "name": "Eyes  /  amber & ink",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.1225,
+            0.1097,
+            0.0574
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "03   /   Eyeliner",
+            "07   /   Baltic amber",
+            "06   /   Obsidian",
+            "08   /   Eye lights",
+            "01   /   Copper & cream   •   painted coat",
+            "02   /   Satin   •   painted details"
+          ],
+          "vertices": 3240,
+          "edges": 6136,
+          "faces": 2932,
+          "tris": 0,
+          "quads": 2896,
+          "ngons": 36,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 1,
+          "shape_keys": []
+        },
+        {
+          "name": "Ears  /  cups, dark points & down",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.2024,
+            0.1707,
+            0.1597
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "02   /   Satin   •   painted details",
+            "01   /   Copper & cream   •   painted coat"
+          ],
+          "vertices": 1152,
+          "edges": 2152,
+          "faces": 1020,
+          "tris": 0,
+          "quads": 1000,
+          "ngons": 20,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 3,
+          "shape_keys": []
+        },
+        {
+          "name": "Ruffs  /  cheeks & crown",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.224,
+            0.2031,
+            0.1634
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "01   /   Copper & cream   •   painted coat"
+          ],
+          "vertices": 938,
+          "edges": 1708,
+          "faces": 794,
+          "tris": 0,
+          "quads": 770,
+          "ngons": 24,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 1,
+          "shape_keys": []
+        },
+        {
+          "name": "Muzzle  /  whiskers",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.1674,
+            0.1393,
+            0.0348
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "10   /   Whiskers"
+          ],
+          "vertices": 288,
+          "edges": 528,
+          "faces": 256,
+          "tris": 0,
+          "quads": 240,
+          "ngons": 16,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 1,
+          "shape_keys": []
+        },
+        {
+          "name": "Brush  /  eight joint sweep",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.1908,
+            0.5637,
+            0.3018
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "01   /   Copper & cream   •   painted coat"
+          ],
+          "vertices": 1968,
+          "edges": 3888,
+          "faces": 1922,
+          "tris": 0,
+          "quads": 1920,
+          "ngons": 2,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 8,
+          "shape_keys": []
+        },
+        {
+          "name": "Brush  /  guard locks",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.1907,
+            0.5034,
+            0.3078
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "01   /   Copper & cream   •   painted coat"
+          ],
+          "vertices": 1008,
+          "edges": 1848,
+          "faces": 868,
+          "tris": 0,
+          "quads": 840,
+          "ngons": 28,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 8,
+          "shape_keys": []
+        },
+        {
+          "name": "01  Softbox  /  apricot",
+          "type": "LIGHT",
+          "parent": null,
+          "dimensions": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "modifiers": [],
+          "materials": []
+        },
+        {
+          "name": "02  Fill  /  pearl",
+          "type": "LIGHT",
+          "parent": null,
+          "dimensions": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "modifiers": [],
+          "materials": []
+        },
+        {
+          "name": "03  Edge  /  sun",
+          "type": "LIGHT",
+          "parent": null,
+          "dimensions": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "modifiers": [],
+          "materials": []
+        },
+        {
+          "name": "04  Bounce  /  cool",
+          "type": "LIGHT",
+          "parent": null,
+          "dimensions": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "modifiers": [],
+          "materials": []
+        },
+        {
+          "name": "Camera  /  portrait",
+          "type": "CAMERA",
+          "parent": null,
+          "dimensions": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "modifiers": [],
+          "materials": []
+        },
+        {
+          "name": "Backdrop",
+          "type": "MESH",
+          "parent": null,
+          "dimensions": [
+            400.0,
+            400.0,
+            0.0
+          ],
+          "modifiers": [],
+          "materials": [
+            "Backdrop  /  mist"
+          ],
+          "vertices": 4,
+          "edges": 4,
+          "faces": 1,
+          "tris": 0,
+          "quads": 1,
+          "ngons": 0,
+          "uv_layers": [],
+          "color_attributes": [],
+          "vertex_groups": 0,
+          "shape_keys": []
+        }
+      ],
+      "ok": true,
+      "elapsed_ms": 446.27
+    },
+    "motions_blend": {
+      "blender_version": "5.3.1",
+      "object_count": 18,
+      "total_vertices": 18692,
+      "total_faces": 17119,
+      "scene_dimensions": [
+        400.0,
+        400.0,
+        0.6163
+      ],
+      "armatures": [
+        {
+          "name": "Red Fox | Rig",
+          "bone_count": 47,
+          "tail_bone_count": 8,
+          "tail_bones": [
+            {
+              "name": "Tail.01",
+              "parent": "Pelvis",
+              "length": 0.0607,
+              "has_ik": false
+            },
+            {
+              "name": "Tail.02",
+              "parent": "Tail.01",
+              "length": 0.0743,
+              "has_ik": false
+            },
+            {
+              "name": "Tail.03",
+              "parent": "Tail.02",
+              "length": 0.087,
+              "has_ik": false
+            },
+            {
+              "name": "Tail.04",
+              "parent": "Tail.03",
+              "length": 0.0899,
+              "has_ik": false
+            },
+            {
+              "name": "Tail.05",
+              "parent": "Tail.04",
+              "length": 0.0901,
+              "has_ik": false
+            },
+            {
+              "name": "Tail.06",
+              "parent": "Tail.05",
+              "length": 0.0937,
+              "has_ik": false
+            },
+            {
+              "name": "Tail.07",
+              "parent": "Tail.06",
+              "length": 0.0822,
+              "has_ik": false
+            },
+            {
+              "name": "Tail.08",
+              "parent": "Tail.07",
+              "length": 0.0851,
+              "has_ik": false
+            }
+          ]
+        }
+      ],
+      "materials": [
+        {
+          "name": "01   /   Copper & cream   •   painted coat",
+          "use_nodes": true
+        },
+        {
+          "name": "02   /   Satin   •   painted details",
+          "use_nodes": true
+        },
+        {
+          "name": "03   /   Eyeliner",
+          "use_nodes": true
+        },
+        {
+          "name": "04   /   Nose leather",
+          "use_nodes": true
+        },
+        {
+          "name": "05   /   Nostrils & smile",
+          "use_nodes": true
+        },
+        {
+          "name": "06   /   Obsidian",
+          "use_nodes": true
+        },
+        {
+          "name": "07   /   Baltic amber",
+          "use_nodes": true
+        },
+        {
+          "name": "08   /   Eye lights",
+          "use_nodes": true
+        },
+        {
+          "name": "09   /   Paw pads",
+          "use_nodes": true
+        },
+        {
+          "name": "10   /   Whiskers",
+          "use_nodes": true
+        },
+        {
+          "name": "Backdrop  /  mist",
+          "use_nodes": true
+        }
+      ],
+      "actions": [
+        {
+          "name": "00  全モーション  /  PLAY",
+          "frames": [
+            1.0,
+            985.0
+          ]
+        },
+        {
+          "name": "01  ぽてぽて歩き・ゆっくり   [44f]",
+          "frames": [
+            1.0,
+            44.0
+          ]
+        },
+        {
+          "name": "02  キビキビ歩き・ゆっくり   [36f]",
+          "frames": [
+            1.0,
+            36.0
+          ]
+        },
+        {
+          "name": "03  キビキビ歩き・普通   [26f]",
+          "frames": [
+            1.0,
+            26.0
+          ]
+        },
+        {
+          "name": "04  走る・ゆっくり   [22f]",
+          "frames": [
+            1.0,
+            22.0
+          ]
+        },
+        {
+          "name": "05  走る・普通   [18f]",
+          "frames": [
+            1.0,
+            18.0
+          ]
+        },
+        {
+          "name": "06  走る・全速   [13f]",
+          "frames": [
+            1.0,
+            13.0
+          ]
+        },
+        {
+          "name": "07  丸まって寝る   [111f]",
+          "frames": [
+            1.0,
+            111.0
+          ]
+        },
+        {
+          "name": "08  おばけポーズ   [84f]",
+          "frames": [
+            1.0,
+            84.0
+          ]
+        },
+        {
+          "name": "09  おばけポーズで尻尾をふる   [48f]",
+          "frames": [
+            1.0,
+            48.0
+          ]
+        },
+        {
+          "name": "10  ツチノコスタイルで寝る   [111f]",
+          "frames": [
+            1.0,
+            111.0
+          ]
+        },
+        {
+          "name": "11  後ずさり   [38f]",
+          "frames": [
+            1.0,
+            38.0
+          ]
+        },
+        {
+          "name": "MOVE  01  ぽてぽて歩き・ゆっくり   [44f]",
+          "frames": [
+            1.0,
+            44.0
+          ]
+        },
+        {
+          "name": "MOVE  02  キビキビ歩き・ゆっくり   [36f]",
+          "frames": [
+            1.0,
+            36.0
+          ]
+        },
+        {
+          "name": "MOVE  03  キビキビ歩き・普通   [26f]",
+          "frames": [
+            1.0,
+            26.0
+          ]
+        },
+        {
+          "name": "MOVE  04  走る・ゆっくり   [22f]",
+          "frames": [
+            1.0,
+            22.0
+          ]
+        },
+        {
+          "name": "MOVE  05  走る・普通   [18f]",
+          "frames": [
+            1.0,
+            18.0
+          ]
+        },
+        {
+          "name": "MOVE  06  走る・全速   [13f]",
+          "frames": [
+            1.0,
+            13.0
+          ]
+        },
+        {
+          "name": "MOVE  11  後ずさり   [38f]",
+          "frames": [
+            1.0,
+            38.0
+          ]
+        },
+        {
+          "name": "POSE  01   Stand  |  基本姿勢",
+          "frames": [
+            1.0,
+            1.0
+          ]
+        },
+        {
+          "name": "POSE  02   Curious  |  片足上げ",
+          "frames": [
+            1.0,
+            1.0
+          ]
+        }
+      ],
+      "objects": [
+        {
+          "name": "Red Fox | Rig",
+          "type": "ARMATURE",
+          "parent": null,
+          "dimensions": [
+            0.3,
+            1.3015,
+            0.6236
+          ],
+          "modifiers": [],
+          "materials": [],
+          "bone_count": 47
+        },
+        {
+          "name": "Coat  /  body & legs",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.2434,
+            0.6868,
+            0.4699
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SMOOTH",
+            "SUBSURF"
+          ],
+          "materials": [
+            "01   /   Copper & cream   •   painted coat"
+          ],
+          "vertices": 3252,
+          "edges": 6424,
+          "faces": 3174,
+          "tris": 0,
+          "quads": 3168,
+          "ngons": 6,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 24,
+          "shape_keys": [
+            "Basis",
+            "Resting  /  Curl",
+            "Resting  /  Loaf"
+          ]
+        },
+        {
+          "name": "Paws  /  pads & toes",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.1837,
+            0.6216,
+            0.0332
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "01   /   Copper & cream   •   painted coat",
+            "09   /   Paw pads"
+          ],
+          "vertices": 3168,
+          "edges": 5936,
+          "faces": 2832,
+          "tris": 0,
+          "quads": 2768,
+          "ngons": 64,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 4,
+          "shape_keys": [
+            "Basis",
+            "Resting  /  Curl",
+            "Resting  /  Loaf"
+          ]
+        },
+        {
+          "name": "Ruffs  /  collar & brisket",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.22,
+            0.1955,
+            0.2448
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "01   /   Copper & cream   •   painted coat"
+          ],
+          "vertices": 1162,
+          "edges": 2128,
+          "faces": 994,
+          "tris": 0,
+          "quads": 966,
+          "ngons": 28,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 3,
+          "shape_keys": [
+            "Basis",
+            "Resting  /  Curl",
+            "Resting  /  Loaf"
+          ]
+        },
+        {
+          "name": "Head  /  mask & muzzle",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.2057,
+            0.2721,
+            0.1564
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "01   /   Copper & cream   •   painted coat"
+          ],
+          "vertices": 1472,
+          "edges": 2880,
+          "faces": 1410,
+          "tris": 0,
+          "quads": 1408,
+          "ngons": 2,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 1,
+          "shape_keys": []
+        },
+        {
+          "name": "Face  /  nose & smile",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.0993,
+            0.0835,
+            0.0292
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "04   /   Nose leather",
+            "05   /   Nostrils & smile",
+            "02   /   Satin   •   painted details"
+          ],
+          "vertices": 1040,
+          "edges": 1924,
+          "faces": 916,
+          "tris": 0,
+          "quads": 884,
+          "ngons": 32,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 1,
+          "shape_keys": []
+        },
+        {
+          "name": "Eyes  /  amber & ink",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.1473,
+            0.0674,
+            0.0555
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "03   /   Eyeliner",
+            "07   /   Baltic amber",
+            "06   /   Obsidian",
+            "08   /   Eye lights",
+            "01   /   Copper & cream   •   painted coat",
+            "02   /   Satin   •   painted details"
+          ],
+          "vertices": 3240,
+          "edges": 6136,
+          "faces": 2932,
+          "tris": 0,
+          "quads": 2896,
+          "ngons": 36,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 1,
+          "shape_keys": [
+            "Basis",
+            "Sleep  /  閉じ目"
+          ]
+        },
+        {
+          "name": "Ears  /  cups, dark points & down",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.2437,
+            0.0989,
+            0.1523
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "02   /   Satin   •   painted details",
+            "01   /   Copper & cream   •   painted coat"
+          ],
+          "vertices": 1152,
+          "edges": 2152,
+          "faces": 1020,
+          "tris": 0,
+          "quads": 1000,
+          "ngons": 20,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 3,
+          "shape_keys": []
+        },
+        {
+          "name": "Ruffs  /  cheeks & crown",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.2503,
+            0.1347,
+            0.1633
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "01   /   Copper & cream   •   painted coat"
+          ],
+          "vertices": 938,
+          "edges": 1708,
+          "faces": 794,
+          "tris": 0,
+          "quads": 770,
+          "ngons": 24,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 1,
+          "shape_keys": []
+        },
+        {
+          "name": "Muzzle  /  whiskers",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.1964,
+            0.0786,
+            0.0324
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "10   /   Whiskers"
+          ],
+          "vertices": 288,
+          "edges": 528,
+          "faces": 256,
+          "tris": 0,
+          "quads": 240,
+          "ngons": 16,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 1,
+          "shape_keys": []
+        },
+        {
+          "name": "Brush  /  eight joint sweep",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.2483,
+            0.594,
+            0.2866
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "01   /   Copper & cream   •   painted coat"
+          ],
+          "vertices": 1968,
+          "edges": 3888,
+          "faces": 1922,
+          "tris": 0,
+          "quads": 1920,
+          "ngons": 2,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 8,
+          "shape_keys": [
+            "Basis",
+            "Resting  /  Curl",
+            "Resting  /  Loaf"
+          ]
+        },
+        {
+          "name": "Brush  /  guard locks",
+          "type": "MESH",
+          "parent": "Red Fox | Rig",
+          "dimensions": [
+            0.2427,
+            0.5191,
+            0.2863
+          ],
+          "modifiers": [
+            "ARMATURE",
+            "SUBSURF"
+          ],
+          "materials": [
+            "01   /   Copper & cream   •   painted coat"
+          ],
+          "vertices": 1008,
+          "edges": 1848,
+          "faces": 868,
+          "tris": 0,
+          "quads": 840,
+          "ngons": 28,
+          "uv_layers": [],
+          "color_attributes": [
+            "Display",
+            "Fur",
+            "Biscuit"
+          ],
+          "vertex_groups": 8,
+          "shape_keys": [
+            "Basis",
+            "Resting  /  Curl",
+            "Resting  /  Loaf"
+          ]
+        },
+        {
+          "name": "01  Softbox  /  apricot",
+          "type": "LIGHT",
+          "parent": null,
+          "dimensions": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "modifiers": [],
+          "materials": []
+        },
+        {
+          "name": "02  Fill  /  pearl",
+          "type": "LIGHT",
+          "parent": null,
+          "dimensions": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "modifiers": [],
+          "materials": []
+        },
+        {
+          "name": "03  Edge  /  sun",
+          "type": "LIGHT",
+          "parent": null,
+          "dimensions": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "modifiers": [],
+          "materials": []
+        },
+        {
+          "name": "04  Bounce  /  cool",
+          "type": "LIGHT",
+          "parent": null,
+          "dimensions": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "modifiers": [],
+          "materials": []
+        },
+        {
+          "name": "Camera  /  Motion follow",
+          "type": "CAMERA",
+          "parent": null,
+          "dimensions": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "modifiers": [],
+          "materials": []
+        },
+        {
+          "name": "Backdrop",
+          "type": "MESH",
+          "parent": null,
+          "dimensions": [
+            400.0,
+            400.0,
+            0.0
+          ],
+          "modifiers": [],
+          "materials": [
+            "Backdrop  /  mist"
+          ],
+          "vertices": 4,
+          "edges": 4,
+          "faces": 1,
+          "tris": 0,
+          "quads": 1,
+          "ngons": 0,
+          "uv_layers": [],
+          "color_attributes": [],
+          "vertex_groups": 0,
+          "shape_keys": []
+        }
+      ],
+      "ok": true,
+      "elapsed_ms": 443.89
+    },
+    "red_fox_glb": {
+      "vertices": 86016,
+      "faces": 43008,
+      "extents": [
+        1.4216,
+        1.1242,
+        2.5186
+      ],
+      "watertight": false,
+      "surface_area": 6.543,
+      "ok": true,
+      "elapsed_ms": 881.6
+    },
+    "generated_tail_candidate": {
+      "target_tail_length": 0.663,
+      "gen_rc": 0,
+      "gen_elapsed_ms": 465.4,
+      "gen_stdout": "Blender quit",
+      "re_inspected": {
+        "ok": true,
+        "object_count": 2,
+        "total_vertices": 97,
+        "total_faces": 96,
+        "scene_dimensions": [
+          0.2791,
+          0.6829,
+          0.2808
+        ],
+        "armatures": [
+          {
+            "name": "TailArmature",
+            "bone_count": 7,
+            "tail_bone_count": 7,
+            "tail_bones": [
+              {
+                "name": "Tail_01",
+                "parent": null,
+                "length": 0.1029,
+                "has_ik": false
+              },
+              {
+                "name": "Tail_02",
+                "parent": "Tail_01",
+                "length": 0.1001,
+                "has_ik": false
+              },
+              {
+                "name": "Tail_03",
+                "parent": "Tail_02",
+                "length": 0.0964,
+                "has_ik": false
+              },
+              {
+                "name": "Tail_04",
+                "parent": "Tail_03",
+                "length": 0.0947,
+                "has_ik": false
+              },
+              {
+                "name": "Tail_05",
+                "parent": "Tail_04",
+                "length": 0.0964,
+                "has_ik": false
+              },
+              {
+                "name": "Tail_06",
+                "parent": "Tail_05",
+                "length": 0.1001,
+                "has_ik": false
+              },
+              {
+                "name": "Tail_07",
+                "parent": "Tail_06",
+                "length": 0.1029,
+                "has_ik": false
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "rag_benchmark": {
+    "queries_total": 10,
+    "fts5_only": {
+      "recall_at_5": 0.8,
+      "mrr": 0.8
+    },
+    "hybrid_cjk_fts5": {
+      "recall_at_5": 1.0,
+      "recall_at_10": 1.0,
+      "mrr": 1.0,
+      "ndcg_at_10": 1.0,
+      "p50_ms": 1.268,
+      "p95_ms": 2.81
+    },
+    "openvino_npu_minilm": {
+      "recall_at_5": 1.0,
+      "mrr": 0.95,
+      "p50_ms": 4.948,
+      "p95_ms": 5.911,
+      "meta": {
+        "device": "NPU",
+        "model_file": "openvino_model.xml",
+        "r5": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "mrr": [
+          1.0,
+          1.0,
+          0.5,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "lats": [
+          5.911399988690391,
+          5.456200000480749,
+          5.299500000546686,
+          5.00040000770241,
+          4.948099987814203,
+          4.895000005490147,
+          4.746099992189556,
+          4.516100001637824,
+          4.437900002812967,
+          4.251700011081994
+        ],
+        "load_ms": 982.44
+      }
+    }
+  }
+}

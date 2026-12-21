@@ -1,6 +1,6 @@
-# Persistent Memory & Hybrid RAG Architecture (v0.2.0 / `feat/v0.3.0-integration`)
+# Persistent Memory & Knowledge Base Architecture (Schema v4)
 
-Implemented in `crates/nine-memory` (`lib.rs`, `rag.rs`) and exposed via `memory_*` / `rag_*` tools, `/api/memory`, and `/api/rag*`.
+Implemented in `crates/nine-memory` (`lib.rs`, `rag.rs`, `knowledge.rs`, `experience.rs`). See also [KNOWLEDGE_BASE.md](KNOWLEDGE_BASE.md), [RAG.md](RAG.md), and [EXPERIENCE_LEARNING.md](EXPERIENCE_LEARNING.md).
 
 ## 1. Storage Engine & Reliability
 
@@ -8,10 +8,10 @@ Implemented in `crates/nine-memory` (`lib.rs`, `rag.rs`) and exposed via `memory
 - **Lock Contention Handling**: `PRAGMA busy_timeout = 5000` plus bounded exponential-backoff retries (up to 4 attempts) specifically for retryable `SQLITE_BUSY` / `SQLITE_LOCKED` errors.
 - **Zero Panic Locks**: All mutex acquisitions return `MemoryError::LockPoisoned` instead of calling `.unwrap()`.
 - **Typed Error Hierarchy (`MemoryError`)**: Explicitly distinguishes `DbOpen`, `LockPoisoned`, `Busy` (retryable), `ReadOnly`, `CorruptedData`, `MigrationFailed`, `Serialization`, `Sqlite`, and `Io`.
-- **Safe Schema Migrations (`v1 -> v2 -> v3`)**:
-  - Tracks schema version via `PRAGMA user_version` (`CURRENT_SCHEMA_VERSION = 3`).
-  - Before applying a migration to an existing database, automatically copies `<db>.bak_v{from}_{timestamp}` (e.g., `.bak_v2_*`) so user memories, RAG knowledge, and sessions remain recoverable.
-  - Preserves 100% of existing rows while adding v2 tables (`archived_messages`, `turn_runs`, `checkpoints`) and v3 Hybrid RAG tables (`rag_documents`, `rag_chunks`, `rag_chunks_fts`).
+- **Safe Schema Migrations (`v1 -> v2 -> v3 -> v4`)**:
+  - Tracks schema version via `PRAGMA user_version` (`CURRENT_SCHEMA_VERSION = 4`).
+  - Before applying a migration to an existing database, automatically copies `<db>.bak_v{from}_{timestamp}` so user memories, RAG knowledge, experiences, and sessions remain recoverable.
+  - Preserves 100% of existing rows while adding v4 cognitive `layer` column, `rag_sources`, `rag_revisions`, `rag_entities`, `rag_relations`, `rag_chunk_embeddings`, `experiences`, and `attachments_registry`.
 
 ## 2. Memory Scopes & Metadata
 
@@ -54,7 +54,7 @@ SQLite FTS5's default `unicode61` tokenizer splits ASCII words cleanly but does 
 2. **Japanese-safe `LIKE` fallback** across `title`, `content`, and `tags` when FTS5 returns insufficient matches or contains CJK substrings.
 3. Access tracking (`last_accessed` updated on retrieval).
 
-Neural embedding models are intentionally omitted from `memories` to avoid external runtime dependencies and GPU/CPU contention. See Section 6 for the local hybrid RAG index used for web/local document collections.
+Neural embeddings are stored in `rag_chunk_embeddings` (384-dim `all-MiniLM-L6-v2` computed on Intel AI Boost NPU via `NINE-Core /nine/embeddings`) for Knowledge Base v4 RRF fusion. Cognitive memory layers (`working`/`episodic`/`semantic`/`procedural`/`user`/`project`) and conflict detection (`memory_conflicts`, `memory_forget`) are implemented in v4.
 
 ## 5. Token-Budgeted Pinned Memory Injection
 

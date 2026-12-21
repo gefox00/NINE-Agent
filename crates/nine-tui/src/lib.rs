@@ -77,7 +77,7 @@ impl TuiState {
             lines: vec![
                 Line::from(vec![
                     Span::styled(
-                        " NINE-Agent v0.2.0 ",
+                        " Sept（セプト） / NINE-Agent v0.3 ",
                         Style::default()
                             .fg(Color::Black)
                             .bg(Color::Cyan)
@@ -86,7 +86,7 @@ impl TuiState {
                     Span::raw(format!("  Workspace: {workspace}")),
                 ]),
                 Line::from(Span::styled(
-                    "Commands: /help  /mode  /execmode  /profile  /undo  /diff  /compact  /budget  /memory  /sessions  /clear  /quit",
+                    "Commands: /help /sept /skills /exp /kb /attach /mode /execmode /profile /undo /diff /compact /budget /memory /sessions /quit",
                     Style::default().fg(Color::DarkGray),
                 )),
                 Line::from(Span::styled(

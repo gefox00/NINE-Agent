@@ -561,6 +561,14 @@ pub struct BackendCapabilities {
     pub supports_prefix_cache: bool,
     pub supports_profile_switching: bool,
     pub supports_telemetry: bool,
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default)]
+    pub supports_embeddings: bool,
+    #[serde(default)]
+    pub supports_rerank: bool,
+    #[serde(default)]
+    pub supports_tokenize: bool,
     pub max_context_tokens: usize,
     pub max_concurrent_requests: usize,
 }
@@ -575,6 +583,10 @@ impl Default for BackendCapabilities {
             supports_prefix_cache: false,
             supports_profile_switching: false,
             supports_telemetry: false,
+            supports_vision: false,
+            supports_embeddings: false,
+            supports_rerank: false,
+            supports_tokenize: false,
             max_context_tokens: 32_768,
             max_concurrent_requests: 1,
         }
@@ -884,11 +896,145 @@ impl MemoryScope {
     }
 }
 
+/// Cognitive memory layer classification (Sept Knowledge & Skill Architecture v1.0).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryLayer {
+    Working,
+    Episodic,
+    #[default]
+    Semantic,
+    Procedural,
+    User,
+    Project,
+}
+
+impl MemoryLayer {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Episodic => "episodic",
+            Self::Semantic => "semantic",
+            Self::Procedural => "procedural",
+            Self::User => "user",
+            Self::Project => "project",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "working" => Some(Self::Working),
+            "episodic" => Some(Self::Episodic),
+            "semantic" => Some(Self::Semantic),
+            "procedural" => Some(Self::Procedural),
+            "user" => Some(Self::User),
+            "project" => Some(Self::Project),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle state for recorded task experiences.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExperienceStatus {
+    #[default]
+    Proposed,
+    Unverified,
+    Tested,
+    Verified,
+    Rejected,
+    Deprecated,
+}
+
+impl ExperienceStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::Unverified => "unverified",
+            Self::Tested => "tested",
+            Self::Verified => "verified",
+            Self::Rejected => "rejected",
+            Self::Deprecated => "deprecated",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "proposed" => Some(Self::Proposed),
+            "unverified" => Some(Self::Unverified),
+            "tested" => Some(Self::Tested),
+            "verified" => Some(Self::Verified),
+            "rejected" => Some(Self::Rejected),
+            "deprecated" => Some(Self::Deprecated),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle state for Dynamic Skill System packages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillLifecycleState {
+    #[default]
+    Draft,
+    SandboxTested,
+    Validated,
+    AwaitingApproval,
+    Active,
+    Revision,
+    Deprecated,
+}
+
+impl SkillLifecycleState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::SandboxTested => "sandbox_tested",
+            Self::Validated => "validated",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Active => "active",
+            Self::Revision => "revision",
+            Self::Deprecated => "deprecated",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "draft" => Some(Self::Draft),
+            "sandbox_tested" | "sandbox-tested" => Some(Self::SandboxTested),
+            "validated" => Some(Self::Validated),
+            "awaiting_approval" | "awaiting-approval" => Some(Self::AwaitingApproval),
+            "active" => Some(Self::Active),
+            "revision" => Some(Self::Revision),
+            "deprecated" => Some(Self::Deprecated),
+            _ => None,
+        }
+    }
+}
+
+/// Mandatory citation provenance returned by Hybrid RAG retrieval.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Citation {
+    pub source_id: i64,
+    pub document_id: i64,
+    pub chunk_id: i64,
+    pub source_path: String,
+    pub location: String,
+    pub relevance: f32,
+    pub retrieval_method: String,
+    pub excerpt: String,
+    pub revision: i32,
+    pub trust_status: String,
+}
+
 /// Persistent memory entry stored in SQLite + FTS5 (v0.2.0 metadata backward-compatible).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryEntry {
     pub id: i64,
     pub scope: String,
+    #[serde(default = "default_layer")]
+    pub layer: String,
     pub category: String,
     pub title: String,
     pub content: String,
@@ -907,6 +1053,10 @@ pub struct MemoryEntry {
     pub superseded_by: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+fn default_layer() -> String {
+    "semantic".to_string()
 }
 
 fn default_confidence() -> f32 {

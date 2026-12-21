@@ -2233,3 +2233,30 @@ setInterval(() => {
   }
 }, 6000);
 setInterval(updateApprovalCountdownsTick, 1000);
+
+
+// ---------- Sept v1.0 Mobile Managers ----------
+
+async function mLoadSeptManagers() {
+  const skEl = document.getElementById("mSkillList");
+  const exEl = document.getElementById("mExpList");
+  try {
+    const [sk, ex] = await Promise.all([
+      mFetch("/api/skills").then((r) => r.json()),
+      mFetch("/api/experiences").then((r) => r.json()),
+    ]);
+    if (skEl) {
+      skEl.innerHTML = (sk.skills || []).map((s) =>
+        `<div class="m-item"><div class="m-row" style="justify-content:space-between;"><b>🧩 ${escHtml(s.name)}</b><span class="m-pill">${escHtml(s.lifecycle)}</span></div><div class="m-muted">${escHtml(s.description)}</div></div>`
+      ).join("") || `<div class="m-muted">登録スキルなし</div>`;
+    }
+    if (exEl) {
+      exEl.innerHTML = (ex.experiences || []).slice(0, 8).map((it) => {
+        const e = it.experience;
+        return `<div class="m-item"><div class="m-row" style="justify-content:space-between;"><b>📈 #${Number(e.id)} ${escHtml(e.task)}</b><span class="m-pill">${escHtml(e.status)}</span></div><div class="m-muted">${escHtml((e.fix || e.result || "").slice(0, 100))}</div></div>`;
+      }).join("") || `<div class="m-muted">経験記録なし</div>`;
+    }
+  } catch {}
+}
+
+setTimeout(() => { if (!authRequired) mLoadSeptManagers(); }, 2000);

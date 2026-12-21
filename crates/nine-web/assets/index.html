@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NINE-Agent v0.2.0 — Rust 汎用コーディングエージェント IDE</title>
+  <title>Sept（セプト） / NINE-Agent — Local Autonomous Engineering Agent IDE</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -23,7 +23,7 @@
       <div class="hdr-left">
         <span class="logo">9A</span>
         <div>
-          <div class="title">NINE-Agent Rust Coding Agent IDE <span class="muted">v0.2.0</span></div>
+          <div class="title">Sept（セプト） <span class="muted">NINE-Agent v0.3</span></div>
           <div class="sub" id="wsPath">Workspace: -</div>
         </div>
       </div>
@@ -219,6 +219,31 @@
       <div class="card-sm">
         <div class="card-h">↩ ファイル変更チェックポイント</div>
         <div id="cpList" class="list" style="max-height:150px;overflow-y:auto;"></div>
+      </div>
+
+      <div class="card-sm">
+        <div class="row-sm" style="margin-bottom:6px;">
+          <div class="card-h" style="margin-bottom:0;">🧩 スキル管理 (Dynamic Skills)</div>
+          <button class="btn xs sec" type="button" onclick="loadSkills()">更新</button>
+        </div>
+        <div id="skillList" class="list" style="max-height:200px;overflow-y:auto;"></div>
+      </div>
+
+      <div class="card-sm">
+        <div class="row-sm" style="margin-bottom:6px;">
+          <div class="card-h" style="margin-bottom:0;">📈 経験学習 (Experience)</div>
+          <button class="btn xs sec" type="button" onclick="loadExperiences()">更新</button>
+        </div>
+        <div id="expList" class="list" style="max-height:200px;overflow-y:auto;"></div>
+      </div>
+
+      <div class="card-sm">
+        <div class="row-sm" style="margin-bottom:6px;">
+          <div class="card-h" style="margin-bottom:0;">⚡ 記憶矛盾チェック & KB v4</div>
+          <button class="btn xs sec" type="button" onclick="loadSeptExtras()">再取得</button>
+        </div>
+        <div id="septCapBox" class="muted" style="font-size:0.78rem;">確認中...</div>
+        <div id="memConflictBox" class="list" style="max-height:140px;overflow-y:auto;margin-top:6px;"></div>
       </div>
     </aside>
   </div>

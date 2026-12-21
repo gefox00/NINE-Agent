@@ -1,12 +1,14 @@
-//! Terminal command execution tool with timeout, output cap, and destructive command guardrails.
+//! Terminal command execution tool with timeout, output cap, cancellation support,
+//! `.kill_on_drop(true)` orphan-process protection, and destructive command guardrails.
 
 use crate::{AgentTool, ToolContext};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use nine_protocol::{ToolOutput, ToolRisk};
+use nine_protocol::{SideEffectClass, ToolCategory, ToolOutput, ToolRisk};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 const DENY_PATTERNS: &[&str] = &[
     "format c:",
@@ -28,10 +30,19 @@ impl AgentTool for RunCommandTool {
         "run_command"
     }
     fn description(&self) -> &str {
-        "Execute a PowerShell command inside the workspace with timeout and captured stdout/stderr."
+        "Execute a PowerShell command inside the workspace with timeout, cancellation, and captured stdout/stderr."
     }
     fn risk(&self) -> ToolRisk {
         ToolRisk::SystemAction
+    }
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Shell
+    }
+    fn side_effect(&self) -> SideEffectClass {
+        SideEffectClass::ProcessExec
+    }
+    fn cancellable(&self) -> bool {
+        true
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -46,6 +57,16 @@ impl AgentTool for RunCommandTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
+        self.execute_cancellable(args, ctx, CancellationToken::new())
+            .await
+    }
+
+    async fn execute_cancellable(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+        cancel: CancellationToken,
+    ) -> Result<ToolOutput> {
         let cmd_str = args
             .get("command")
             .and_then(|v| v.as_str())
@@ -69,18 +90,29 @@ impl AgentTool for RunCommandTool {
             .unwrap_or(60)
             .clamp(1, 300);
 
-        let fut = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", cmd_str])
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", cmd_str])
             .current_dir(&cwd)
-            .output();
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
 
-        let output = match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => return Ok(ToolOutput::err(format!("Failed to spawn PowerShell: {e}"))),
-            Err(_) => {
-                return Ok(ToolOutput::err(format!(
-                    "Command timed out after {timeout_secs}s"
-                )))
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return Ok(ToolOutput::err(format!("Failed to spawn PowerShell: {e}"))),
+        };
+
+        let output = tokio::select! {
+            _ = cancel.cancelled() => {
+                // child is dropped here -> kill_on_drop(true) terminates the PowerShell process
+                return Ok(ToolOutput::err("Command cancelled by user."));
+            }
+            res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()) => {
+                match res {
+                    Ok(Ok(o)) => o,
+                    Ok(Err(e)) => return Ok(ToolOutput::err(format!("PowerShell wait error: {e}"))),
+                    Err(_) => return Ok(ToolOutput::err(format!("Command timed out after {timeout_secs}s (process terminated)"))),
+                }
             }
         };
 

@@ -138,14 +138,22 @@ impl BrowserManager {
         }
         let Some(ws_url) = ws_url else {
             let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = std::fs::remove_dir_all(&profile_dir);
             return Err(anyhow!(
                 "Timed out waiting for Chromium CDP endpoint on port {port}"
             ));
         };
 
-        let (ws, _) = connect_async(&ws_url)
-            .await
-            .with_context(|| format!("CDP WS connect failed: {ws_url}"))?;
+        let (ws, _) = match connect_async(&ws_url).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = std::fs::remove_dir_all(&profile_dir);
+                return Err(anyhow!("CDP WS connect failed ({ws_url}): {e}"));
+            }
+        };
         let mut sess = BrowserSession {
             child,
             ws,
@@ -168,6 +176,7 @@ impl BrowserManager {
         if let Some(mut sess) = guard.take() {
             let _ = sess.ws.close(None).await;
             let _ = sess.child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), sess.child.wait()).await;
             let _ = std::fs::remove_dir_all(&sess.user_data_dir);
             Ok("Closed isolated browser session and cleaned temporary profile.".into())
         } else {
@@ -257,7 +266,9 @@ impl AgentTool for BrowserNavigateTool {
         ctx.browser.ensure_launched(headless).await?;
         {
             let mut guard = ctx.browser.inner.lock().await;
-            let sess = guard.as_mut().unwrap();
+            let sess = guard
+                .as_mut()
+                .ok_or_else(|| anyhow!("Browser session was closed before navigation completed"))?;
             sess.send_cdp("Page.navigate", json!({ "url": url }))
                 .await?;
         }

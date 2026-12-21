@@ -21,7 +21,12 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 
 .pill { padding: 3px 9px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; border: 1px solid var(--border); }
 .pill.ok { color: var(--ok); background: rgba(52,211,153,.13); border-color: rgba(52,211,153,.35); }
+.pill.warn { color: var(--warn); background: rgba(251,191,36,.14); border-color: rgba(251,191,36,.45); }
+.pill.bad { color: var(--bad); background: rgba(248,113,113,.15); border-color: rgba(248,113,113,.45); }
 .pill.muted { color: var(--muted); background: var(--panel); }
+
+.persist-banner { display: none; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 9px; background: rgba(248,113,113,.15); border: 1px solid var(--bad); color: var(--bad); font-weight: 600; font-size: 0.82rem; }
+.persist-banner.show { display: flex; }
 
 .pane { background: var(--elev); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
 .right-pane { border-right: none; border-left: 1px solid var(--border); padding: 10px; gap: 10px; overflow-y: auto; }

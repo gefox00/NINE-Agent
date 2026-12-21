@@ -51,9 +51,19 @@
     <main class="m-views">
       <!-- TAB 1: CHAT -->
       <section id="view-chat" class="m-view active">
-        <div class="m-session-bar"><span class="m-muted">セッション</span><b id="mActiveSessionTitle">-</b><span id="mActiveSessionId" class="m-mono m-muted">-</span></div>
+        <div class="m-session-bar">
+          <span class="m-muted">セッション</span>
+          <b id="mActiveSessionTitle">-</b>
+          <span id="mActiveSessionId" class="m-mono m-muted">-</span>
+          <span style="flex:1"></span>
+          <span id="mTurnState" class="m-pill">idle</span>
+        </div>
+        <div id="mPersistBanner" class="m-persist-banner" style="display:none;">
+          <span id="mPersistText">保存エラー</span>
+          <button class="m-btn xs sec" type="button" onclick="mHidePersistBanner()">×</button>
+        </div>
         <div id="mChatLog" class="m-chat-log">
-          <div class="m-sys">NINE-Agent モバイル UI 準備完了。PC のコード編集・コマンド・画面確認・ブラウザ操作・記憶管理をスマホから実行できます。</div>
+          <div class="m-sys">NINE-Agent v0.2.0 モバイル UI 準備完了。PC のコード編集・コマンド・画面確認・ブラウザ操作・記憶管理をスマホから実行できます。</div>
         </div>
 
         <!-- Touch Approval Sheet -->
@@ -75,12 +85,14 @@
           <button class="m-chip" type="button" onclick="mQuick('memory_list で保存済みの記憶を見せて')">🧠 記憶</button>
           <button class="m-chip" type="button" onclick="mUndo()">↩ Undo</button>
           <button class="m-chip" type="button" onclick="mCompact()">🗜 圧縮</button>
+          <button class="m-chip" type="button" onclick="mReloadSnapshot(activeSessionId, true)">🔄 再同期</button>
         </div>
 
         <!-- Composer -->
         <div class="m-composer">
           <button id="mMicBtn" class="m-icon-btn" type="button" onclick="toggleVoice()" title="音声入力">🎙</button>
           <textarea id="mPrompt" rows="1" placeholder="エージェントに指示を入力..."></textarea>
+          <button id="mCancelBtn" class="m-btn bad" type="button" onclick="mCancel()" style="display:none;height:42px;">⏹</button>
           <button id="mSendBtn" class="m-send-btn" type="button" onclick="mSend()">送信</button>
         </div>
       </section>
@@ -180,13 +192,30 @@
             <div class="m-bars" id="mGpuBars"></div>
             <div class="m-row" style="margin-top:10px;">
               <select id="mProfileSel" style="flex:1;">
-                <option value="CODING">CODING (高速)</option>
-                <option value="BALANCED">BALANCED (標準)</option>
-                <option value="AGENTIC">AGENTIC (32K)</option>
-                <option value="LONG_CONTEXT">LONG_CONTEXT (128K)</option>
+                <option value="BALANCED">BALANCED</option>
+                <option value="FAST_DECODE">FAST_DECODE</option>
+                <option value="FAST_PREFILL">FAST_PREFILL</option>
+                <option value="CODING">CODING</option>
+                <option value="AGENTIC">AGENTIC</option>
+                <option value="LONG_CONTEXT">LONG_CONTEXT</option>
+                <option value="LOW_POWER">LOW_POWER</option>
+                <option value="LOW_VRAM">LOW_VRAM</option>
                 <option value="VISION">VISION</option>
               </select>
               <button class="m-btn sm primary" type="button" onclick="mSwitchProfile()">切替</button>
+            </div>
+            <div class="m-row" style="margin-top:8px;">
+              <span class="m-muted">実行モード</span>
+              <select id="mExecModeSel" onchange="mChangeExecMode(this.value)" style="flex:1;">
+                <option value="auto">auto (動的ツール選択)</option>
+                <option value="chat">chat (ツールなし)</option>
+                <option value="coding">coding</option>
+                <option value="research">research</option>
+                <option value="desktop">desktop (PC操作)</option>
+                <option value="maker">maker (CAD/製作)</option>
+                <option value="maintenance">maintenance</option>
+                <option value="all_tools">all_tools (全ツール)</option>
+              </select>
             </div>
             <div class="m-row" style="margin-top:8px;">
               <span class="m-muted">承認モード</span>

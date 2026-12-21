@@ -4,7 +4,7 @@
 use crate::{AgentTool, ToolContext};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use nine_protocol::{ToolOutput, ToolRisk};
+use nine_protocol::{SideEffectClass, ToolCategory, ToolOutput, ToolRisk};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -85,21 +85,32 @@ impl McpManager {
         }
     }
 
+    pub fn load_config_checked(&self) -> Result<McpConfigFile> {
+        let Some(p) = &self.config_path else {
+            return Ok(McpConfigFile {
+                servers: BTreeMap::new(),
+            });
+        };
+        if !p.exists() {
+            return Ok(McpConfigFile {
+                servers: BTreeMap::new(),
+            });
+        }
+        let raw = std::fs::read_to_string(p)
+            .with_context(|| format!("Failed to read MCP config at {}", p.display()))?;
+        let cfg = serde_json::from_str::<McpConfigFile>(&raw)
+            .with_context(|| format!("Invalid JSON in MCP config at {}", p.display()))?;
+        Ok(cfg)
+    }
+
     pub fn load_config(&self) -> McpConfigFile {
-        if let Some(p) = &self.config_path {
-            if let Ok(raw) = std::fs::read_to_string(p) {
-                if let Ok(cfg) = serde_json::from_str::<McpConfigFile>(&raw) {
-                    return cfg;
-                }
-            }
-        }
-        McpConfigFile {
+        self.load_config_checked().unwrap_or(McpConfigFile {
             servers: BTreeMap::new(),
-        }
+        })
     }
 
     async fn get_or_connect(&self, server_name: &str) -> Result<Value> {
-        let cfg = self.load_config();
+        let cfg = self.load_config_checked()?;
         let spec = cfg
             .servers
             .get(server_name)
@@ -113,6 +124,7 @@ impl McpManager {
             let mut cmd = Command::new(&spec.command);
             cmd.args(&spec.args)
                 .envs(&spec.env)
+                .kill_on_drop(true)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null());
@@ -138,7 +150,7 @@ impl McpManager {
                     json!({
                         "protocolVersion": "2024-11-05",
                         "capabilities": {},
-                        "clientInfo": { "name": "nine-agent", "version": "0.1.0" }
+                        "clientInfo": { "name": "nine-agent", "version": "0.2.0" }
                     }),
                 )
                 .await?;
@@ -150,7 +162,9 @@ impl McpManager {
     pub async fn list_tools(&self, server_name: &str) -> Result<Value> {
         self.get_or_connect(server_name).await?;
         let mut guard = self.conns.lock().await;
-        let conn = guard.get_mut(server_name).unwrap();
+        let conn = guard
+            .get_mut(server_name)
+            .ok_or_else(|| anyhow!("MCP connection '{server_name}' closed unexpectedly"))?;
         conn.rpc("tools/list", json!({})).await
     }
 
@@ -162,7 +176,9 @@ impl McpManager {
     ) -> Result<Value> {
         self.get_or_connect(server_name).await?;
         let mut guard = self.conns.lock().await;
-        let conn = guard.get_mut(server_name).unwrap();
+        let conn = guard
+            .get_mut(server_name)
+            .ok_or_else(|| anyhow!("MCP connection '{server_name}' closed unexpectedly"))?;
         conn.rpc(
             "tools/call",
             json!({ "name": tool_name, "arguments": arguments }),
@@ -182,6 +198,9 @@ impl AgentTool for McpListToolsTool {
     }
     fn risk(&self) -> ToolRisk {
         ToolRisk::ReadOnly
+    }
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Mcp
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -223,6 +242,12 @@ impl AgentTool for McpCallTool {
     }
     fn risk(&self) -> ToolRisk {
         ToolRisk::SystemAction
+    }
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Mcp
+    }
+    fn side_effect(&self) -> SideEffectClass {
+        SideEffectClass::ExternalMcp
     }
     fn parameters_schema(&self) -> Value {
         json!({

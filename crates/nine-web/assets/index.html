@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NINE-Agent — Rust 汎用コーディングエージェント IDE</title>
+  <title>NINE-Agent v0.2.0 — Rust 汎用コーディングエージェント IDE</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -11,7 +11,7 @@
     <form class="login-card" onsubmit="return doLogin(event);">
       <div class="logo big">9A</div>
       <h1>NINE-Agent</h1>
-      <p class="muted">スマホから接続するには、起動時に設定した Web トークンを入力してください。</p>
+      <p class="muted">スマホ・リモートから接続するには、起動時に設定した Web トークンを入力してください。</p>
       <input id="tokenInput" type="password" placeholder="Web トークン" autocomplete="current-password" />
       <button class="btn" type="submit">接続する</button>
       <div id="loginErr" class="login-err"></div>
@@ -23,7 +23,7 @@
       <div class="hdr-left">
         <span class="logo">9A</span>
         <div>
-          <div class="title">NINE-Agent Rust Coding Agent IDE</div>
+          <div class="title">NINE-Agent Rust Coding Agent IDE <span class="muted">v0.2.0</span></div>
           <div class="sub" id="wsPath">Workspace: -</div>
         </div>
       </div>
@@ -33,17 +33,32 @@
         <button class="btn sm sec" onclick="newSession()" title="新しいセッション">＋ 新規</button>
         <button class="btn sm sec" onclick="showLeft('sessions', document.querySelectorAll('.ptab')[1])" title="セッション一覧">🕘 セッション</button>
         <button class="btn sm sec" onclick="openMobileModal()" title="スマホ接続 QR / URL">📱 スマホ接続</button>
+        <span id="wsPill" class="pill muted" title="WebSocket 接続状態">WS: 接続中</span>
         <span id="ncPill" class="pill muted">NINE-Core: 確認中...</span>
+        <select id="execModeSel" onchange="changeExecMode(this.value)" title="実行モード（動的ツール選択）">
+          <option value="auto" selected>Mode: auto (動的選択)</option>
+          <option value="chat">Mode: chat (ツールなし)</option>
+          <option value="coding">Mode: coding</option>
+          <option value="research">Mode: research</option>
+          <option value="desktop">Mode: desktop (PC操作)</option>
+          <option value="maker">Mode: maker (CAD/製作)</option>
+          <option value="maintenance">Mode: maintenance</option>
+          <option value="all_tools">Mode: all_tools (全ツール)</option>
+        </select>
         <select id="modeSel" onchange="changeMode(this.value)" title="承認ポリシー">
           <option value="suggest">suggest (都度確認)</option>
           <option value="auto-edit" selected>auto-edit (編集自動)</option>
           <option value="full-auto">full-auto (自律実行)</option>
         </select>
         <select id="profileSel" title="NINE-Core プロファイル切替">
-          <option value="CODING">CODING (110t/s)</option>
-          <option value="BALANCED" selected>BALANCED (68t/s)</option>
-          <option value="AGENTIC">AGENTIC (32K)</option>
-          <option value="LONG_CONTEXT">LONG_CONTEXT (128K)</option>
+          <option value="BALANCED" selected>BALANCED</option>
+          <option value="FAST_DECODE">FAST_DECODE</option>
+          <option value="FAST_PREFILL">FAST_PREFILL</option>
+          <option value="CODING">CODING</option>
+          <option value="AGENTIC">AGENTIC</option>
+          <option value="LONG_CONTEXT">LONG_CONTEXT</option>
+          <option value="LOW_POWER">LOW_POWER</option>
+          <option value="LOW_VRAM">LOW_VRAM</option>
           <option value="VISION">VISION</option>
         </select>
         <button class="btn sm sec" onclick="switchNineProfile()">エンジン切替</button>
@@ -72,7 +87,7 @@
         <div id="sessionList" class="list"></div>
       </div>
       <div id="left-tools" class="pane-body">
-        <div class="muted" style="margin-bottom:6px;">組み込み Rust ツール一覧（File / Patch / Git / Shell / PC-Use / CDP Browser / Memory / MCP）</div>
+        <div class="muted" style="margin-bottom:6px;">組み込み Rust ツール一覧（File / Patch / Git / Shell / PC-Use / CDP Browser / Memory / Context / MCP）</div>
         <div id="toolList" class="list"></div>
       </div>
     </aside>
@@ -83,10 +98,16 @@
         <span class="muted">現在のセッション</span>
         <b id="activeSessionTitle">-</b>
         <span id="activeSessionId" class="mono muted">-</span>
+        <span id="turnStateBadge" class="pill muted">idle</span>
         <span id="activeSessionMeta" class="muted"></span>
         <span style="flex:1"></span>
+        <button class="btn xs sec" onclick="reloadSessionSnapshot(activeSessionId, true)" title="最新状態を再取得">🔄 再同期</button>
         <button class="btn xs sec" onclick="doCompact()">🗜 圧縮</button>
         <button class="btn xs sec" onclick="doUndo()">↩ Undo</button>
+      </div>
+      <div id="persistBanner" class="persist-banner">
+        <span id="persistText">保存エラーが発生しました</span>
+        <button class="btn xs sec" type="button" onclick="hidePersistBanner()">閉じる</button>
       </div>
       <div id="approvalBanner" class="appr-banner">
         <div id="approvalText">ツール承認待ち</div>
@@ -97,7 +118,7 @@
         </div>
       </div>
       <div id="chatLog" class="chat-log">
-        <div class="sys-msg">NINE-Agent 起動完了。コード編集・コマンド実行・Windows PC操作・CDP ブラウザ操作・永続記憶検索を自然言語で指示してください。（`/help` でコマンド一覧）</div>
+        <div class="sys-msg">NINE-Agent v0.2.0 起動完了。コード編集・コマンド実行・Windows PC操作・CDP ブラウザ操作・永続記憶検索を自然言語で指示してください。（<code>/help</code> でコマンド一覧）</div>
       </div>
       <div class="quick-bar">
         <button class="btn xs sec" onclick="sendQuick('このワークスペースの構成を list_dir と git_status で調べて日本語で要約して')">🔍 プロジェクト把握</button>
@@ -106,8 +127,9 @@
         <button class="btn xs sec" onclick="sendQuick('nine_core_status で現在のGPU・推論エンジン状態を確認して')">⚡ GPU状態</button>
       </div>
       <div class="composer">
-        <textarea id="promptInput" placeholder="指示を入力（Ctrl+Enter / Enter で送信、/help でスラッシュコマンド）..." rows="2"></textarea>
-        <button id="sendBtn" class="btn" onclick="sendMessage()">送信</button>
+        <textarea id="promptInput" placeholder="指示を入力（Enter で送信、Shift+Enter で改行、/help でスラッシュコマンド）..." rows="2"></textarea>
+        <button id="cancelBtn" class="btn bad" type="button" onclick="cancelTurn()" style="display:none;">⏹ 中断</button>
+        <button id="sendBtn" class="btn" type="button" onclick="sendMessage()">送信</button>
       </div>
     </main>
 

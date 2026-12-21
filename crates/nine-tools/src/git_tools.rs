@@ -1,18 +1,36 @@
-//! Native Git inspection tools (`git_status`, `git_diff`, `git_log`).
+//! Native Git inspection tools (`git_status`, `git_diff`, `git_log`) with timeouts & cancellation.
 
 use crate::{AgentTool, ToolContext};
 use anyhow::Result;
 use async_trait::async_trait;
-use nine_protocol::{ToolOutput, ToolRisk};
+use nine_protocol::{ToolCategory, ToolOutput, ToolRisk};
 use serde_json::{json, Value};
+use std::time::Duration;
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
-async fn run_git(ws: &std::path::Path, args: &[&str]) -> Result<ToolOutput> {
-    let out = Command::new("git")
-        .args(args)
+async fn run_git(
+    ws: &std::path::Path,
+    args: &[&str],
+    cancel: CancellationToken,
+) -> Result<ToolOutput> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
         .current_dir(ws)
-        .output()
-        .await?;
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn()?;
+    let out = tokio::select! {
+        _ = cancel.cancelled() => return Ok(ToolOutput::err("Git command cancelled.")),
+        res = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()) => {
+            match res {
+                Ok(Ok(o)) => o,
+                Ok(Err(e)) => return Ok(ToolOutput::err(format!("git failed: {e}"))),
+                Err(_) => return Ok(ToolOutput::err("git command timed out after 30s")),
+            }
+        }
+    };
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let combined = if stderr.trim().is_empty() {
@@ -46,11 +64,30 @@ impl AgentTool for GitStatusTool {
     fn risk(&self) -> ToolRisk {
         ToolRisk::ReadOnly
     }
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Git
+    }
+    fn cancellable(&self) -> bool {
+        true
+    }
     fn parameters_schema(&self) -> Value {
         json!({ "type": "object", "properties": {} })
     }
     async fn execute(&self, _args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
-        run_git(&ctx.workspace, &["status", "--short", "--branch"]).await
+        run_git(
+            &ctx.workspace,
+            &["status", "--short", "--branch"],
+            CancellationToken::new(),
+        )
+        .await
+    }
+    async fn execute_cancellable(
+        &self,
+        _args: Value,
+        ctx: &ToolContext,
+        cancel: CancellationToken,
+    ) -> Result<ToolOutput> {
+        run_git(&ctx.workspace, &["status", "--short", "--branch"], cancel).await
     }
 }
 
@@ -66,6 +103,12 @@ impl AgentTool for GitDiffTool {
     fn risk(&self) -> ToolRisk {
         ToolRisk::ReadOnly
     }
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Git
+    }
+    fn cancellable(&self) -> bool {
+        true
+    }
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
@@ -76,6 +119,15 @@ impl AgentTool for GitDiffTool {
         })
     }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
+        self.execute_cancellable(args, ctx, CancellationToken::new())
+            .await
+    }
+    async fn execute_cancellable(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+        cancel: CancellationToken,
+    ) -> Result<ToolOutput> {
         let staged = args
             .get("staged")
             .and_then(|v| v.as_bool())
@@ -89,7 +141,7 @@ impl AgentTool for GitDiffTool {
             gargs.push("--");
             gargs.push(p);
         }
-        let mut res = run_git(&ctx.workspace, &gargs).await?;
+        let mut res = run_git(&ctx.workspace, &gargs, cancel).await?;
         if res.ok && res.content != "(clean)" {
             res.diff = Some(res.content.clone());
         }
@@ -109,6 +161,12 @@ impl AgentTool for GitLogTool {
     fn risk(&self) -> ToolRisk {
         ToolRisk::ReadOnly
     }
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Git
+    }
+    fn cancellable(&self) -> bool {
+        true
+    }
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
@@ -118,12 +176,26 @@ impl AgentTool for GitLogTool {
         })
     }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
+        self.execute_cancellable(args, ctx, CancellationToken::new())
+            .await
+    }
+    async fn execute_cancellable(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+        cancel: CancellationToken,
+    ) -> Result<ToolOutput> {
         let lim = args
             .get("limit")
             .and_then(|v| v.as_u64())
             .unwrap_or(15)
             .clamp(1, 50);
         let n_arg = format!("-n{lim}");
-        run_git(&ctx.workspace, &["log", &n_arg, "--oneline", "--decorate"]).await
+        run_git(
+            &ctx.workspace,
+            &["log", &n_arg, "--oneline", "--decorate"],
+            cancel,
+        )
+        .await
     }
 }

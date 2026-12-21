@@ -19,7 +19,7 @@ mod win_native {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::Path;
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::Foundation::{GlobalFree, BOOL, HWND, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -69,8 +69,20 @@ mod win_native {
             }
 
             let hdc_screen = GetDC(std::ptr::null_mut());
+            if hdc_screen.is_null() {
+                return Err(anyhow!("Win32 GetDC failed"));
+            }
             let hdc_mem = CreateCompatibleDC(hdc_screen);
+            if hdc_mem.is_null() {
+                ReleaseDC(std::ptr::null_mut(), hdc_screen);
+                return Err(anyhow!("Win32 CreateCompatibleDC failed"));
+            }
             let hbm = CreateCompatibleBitmap(hdc_screen, w, h);
+            if hbm.is_null() {
+                DeleteDC(hdc_mem);
+                ReleaseDC(std::ptr::null_mut(), hdc_screen);
+                return Err(anyhow!("Win32 CreateCompatibleBitmap failed"));
+            }
             let old_obj = SelectObject(hdc_mem, hbm);
 
             let ok = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY);
@@ -468,9 +480,18 @@ mod win_native {
                 return Err(anyhow!("GlobalAlloc failed"));
             }
             let dst = GlobalLock(hmem) as *mut u16;
+            if dst.is_null() {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return Err(anyhow!("GlobalLock returned null"));
+            }
             std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
             GlobalUnlock(hmem);
-            SetClipboardData(CF_UNICODETEXT, hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return Err(anyhow!("SetClipboardData failed"));
+            }
             CloseClipboard();
             Ok(())
         }
@@ -784,13 +805,20 @@ impl AgentTool for PcUiTreeTool {
         })
     }
     async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
-        let max_el = args
-            .get("max_elements")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(45)
-            .clamp(5, 150);
-        let ps = format!(
-            r#"Add-Type -AssemblyName UIAutomationClient;
+        #[cfg(not(windows))]
+        {
+            let _ = args;
+            return Ok(ToolOutput::err("pc_ui_tree requires Windows"));
+        }
+        #[cfg(windows)]
+        {
+            let max_el = args
+                .get("max_elements")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(45)
+                .clamp(5, 150);
+            let ps = format!(
+                r#"Add-Type -AssemblyName UIAutomationClient;
 $el = [System.Windows.Automation.AutomationElement]::FocusedElement;
 if (-not $el) {{ Write-Output 'No focused element'; exit 0 }}
 $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker;
@@ -815,19 +843,32 @@ foreach ($c in $all) {{
     if ($n -ge {max_el}) {{ break }}
   }}
 }}"#
-        );
-        let out = tokio::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-            .output()
-            .await?;
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
-        if text.trim().is_empty() {
-            let err = String::from_utf8_lossy(&out.stderr).to_string();
-            Ok(ToolOutput::err(format!(
-                "UI Automation returned no elements. {err}"
-            )))
-        } else {
-            Ok(ToolOutput::ok(text))
+            );
+            let child = tokio::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                .kill_on_drop(true)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?;
+            let out = match tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                child.wait_with_output(),
+            )
+            .await
+            {
+                Ok(Ok(o)) => o,
+                Ok(Err(e)) => return Ok(ToolOutput::err(format!("UI Automation error: {e}"))),
+                Err(_) => return Ok(ToolOutput::err("UI Automation query timed out after 15s")),
+            };
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            if text.trim().is_empty() {
+                let err = String::from_utf8_lossy(&out.stderr).to_string();
+                Ok(ToolOutput::err(format!(
+                    "UI Automation returned no elements. {err}"
+                )))
+            } else {
+                Ok(ToolOutput::ok(text))
+            }
         }
     }
 }

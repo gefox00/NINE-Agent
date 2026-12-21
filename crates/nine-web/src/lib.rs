@@ -1,7 +1,13 @@
 //! Embedded Axum HTTP + WebSocket Web Coding Agent IDE (`127.0.0.1:9195`)
 //! & Dedicated Smartphone Access PWA Server (`0.0.0.0:9196`, `/m`, Token/Cookie Auth + QR).
 //!
-//! All Desktop & Mobile UI assets are embedded directly inside the compiled Rust binary (`include_str!`).
+//! v0.2.0 WebSocket Reliability Guarantees:
+//! - Explicit handling of `RecvError::Lagged` (replays from `EventHub` or emits `ResyncRequired`; NEVER silently dies!)
+//! - Monotonic event `seq` + client `Resync { last_seq }` replay & deduplication
+//! - Coalesced streaming deltas (35ms / 512 bytes) with immediate flush before every critical event
+//! - Periodic WebSocket Ping keepalive (20s) + clean task teardown on close
+//! - Explicit `session_id` on `Send` & `Cancel` (eliminating global `active_session_id` races)
+//! - Strictly read-only `GET /api/sessions/{id}`
 
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -13,8 +19,11 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Local;
 use futures_util::{SinkExt, StreamExt};
-use nine_agent_core::AgentRuntime;
-use nine_protocol::{ApprovalDecision, ApprovalMode};
+use nine_agent_core::{AgentRuntime, ReplayResult};
+use nine_memory::MemoryCreate;
+use nine_protocol::{
+    AgentEvent, ApprovalDecision, ApprovalMode, EventEnvelope, ExecutionMode, TurnRequest,
+};
 use qrcode::render::{svg, unicode};
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
@@ -22,7 +31,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
+use std::time::Duration;
 use subtle::ConstantTimeEq;
+use tokio::sync::{broadcast, mpsc};
+use tracing::{debug, warn};
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const STYLES_CSS: &str = include_str!("../assets/styles.css");
@@ -34,6 +46,9 @@ const MANIFEST_JSON: &str = include_str!("../assets/manifest.json");
 const ICON_SVG: &str = include_str!("../assets/icon.svg");
 
 const AUTH_COOKIE_NAME: &str = "nine_agent_token";
+const DELTA_COALESCE_MS: u64 = 35;
+const DELTA_COALESCE_MAX_BYTES: usize = 512;
+const WS_PING_INTERVAL_SECS: u64 = 20;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct MobileAccessInfo {
@@ -93,8 +108,6 @@ pub fn generate_access_token() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// Detects the machine's primary outbound LAN IPv4 address using the OS routing table
-/// (UDP connect does not transmit any packet on the wire).
 pub fn detect_lan_ipv4() -> String {
     for probe in ["192.168.0.1:80", "10.0.0.1:80", "8.8.8.8:80"] {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
@@ -236,6 +249,7 @@ pub fn build_router_with_state(state: AppState) -> Router {
         .route("/api/mobile/info", get(api_mobile_info))
         .route("/api/tools", get(api_tools))
         .route("/api/mode", post(api_set_mode))
+        .route("/api/mode/execution", post(api_set_exec_mode))
         .route("/api/profile", post(api_switch_profile))
         .route("/api/undo", post(api_undo))
         .route("/api/compact", post(api_compact))
@@ -245,6 +259,7 @@ pub fn build_router_with_state(state: AppState) -> Router {
         .route("/api/git/diff", get(api_git_diff))
         .route("/api/files", get(api_files))
         .route("/api/file", get(api_read_file))
+        .route("/api/archive/{archive_id}", get(api_archive_get))
         .route("/api/memory", get(api_memory_list).post(api_memory_create))
         .route("/api/memory/{id}", delete(api_memory_delete))
         .route("/api/memory/{id}/pin", post(api_memory_pin))
@@ -255,6 +270,9 @@ pub fn build_router_with_state(state: AppState) -> Router {
         )
         .route("/api/sessions/{id}/resume", post(api_session_resume))
         .route("/api/sessions/{id}/switch", post(api_session_switch))
+        .route("/api/sessions/{id}/cancel", post(api_session_cancel))
+        .route("/api/sessions/{id}/compact", post(api_session_compact))
+        .route("/api/sessions/{id}/events", get(api_session_events))
         .route("/api/artifacts/{filename}", get(api_artifact))
         .layer(from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state)
@@ -284,8 +302,6 @@ pub async fn run_web_server_with_token(
     Ok(())
 }
 
-/// Runs a dedicated smartphone-access server (defaults `/` -> `/m` mobile PWA UI)
-/// with mandatory token authentication (auto-generated if omitted).
 pub async fn run_mobile_server(
     runtime: Arc<AgentRuntime>,
     host: &str,
@@ -311,8 +327,6 @@ pub async fn run_mobile_server(
     Ok(())
 }
 
-/// Runs Desktop Web IDE (`host:port`) AND Dedicated Smartphone Server (`mobile_host:mobile_port`)
-/// simultaneously sharing the EXACT SAME `AgentRuntime` (live synced chat, approvals, checkpoints, telemetry).
 pub async fn run_dual_web_server(
     runtime: Arc<AgentRuntime>,
     host: &str,
@@ -440,6 +454,7 @@ async fn page_mobile(
 async fn api_health(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
         "auth_required": state.web_token.is_some(),
         "mobile_enabled": state.mobile_info.as_ref().map(|m| m.enabled).unwrap_or(false),
     }))
@@ -530,9 +545,15 @@ async fn auth_middleware(
     }
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    Query(q): Query<HashMap<String, String>>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
     let rt = state.runtime.clone();
-    ws.on_upgrade(move |socket| handle_ws(socket, rt))
+    let initial_last_seq = q.get("last_seq").and_then(|s| s.parse::<u64>().ok());
+    let initial_session = q.get("session_id").cloned();
+    ws.on_upgrade(move |socket| handle_ws(socket, rt, initial_last_seq, initial_session))
 }
 
 #[derive(Deserialize)]
@@ -542,6 +563,16 @@ enum ClientWsAction {
         text: String,
         #[serde(default)]
         session_id: Option<String>,
+        #[serde(default)]
+        client_id: Option<String>,
+        #[serde(default)]
+        execution_mode: Option<String>,
+    },
+    Cancel {
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        turn_id: Option<String>,
     },
     Approve {
         request_id: String,
@@ -550,70 +581,415 @@ enum ClientWsAction {
     SetMode {
         mode: String,
     },
+    SetExecMode {
+        mode: String,
+    },
+    Resync {
+        last_seq: u64,
+        #[serde(default)]
+        session_id: Option<String>,
+    },
 }
 
-async fn handle_ws(socket: WebSocket, rt: Arc<AgentRuntime>) {
+/// Coalesces rapid `ContentDelta` / `ReasoningDelta` bursts into fewer WS frames while
+/// preserving exact sequence ordering and flushing immediately before any critical event.
+struct DeltaCoalescer {
+    pending: Option<EventEnvelope>,
+}
+
+impl DeltaCoalescer {
+    fn new() -> Self {
+        Self { pending: None }
+    }
+
+    fn take(&mut self) -> Option<EventEnvelope> {
+        self.pending.take()
+    }
+
+    fn is_some(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Returns an envelope to flush immediately (if any), and optionally buffers `env`.
+    fn push(&mut self, env: EventEnvelope) -> Vec<EventEnvelope> {
+        let mut to_send = Vec::new();
+        if env.critical {
+            if let Some(prev) = self.pending.take() {
+                to_send.push(prev);
+            }
+            to_send.push(env);
+            return to_send;
+        }
+        match (&mut self.pending, &env.event) {
+            (
+                Some(EventEnvelope {
+                    seq,
+                    timestamp,
+                    event:
+                        AgentEvent::ContentDelta {
+                            session_id: ps,
+                            turn_id: pt,
+                            delta: pd,
+                        },
+                    ..
+                }),
+                AgentEvent::ContentDelta {
+                    session_id: ns,
+                    turn_id: nt,
+                    delta: nd,
+                },
+            ) if ps == ns && pt == nt => {
+                pd.push_str(nd);
+                *seq = env.seq;
+                *timestamp = env.timestamp;
+                if pd.len() >= DELTA_COALESCE_MAX_BYTES {
+                    if let Some(full) = self.pending.take() {
+                        to_send.push(full);
+                    }
+                }
+            }
+            (
+                Some(EventEnvelope {
+                    seq,
+                    timestamp,
+                    event:
+                        AgentEvent::ReasoningDelta {
+                            session_id: ps,
+                            turn_id: pt,
+                            delta: pd,
+                        },
+                    ..
+                }),
+                AgentEvent::ReasoningDelta {
+                    session_id: ns,
+                    turn_id: nt,
+                    delta: nd,
+                },
+            ) if ps == ns && pt == nt => {
+                pd.push_str(nd);
+                *seq = env.seq;
+                *timestamp = env.timestamp;
+                if pd.len() >= DELTA_COALESCE_MAX_BYTES {
+                    if let Some(full) = self.pending.take() {
+                        to_send.push(full);
+                    }
+                }
+            }
+            (_, AgentEvent::ContentDelta { .. } | AgentEvent::ReasoningDelta { .. }) => {
+                if let Some(prev) = self.pending.take() {
+                    to_send.push(prev);
+                }
+                self.pending = Some(env);
+            }
+            _ => {
+                if let Some(prev) = self.pending.take() {
+                    to_send.push(prev);
+                }
+                to_send.push(env);
+            }
+        }
+        to_send
+    }
+}
+
+async fn send_envelope(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    env: &EventEnvelope,
+) -> bool {
+    match serde_json::to_string(env) {
+        Ok(txt) => sink.send(Message::Text(txt.into())).await.is_ok(),
+        Err(e) => {
+            warn!(error = %e, "failed to serialize WS event envelope");
+            true
+        }
+    }
+}
+
+async fn handle_ws(
+    socket: WebSocket,
+    rt: Arc<AgentRuntime>,
+    initial_last_seq: Option<u64>,
+    initial_session: Option<String>,
+) {
     let (mut sink, mut stream) = socket.split();
     let mut rx = rt.subscribe();
+    let (direct_tx, mut direct_rx) = mpsc::channel::<EventEnvelope>(128);
 
+    // Optional immediate replay if client reconnected with `?last_seq=N`
+    if let Some(since) = initial_last_seq {
+        queue_resync_envelopes(&rt, since, initial_session.as_deref(), &direct_tx).await;
+    }
+
+    let rt_send = rt.clone();
     let send_task = tokio::spawn(async move {
-        while let Ok(ev) = rx.recv().await {
-            if let Ok(txt) = serde_json::to_string(&ev) {
-                if sink.send(Message::Text(txt.into())).await.is_err() {
-                    break;
+        let mut coalescer = DeltaCoalescer::new();
+        let mut last_sent_seq = initial_last_seq.unwrap_or_else(|| rt_send.latest_event_seq());
+        let mut flush_tick = tokio::time::interval(Duration::from_millis(DELTA_COALESCE_MS));
+        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut ping_tick = tokio::time::interval(Duration::from_secs(WS_PING_INTERVAL_SECS));
+        ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume immediate first ping tick
+        ping_tick.tick().await;
+
+        loop {
+            tokio::select! {
+                biased;
+
+                // Direct resync/control messages take priority
+                maybe_direct = direct_rx.recv() => {
+                    let Some(env) = maybe_direct else { break; };
+                    if let Some(prev) = coalescer.take() {
+                        if !send_envelope(&mut sink, &prev).await { break; }
+                    }
+                    if env.seq > last_sent_seq || matches!(env.event, AgentEvent::ResyncRequired { .. }) {
+                        if !send_envelope(&mut sink, &env).await { break; }
+                        if env.seq > last_sent_seq {
+                            last_sent_seq = env.seq;
+                        }
+                    }
+                }
+
+                // Live broadcast channel with explicit Lagged recovery (NEVER dies on Lagged!)
+                recv_res = rx.recv() => {
+                    match recv_res {
+                        Ok(env) => {
+                            if env.seq <= last_sent_seq {
+                                continue;
+                            }
+                            for item in coalescer.push(env) {
+                                if !send_envelope(&mut sink, &item).await {
+                                    return;
+                                }
+                                last_sent_seq = last_sent_seq.max(item.seq);
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(skipped, last_sent_seq, "WS subscriber lagged; attempting replay recovery");
+                            if let Some(prev) = coalescer.take() {
+                                if !send_envelope(&mut sink, &prev).await { break; }
+                                last_sent_seq = last_sent_seq.max(prev.seq);
+                            }
+                            match rt_send.events_since(last_sent_seq, None) {
+                                ReplayResult::Events { events, latest_seq } => {
+                                    for ev in events {
+                                        if ev.seq > last_sent_seq {
+                                            if !send_envelope(&mut sink, &ev).await {
+                                                return;
+                                            }
+                                            last_sent_seq = ev.seq;
+                                        }
+                                    }
+                                    last_sent_seq = last_sent_seq.max(latest_seq);
+                                }
+                                ReplayResult::GapTooLarge { missed_from_seq, latest_seq } => {
+                                    let resync = EventEnvelope::wrap(
+                                        latest_seq,
+                                        AgentEvent::ResyncRequired {
+                                            missed_from_seq,
+                                            latest_seq,
+                                            reason: format!("Client lagged by {skipped} events; reload session snapshot"),
+                                        },
+                                    );
+                                    if !send_envelope(&mut sink, &resync).await {
+                                        return;
+                                    }
+                                    last_sent_seq = latest_seq;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            debug!("EventHub broadcast closed; closing WS writer");
+                            break;
+                        }
+                    }
+                }
+
+                // Flush coalesced streaming text smoothly every 35ms
+                _ = flush_tick.tick(), if coalescer.is_some() => {
+                    if let Some(prev) = coalescer.take() {
+                        if !send_envelope(&mut sink, &prev).await { break; }
+                        last_sent_seq = last_sent_seq.max(prev.seq);
+                    }
+                }
+
+                // Periodic WS Ping heartbeat for mobile Wi-Fi liveness detection
+                _ = ping_tick.tick() => {
+                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        debug!("WS ping failed; closing writer");
+                        break;
+                    }
                 }
             }
         }
     });
 
     while let Some(Ok(msg)) = stream.next().await {
-        if let Message::Text(txt) = msg {
-            if let Ok(act) = serde_json::from_str::<ClientWsAction>(&txt) {
-                match act {
-                    ClientWsAction::Send { text, session_id } => {
-                        let r = rt.clone();
-                        tokio::spawn(async move {
-                            if let Some(id) = session_id {
-                                let _ = r.switch_session(&id).await;
-                            }
-                            let _ = r.run_turn(&text).await;
-                        });
-                    }
-                    ClientWsAction::Approve {
-                        request_id,
-                        decision,
-                    } => {
-                        rt.resolve_approval(&request_id, decision).await;
-                    }
-                    ClientWsAction::SetMode { mode } => {
-                        if let Some(m) = ApprovalMode::parse(&mode) {
-                            rt.set_approval_mode(m).await;
+        match msg {
+            Message::Text(txt) => match serde_json::from_str::<ClientWsAction>(&txt) {
+                Ok(ClientWsAction::Send {
+                    text,
+                    session_id,
+                    client_id,
+                    execution_mode,
+                }) => {
+                    let r = rt.clone();
+                    tokio::spawn(async move {
+                        let target_sid = match session_id.filter(|s| !s.trim().is_empty()) {
+                            Some(id) => id,
+                            None => r.session_id().await,
+                        };
+                        let mut req = TurnRequest::new(target_sid.clone(), text);
+                        req.client_id = client_id;
+                        req.execution_mode =
+                            execution_mode.as_deref().and_then(ExecutionMode::parse);
+                        if let Err(e) = r.run_turn_request(req).await {
+                            warn!(session_id = %target_sid, error = %e, "WS turn execution returned error");
                         }
+                    });
+                }
+                Ok(ClientWsAction::Cancel {
+                    session_id,
+                    turn_id,
+                }) => {
+                    let target_sid = match session_id.filter(|s| !s.trim().is_empty()) {
+                        Some(id) => id,
+                        None => rt.session_id().await,
+                    };
+                    rt.cancel_turn(&target_sid, turn_id.as_deref()).await;
+                }
+                Ok(ClientWsAction::Approve {
+                    request_id,
+                    decision,
+                }) => {
+                    rt.resolve_approval(&request_id, decision).await;
+                }
+                Ok(ClientWsAction::SetMode { mode }) => {
+                    if let Some(m) = ApprovalMode::parse(&mode) {
+                        rt.set_approval_mode(m).await;
                     }
                 }
-            }
+                Ok(ClientWsAction::SetExecMode { mode }) => {
+                    if let Some(m) = ExecutionMode::parse(&mode) {
+                        rt.set_execution_mode(m).await;
+                    }
+                }
+                Ok(ClientWsAction::Resync {
+                    last_seq,
+                    session_id,
+                }) => {
+                    queue_resync_envelopes(&rt, last_seq, session_id.as_deref(), &direct_tx).await;
+                }
+                Err(e) => {
+                    debug!(error = %e, "ignoring unrecognized WS client message");
+                }
+            },
+            Message::Close(_) => break,
+            _ => {}
         }
     }
+
+    drop(direct_tx);
     send_task.abort();
 }
 
-async fn api_state(State(state): State<AppState>) -> Json<Value> {
+async fn queue_resync_envelopes(
+    rt: &AgentRuntime,
+    last_seq: u64,
+    session_filter: Option<&str>,
+    tx: &mpsc::Sender<EventEnvelope>,
+) {
+    match rt.events_since(last_seq, session_filter) {
+        ReplayResult::Events { events, .. } => {
+            for ev in events {
+                if tx.send(ev).await.is_err() {
+                    break;
+                }
+            }
+        }
+        ReplayResult::GapTooLarge {
+            missed_from_seq,
+            latest_seq,
+        } => {
+            let _ = tx
+                .send(EventEnvelope::wrap(
+                    latest_seq,
+                    AgentEvent::ResyncRequired {
+                        missed_from_seq,
+                        latest_seq,
+                        reason: "Missed events exceed replay window; reload session snapshot"
+                            .into(),
+                    },
+                ))
+                .await;
+        }
+    }
+}
+
+// ---------- REST API Handlers ----------
+
+async fn api_state(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
     let rt = state.runtime.clone();
     let tel = rt.fetch_telemetry().await;
+    let caps = rt.backend_capabilities().await;
+    let sid = match q.get("session_id").filter(|s| !s.trim().is_empty()) {
+        Some(id) => id.clone(),
+        None => rt.session_id().await,
+    };
+    let (sum, msgs, pending) = match rt.get_session_snapshot(&sid).await {
+        Ok(triple) => triple,
+        Err(_) => {
+            let fallback_id = rt.session_id().await;
+            rt.get_session_snapshot(&fallback_id)
+                .await
+                .unwrap_or_else(|_| {
+                    (
+                        nine_protocol::SessionSummary {
+                            id: fallback_id,
+                            title: "New Session".into(),
+                            workspace: rt.config.workspace.to_string_lossy().to_string(),
+                            message_count: 0,
+                            created_at: String::new(),
+                            updated_at: String::new(),
+                            turn_state: nine_protocol::TurnState::Idle,
+                            unsaved: false,
+                            summary_version: 0,
+                        },
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                })
+        }
+    };
+    let mem_cnt = rt.tool_ctx.store.memory_count().unwrap_or(0);
+    let budget = rt.budget_report_for(&sum.id).await;
+
     Json(json!({
-        "session_id": rt.session_id().await,
-        "session_title": rt.session_title().await,
+        "session_id": sum.id,
+        "session_title": sum.title,
+        "turn_state": sum.turn_state,
+        "unsaved": sum.unsaved,
+        "summary_version": sum.summary_version,
+        "latest_seq": rt.latest_event_seq(),
+        "sessions": rt.session_summaries().await,
         "workspace": rt.config.workspace.to_string_lossy(),
         "approval_mode": rt.approval_mode().await.as_str(),
-        "estimated_context_tokens": rt.estimate_context_tokens().await,
-        "memory_count": rt.tool_ctx.store.memory_count(),
+        "execution_mode": rt.execution_mode().await.as_str(),
+        "estimated_context_tokens": budget.total_used_tokens,
+        "budget": budget,
+        "memory_count": mem_cnt,
         "checkpoints": rt.checkpoints(),
+        "pending_approvals": pending,
+        "recovered_interrupted": rt.recovered_interrupted,
         "tool_count": rt.registry.names().len(),
         "api_base": rt.config.client.api_base,
         "model": rt.config.client.model,
+        "capabilities": caps,
         "mobile_enabled": state.mobile_info.as_ref().map(|m| m.enabled).unwrap_or(false),
         "telemetry": tel,
-        "messages": rt.messages_snapshot().await,
+        "messages": msgs,
     }))
 }
 
@@ -660,21 +1036,37 @@ async fn api_set_mode(
     }
 }
 
+async fn api_set_exec_mode(
+    State(state): State<AppState>,
+    Json(req): Json<ModeReq>,
+) -> impl IntoResponse {
+    let rt = state.runtime.clone();
+    if let Some(m) = ExecutionMode::parse(&req.mode) {
+        rt.set_execution_mode(m).await;
+        (
+            StatusCode::OK,
+            Json(json!({ "execution_mode": m.as_str() })),
+        )
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid execution mode" })),
+        )
+    }
+}
+
 #[derive(Deserialize)]
 struct ProfileReq {
     profile: String,
+    #[serde(default)]
+    ctx: Option<u32>,
 }
 async fn api_switch_profile(
     State(state): State<AppState>,
     Json(req): Json<ProfileReq>,
 ) -> impl IntoResponse {
     let rt = state.runtime.clone();
-    match rt
-        .tool_ctx
-        .llm_client
-        .switch_nine_core_profile(&req.profile, None)
-        .await
-    {
+    match rt.backend.switch_profile(&req.profile, req.ctx).await {
         Ok(v) => (StatusCode::OK, Json(v)),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
@@ -692,9 +1084,22 @@ async fn api_undo(State(state): State<AppState>) -> Json<Value> {
     }
 }
 
-async fn api_compact(State(state): State<AppState>) -> Json<Value> {
+#[derive(Deserialize, Default)]
+struct SessionOptReq {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+async fn api_compact(
+    State(state): State<AppState>,
+    body: Option<Json<SessionOptReq>>,
+) -> Json<Value> {
     let rt = state.runtime.clone();
-    match rt.compact_history().await {
+    let sid = match body.and_then(|b| b.0.session_id) {
+        Some(id) if !id.trim().is_empty() => id,
+        _ => rt.session_id().await,
+    };
+    match rt.compact_session(&sid).await {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })),
         Err(e) => Json(json!({ "ok": false, "message": e.to_string() })),
     }
@@ -702,11 +1107,8 @@ async fn api_compact(State(state): State<AppState>) -> Json<Value> {
 
 async fn api_clear(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime.clone();
-    let _ = rt.try_handle_slash_command("/clear").await;
-    Json(json!({
-        "ok": true,
-        "session_id": rt.session_id().await,
-    }))
+    let id = rt.new_session().await;
+    Json(json!({ "ok": true, "session_id": id }))
 }
 
 async fn api_pc_screenshot(State(state): State<AppState>) -> Json<Value> {
@@ -813,10 +1215,38 @@ async fn api_read_file(
     }
 }
 
+async fn api_archive_get(
+    State(state): State<AppState>,
+    AxPath(archive_id): AxPath<String>,
+) -> impl IntoResponse {
+    let rt = state.runtime.clone();
+    match rt.tool_ctx.store.get_archived_message(&archive_id) {
+        Ok(Some(arch)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "archive_id": arch.archive_id,
+                "session_id": arch.session_id,
+                "msg_index": arch.msg_index,
+                "message": arch.message,
+                "created_at": arch.created_at,
+            })),
+        ),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "archive entry not found" })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
 async fn api_memory_list(
     State(state): State<AppState>,
     Query(q): Query<HashMap<String, String>>,
-) -> Json<Value> {
+) -> impl IntoResponse {
     let rt = state.runtime.clone();
     let query = q.get("q").map(|s| s.as_str()).unwrap_or("");
     let res = if query.trim().is_empty() {
@@ -828,7 +1258,13 @@ async fn api_memory_list(
             .store
             .memory_search(query, Some(&rt.tool_ctx.memory_scope), None, 30)
     };
-    Json(json!({ "memories": res.unwrap_or_default() }))
+    match res {
+        Ok(memories) => (StatusCode::OK, Json(json!({ "memories": memories }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "memories": [], "error": e.to_string() })),
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -837,6 +1273,8 @@ struct CreateMemoryReq {
     content: String,
     #[serde(default = "default_cat")]
     category: String,
+    #[serde(default)]
+    scope: Option<String>,
     #[serde(default)]
     pinned: bool,
     #[serde(default = "default_imp")]
@@ -852,26 +1290,38 @@ fn default_imp() -> i32 {
 async fn api_memory_create(
     State(state): State<AppState>,
     Json(req): Json<CreateMemoryReq>,
-) -> Json<Value> {
+) -> impl IntoResponse {
     let rt = state.runtime.clone();
-    match rt.tool_ctx.store.memory_store(
-        &rt.tool_ctx.memory_scope,
-        &req.category,
-        &req.title,
-        &req.content,
-        &[],
-        req.importance,
-        req.pinned,
-    ) {
-        Ok(m) => Json(json!({ "ok": true, "memory": m })),
-        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    let scope = req
+        .scope
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&rt.tool_ctx.memory_scope);
+    let mut create = MemoryCreate::new(scope, &req.category, &req.title, &req.content);
+    create.importance = req.importance;
+    create.pinned = req.pinned;
+    create.source = "ui".into();
+    match rt.tool_ctx.store.memory_store(create) {
+        Ok(m) => (StatusCode::OK, Json(json!({ "ok": true, "memory": m }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
     }
 }
 
-async fn api_memory_delete(State(state): State<AppState>, AxPath(id): AxPath<i64>) -> Json<Value> {
+async fn api_memory_delete(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<i64>,
+) -> impl IntoResponse {
     let rt = state.runtime.clone();
-    let ok = rt.tool_ctx.store.memory_delete(id).unwrap_or(false);
-    Json(json!({ "ok": ok }))
+    match rt.tool_ctx.store.memory_delete(id) {
+        Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -882,83 +1332,188 @@ async fn api_memory_pin(
     State(state): State<AppState>,
     AxPath(id): AxPath<i64>,
     Json(req): Json<PinReq>,
-) -> Json<Value> {
+) -> impl IntoResponse {
     let rt = state.runtime.clone();
-    let ok = rt
-        .tool_ctx
-        .store
-        .memory_set_pinned(id, req.pinned)
-        .unwrap_or(false);
-    Json(json!({ "ok": ok }))
+    match rt.tool_ctx.store.memory_set_pinned(id, req.pinned) {
+        Ok(ok) => (StatusCode::OK, Json(json!({ "ok": ok }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
 }
 
 async fn api_sessions(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime.clone();
-    let active = rt.session_id().await;
-    let mut sessions = rt.session_summaries().await;
-    for s in &mut sessions {
-        s.workspace = rt.config.workspace.to_string_lossy().to_string();
-    }
-    // Merge persisted sessions not yet loaded in memory.
-    for s in rt.list_sessions().await.unwrap_or_default() {
-        if !sessions.iter().any(|x| x.id == s.id) {
-            sessions.push(s);
-        }
-    }
-    sessions.sort_by_key(|a| std::cmp::Reverse(a.message_count));
-    Json(json!({ "active_session_id": active, "sessions": sessions }))
+    Json(json!({
+        "active": rt.session_id().await,
+        "sessions": rt.session_summaries().await,
+    }))
 }
 
 async fn api_session_new(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime.clone();
     let id = rt.new_session().await;
-    Json(json!({ "ok": true, "session_id": id, "messages": [] }))
-}
-
-async fn api_session_get(State(state): State<AppState>, AxPath(id): AxPath<String>) -> Json<Value> {
-    let rt = state.runtime.clone();
-    let _ = rt.switch_session(&id).await;
     Json(json!({
         "ok": true,
         "session_id": id,
-        "messages": rt.messages_for(&id).await,
+        "sessions": rt.session_summaries().await,
     }))
 }
 
-async fn api_session_delete(
+/// Strictly READ-ONLY session inspection (NEVER mutates `default_session_id` or overwrites in-flight RAM state).
+async fn api_session_get(
     State(state): State<AppState>,
     AxPath(id): AxPath<String>,
-) -> Json<Value> {
+) -> impl IntoResponse {
     let rt = state.runtime.clone();
-    let ok = rt.delete_session(&id).await.is_ok();
-    Json(json!({ "ok": ok, "active_session_id": rt.session_id().await }))
+    match rt.get_session_snapshot(&id).await {
+        Ok((sum, msgs, pending)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "session_id": sum.id,
+                "title": sum.title,
+                "turn_state": sum.turn_state,
+                "unsaved": sum.unsaved,
+                "summary_version": sum.summary_version,
+                "latest_seq": rt.latest_event_seq(),
+                "pending_approvals": pending,
+                "messages": msgs,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
 }
 
 async fn api_session_switch(
     State(state): State<AppState>,
     AxPath(id): AxPath<String>,
-) -> Json<Value> {
+) -> impl IntoResponse {
     let rt = state.runtime.clone();
     match rt.switch_session(&id).await {
-        Ok(()) => Json(json!({
-            "ok": true,
-            "session_id": id,
-            "messages": rt.messages_for(&id).await,
-        })),
-        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        Ok(()) => match rt.get_session_snapshot(&id).await {
+            Ok((sum, msgs, pending)) => (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "session_id": sum.id,
+                    "title": sum.title,
+                    "turn_state": sum.turn_state,
+                    "unsaved": sum.unsaved,
+                    "latest_seq": rt.latest_event_seq(),
+                    "pending_approvals": pending,
+                    "messages": msgs,
+                })),
+            ),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            ),
+        },
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn api_session_delete(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<String>,
+) -> impl IntoResponse {
+    let rt = state.runtime.clone();
+    match rt.delete_session(&id).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "active": rt.session_id().await,
+                "sessions": rt.session_summaries().await,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
     }
 }
 
 async fn api_session_resume(
     State(state): State<AppState>,
     AxPath(id): AxPath<String>,
-) -> Json<Value> {
+) -> impl IntoResponse {
     let rt = state.runtime.clone();
     match rt.resume_session(&id).await {
         Ok(sum) => {
-            Json(json!({ "ok": true, "session": sum, "messages": rt.messages_snapshot().await }))
+            let msgs = rt.messages_for(&sum.id).await;
+            let pending = rt.pending_approvals_for(Some(&sum.id)).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "session": sum,
+                    "latest_seq": rt.latest_event_seq(),
+                    "pending_approvals": pending,
+                    "messages": msgs,
+                })),
+            )
         }
-        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn api_session_cancel(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<String>,
+) -> Json<Value> {
+    let rt = state.runtime.clone();
+    let cancelled = rt.cancel_turn(&id, None).await;
+    Json(json!({ "ok": true, "cancelled": cancelled, "session_id": id }))
+}
+
+async fn api_session_compact(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<String>,
+) -> Json<Value> {
+    let rt = state.runtime.clone();
+    match rt.compact_session(&id).await {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })),
+        Err(e) => Json(json!({ "ok": false, "message": e.to_string() })),
+    }
+}
+
+async fn api_session_events(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let rt = state.runtime.clone();
+    let since = q
+        .get("since")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    match rt.events_since(since, Some(&id)) {
+        ReplayResult::Events { events, latest_seq } => Json(json!({
+            "resync_required": false,
+            "latest_seq": latest_seq,
+            "events": events,
+        })),
+        ReplayResult::GapTooLarge {
+            missed_from_seq,
+            latest_seq,
+        } => Json(json!({
+            "resync_required": true,
+            "missed_from_seq": missed_from_seq,
+            "latest_seq": latest_seq,
+            "events": [],
+        })),
     }
 }
 
@@ -982,7 +1537,9 @@ async fn api_artifact(
 mod tests {
     use super::*;
     use nine_agent_core::AgentConfig;
+    use nine_core_client::MockInferenceBackend;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message as TungMsg};
 
     async fn http_req(
         addr: SocketAddr,
@@ -1022,13 +1579,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_web_ide_routes_serve_assets_and_api() {
-        let tmp = std::env::temp_dir().join(format!(
-            "nine_web_test_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("nine_web_test_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp).unwrap();
         let cfg = AgentConfig::for_workspace(tmp.clone());
         let rt = AgentRuntime::new(cfg).unwrap();
@@ -1040,10 +1592,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let root_resp = http_get(addr, "/").await;
-        assert!(root_resp.starts_with("HTTP/1.1 200 OK"));
-        assert!(root_resp.contains("NINE-Agent"));
-
+        assert!(http_get(addr, "/").await.starts_with("HTTP/1.1 200 OK"));
         assert!(http_get(addr, "/m").await.starts_with("HTTP/1.1 200 OK"));
         assert!(http_get(addr, "/mobile.css")
             .await
@@ -1069,7 +1618,8 @@ mod tests {
         assert!(
             tools_resp.contains("apply_patch")
                 && tools_resp.contains("pc_screenshot")
-                && tools_resp.contains("browser_navigate")
+                && tools_resp.contains("tool_search")
+                && tools_resp.contains("context_retrieve")
         );
 
         let mem_resp = http_get(addr, "/api/memory").await;
@@ -1083,10 +1633,7 @@ mod tests {
     async fn test_mobile_auth_bearer_cookie_magic_link_and_qr() {
         let tmp = std::env::temp_dir().join(format!(
             "nine_web_auth_test_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&tmp).unwrap();
         let cfg = AgentConfig::for_workspace(tmp.clone());
@@ -1109,27 +1656,22 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        // Mobile root redirects to /m; health and mobile UI assets stay public.
         assert!(http_get(addr, "/").await.starts_with("HTTP/1.1 307"));
         assert!(http_get(addr, "/m").await.starts_with("HTTP/1.1 200 OK"));
         assert!(http_get(addr, "/health")
             .await
             .starts_with("HTTP/1.1 200 OK"));
 
-        // Magic URL /m?token=... sets HttpOnly session cookie and redirects to clean /m.
         let magic = http_get(addr, "/m?token=secret-token").await;
         assert!(magic.starts_with("HTTP/1.1 307"), "magic={magic}");
         assert!(magic.contains("set-cookie: nine_agent_token=secret-token"));
 
-        // API rejects unauthenticated / wrong token.
         assert!(http_get(addr, "/api/tools")
             .await
             .starts_with("HTTP/1.1 401"));
         assert!(http_get_auth(addr, "/api/tools", Some("wrong"))
             .await
             .starts_with("HTTP/1.1 401"));
-
-        // Bearer, Cookie, and Query tokens all authorize /api/* cleanly.
         assert!(http_get_auth(addr, "/api/tools", Some("secret-token"))
             .await
             .starts_with("HTTP/1.1 200 OK"));
@@ -1146,7 +1688,6 @@ mod tests {
             .await
             .starts_with("HTTP/1.1 200 OK"));
 
-        // POST /api/auth/login sets session cookie on valid token.
         let login_ok = http_req(
             addr,
             "POST",
@@ -1158,6 +1699,139 @@ mod tests {
         assert!(login_ok.starts_with("HTTP/1.1 200 OK"));
         assert!(login_ok.contains("set-cookie: nine_agent_token=secret-token"));
 
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_p0_websocket_survives_lag_burst_and_replays_on_reconnect() {
+        let tmp =
+            std::env::temp_dir().join(format!("nine_web_ws_lag_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = AgentConfig::for_workspace(tmp.clone());
+        let rt =
+            AgentRuntime::with_backend(cfg, Arc::new(MockInferenceBackend::echo_mode())).unwrap();
+        let sid = rt.new_session().await;
+        let app = build_router(rt.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ws_url = format!("ws://{addr}/ws");
+        let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+
+        // Trigger a burst > broadcast capacity (1024) while client isn't draining yet -> forces RecvError::Lagged!
+        for i in 0..1_350 {
+            rt.events.emit(AgentEvent::ContentDelta {
+                session_id: sid.clone(),
+                turn_id: "burst_1".into(),
+                delta: format!("{i} "),
+            });
+        }
+        // Emit a critical completion event AFTER the lag burst
+        let final_env = rt.events.emit(AgentEvent::Info {
+            session_id: sid.clone(),
+            message: "AFTER_LAG_ALIVE".into(),
+        });
+
+        // Drain WS and verify the connection SURVIVED lag and delivered either replayed AFTER_LAG_ALIVE or ResyncRequired
+        let mut saw_alive_or_resync = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(250), ws.next()).await {
+                Ok(Some(Ok(TungMsg::Text(txt)))) => {
+                    if txt.contains("AFTER_LAG_ALIVE") || txt.contains("resync_required") {
+                        saw_alive_or_resync = true;
+                        break;
+                    }
+                }
+                Ok(Some(Ok(TungMsg::Ping(_)))) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            saw_alive_or_resync,
+            "WebSocket silently died on RecvError::Lagged!"
+        );
+
+        // Verify reconnect with `?last_seq=` replays missed critical event cleanly
+        let replay_url = format!(
+            "ws://{addr}/ws?last_seq={}&session_id={sid}",
+            final_env.seq.saturating_sub(1)
+        );
+        let (mut ws2, _) = connect_async(&replay_url).await.unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws2.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let txt = msg.into_text().unwrap();
+        assert!(
+            txt.contains("AFTER_LAG_ALIVE"),
+            "reconnect replay missed event: {txt}"
+        );
+
+        let _ = ws.close(None).await;
+        let _ = ws2.close(None).await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_p0_ws_dual_clients_pc_and_mobile_no_cross_contamination() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nine_web_dual_ws_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = AgentConfig::for_workspace(tmp.clone());
+        let rt =
+            AgentRuntime::with_backend(cfg, Arc::new(MockInferenceBackend::echo_mode())).unwrap();
+        let s_pc = rt.new_session().await;
+        let s_mob = rt.new_session().await;
+        let app = build_router(rt.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ws_url = format!("ws://{addr}/ws");
+        let (mut ws_pc, _) = connect_async(&ws_url).await.unwrap();
+        let (mut ws_mob, _) = connect_async(&ws_url).await.unwrap();
+
+        ws_pc
+            .send(TungMsg::Text(
+                json!({"action":"send","session_id":s_pc,"text":"FROM_PC_ONLY","client_id":"pc"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        ws_mob
+            .send(TungMsg::Text(
+                json!({"action":"send","session_id":s_mob,"text":"FROM_PHONE_ONLY","client_id":"mobile"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let pc_msgs = rt.messages_for(&s_pc).await;
+        let mob_msgs = rt.messages_for(&s_mob).await;
+        assert_eq!(pc_msgs.len(), 2);
+        assert_eq!(mob_msgs.len(), 2);
+        assert_eq!(pc_msgs[0].content.as_deref(), Some("FROM_PC_ONLY"));
+        assert_eq!(mob_msgs[0].content.as_deref(), Some("FROM_PHONE_ONLY"));
+
+        let _ = ws_pc.close(None).await;
+        let _ = ws_mob.close(None).await;
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }

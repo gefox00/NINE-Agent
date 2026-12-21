@@ -1,8 +1,12 @@
-//! Shared protocol types for NINE-Agent (inspired by `codex-rs/protocol` & OpenCode event bus).
+//! Shared protocol types for NINE-Agent v0.2.0.
+//! Covers explicit session/turn execution requests, turn lifecycle states, sequenced events,
+//! structured context budget & summaries, tool categories/modes, typed error categories,
+//! rich persistent memory entries, and NINE-Core backend capabilities/telemetry.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use thiserror::Error;
 
 /// Approval policy governing tool execution safety (Codex/Cline inspired).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +52,125 @@ pub enum ToolRisk {
     SystemAction,
 }
 
+/// Explicit side-effect classification for resource arbitration and recovery safety.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SideEffectClass {
+    #[default]
+    None,
+    WorkspaceFile,
+    MemoryWrite,
+    ProcessExec,
+    DesktopInput,
+    BrowserState,
+    EngineConfig,
+    ExternalMcp,
+}
+
+/// Functional category for dynamic tool selection (Phase 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCategory {
+    Core,
+    Memory,
+    Filesystem,
+    Git,
+    Shell,
+    Browser,
+    Desktop,
+    Research,
+    Mcp,
+    NineCore,
+    Maker,
+}
+
+impl ToolCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Memory => "memory",
+            Self::Filesystem => "filesystem",
+            Self::Git => "git",
+            Self::Shell => "shell",
+            Self::Browser => "browser",
+            Self::Desktop => "desktop",
+            Self::Research => "research",
+            Self::Mcp => "mcp",
+            Self::NineCore => "nine_core",
+            Self::Maker => "maker",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "core" => Some(Self::Core),
+            "memory" | "mem" => Some(Self::Memory),
+            "filesystem" | "fs" | "files" => Some(Self::Filesystem),
+            "git" => Some(Self::Git),
+            "shell" | "cmd" | "terminal" => Some(Self::Shell),
+            "browser" | "web" | "cdp" => Some(Self::Browser),
+            "desktop" | "pcuse" | "pc" => Some(Self::Desktop),
+            "research" => Some(Self::Research),
+            "mcp" => Some(Self::Mcp),
+            "nine_core" | "ninecore" | "engine" | "gpu" => Some(Self::NineCore),
+            "maker" | "cad" | "3d" => Some(Self::Maker),
+            _ => None,
+        }
+    }
+}
+
+/// Execution mode governing dynamic tool selection without weakening approval safety.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    /// Automatically selects a minimal relevant toolset per task and allows on-demand expansion.
+    #[default]
+    Auto,
+    /// Pure chat mode (zero tool schemas sent for fastest TTFT on local GPUs).
+    Chat,
+    /// Software engineering toolset (Core + Filesystem + Git + Shell + Memory).
+    Coding,
+    /// Research/web toolset (Core + Browser + Research + Memory).
+    Research,
+    /// Windows desktop automation toolset (Core + Desktop + Memory).
+    Desktop,
+    /// CAD / 3D printing / electronics maker toolset (Core + Filesystem + Shell + Maker + Memory).
+    Maker,
+    /// System/engine maintenance toolset (Core + NineCore + Shell + Memory).
+    Maintenance,
+    /// Legacy full-toolset mode sending all registered tools every turn.
+    AllTools,
+}
+
+impl ExecutionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Chat => "chat",
+            Self::Coding => "coding",
+            Self::Research => "research",
+            Self::Desktop => "desktop",
+            Self::Maker => "maker",
+            Self::Maintenance => "maintenance",
+            Self::AllTools => "all_tools",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "chat" => Some(Self::Chat),
+            "coding" | "code" => Some(Self::Coding),
+            "research" | "web" => Some(Self::Research),
+            "desktop" | "pc" | "pcuse" => Some(Self::Desktop),
+            "maker" | "cad" => Some(Self::Maker),
+            "maintenance" | "ops" => Some(Self::Maintenance),
+            "all_tools" | "all-tools" | "all" | "full" => Some(Self::AllTools),
+            _ => None,
+        }
+    }
+}
+
 /// Decision returned by user/UI for a pending approval prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +178,167 @@ pub enum ApprovalDecision {
     ApproveOnce,
     ApproveAlwaysForTool,
     Deny,
+}
+
+/// Explicit lifecycle state of a turn (Phase 5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnState {
+    #[default]
+    Idle,
+    Queued,
+    Running,
+    WaitingForApproval,
+    ExecutingTool,
+    Compacting,
+    Cancelling,
+    Cancelled,
+    Completed,
+    Failed,
+    Interrupted,
+}
+
+impl TurnState {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Self::Queued
+                | Self::Running
+                | Self::WaitingForApproval
+                | Self::ExecutingTool
+                | Self::Compacting
+                | Self::Cancelling
+        )
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::WaitingForApproval => "waiting_for_approval",
+            Self::ExecutingTool => "executing_tool",
+            Self::Compacting => "compacting",
+            Self::Cancelling => "cancelling",
+            Self::Cancelled => "cancelled",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+/// Explicit, self-contained turn execution request eliminating global active-session coupling.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnRequest {
+    pub session_id: String,
+    pub turn_id: Option<String>,
+    pub user_input: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub execution_mode: Option<ExecutionMode>,
+    #[serde(default)]
+    pub max_steps: Option<usize>,
+}
+
+impl TurnRequest {
+    pub fn new(session_id: impl Into<String>, user_input: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            turn_id: None,
+            user_input: user_input.into(),
+            client_id: None,
+            workspace_id: None,
+            execution_mode: None,
+            max_steps: None,
+        }
+    }
+}
+
+/// Metadata for a pending interactive approval request bound to an explicit session & turn.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingApprovalInfo {
+    pub request_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    pub call_id: String,
+    pub tool_name: String,
+    pub arguments: String,
+    pub risk: ToolRisk,
+    #[serde(default)]
+    pub side_effect: SideEffectClass,
+    pub reason: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Typed error category for structured logging, retry classification, and UI display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCategory {
+    Transient,
+    Persistence,
+    Validation,
+    Cancelled,
+    Auth,
+    Backend,
+    Tool,
+    NotFound,
+    Conflict,
+    Internal,
+}
+
+#[derive(Debug, Error)]
+pub enum NineError {
+    #[error("session not found: {0}")]
+    SessionNotFound(String),
+    #[error("session deleted during execution: {0}")]
+    SessionDeleted(String),
+    #[error("persistence failure ({operation}): {message}")]
+    Persistence {
+        operation: String,
+        message: String,
+        retryable: bool,
+    },
+    #[error("backend error ({category:?}): {message}")]
+    Backend {
+        category: ErrorCategory,
+        message: String,
+        retryable: bool,
+    },
+    #[error("turn cancelled: {0}")]
+    Cancelled(String),
+    #[error("validation error: {0}")]
+    Validation(String),
+    #[error("tool error ({tool}): {message}")]
+    Tool { tool: String, message: String },
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+impl NineError {
+    pub fn category(&self) -> ErrorCategory {
+        match self {
+            Self::SessionNotFound(_) => ErrorCategory::NotFound,
+            Self::SessionDeleted(_) => ErrorCategory::Conflict,
+            Self::Persistence { .. } => ErrorCategory::Persistence,
+            Self::Backend { category, .. } => *category,
+            Self::Cancelled(_) => ErrorCategory::Cancelled,
+            Self::Validation(_) => ErrorCategory::Validation,
+            Self::Tool { .. } => ErrorCategory::Tool,
+            Self::Internal(_) => ErrorCategory::Internal,
+        }
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Persistence { retryable, .. } | Self::Backend { retryable, .. } => *retryable,
+            _ => false,
+        }
+    }
 }
 
 /// Chat role following OpenAI Chat Completions schema.
@@ -218,14 +502,52 @@ pub struct TurnTimings {
     pub total_ms: f64,
 }
 
-/// Live NINE-Core backend status snapshot for TUI/Web sidebars.
+/// Capabilities exposed by an inference backend (NINE-Core vs generic OpenAI-compatible).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackendCapabilities {
+    pub backend_name: String,
+    pub supports_streaming: bool,
+    pub supports_tool_calling: bool,
+    pub supports_dflash: bool,
+    pub supports_prefix_cache: bool,
+    pub supports_profile_switching: bool,
+    pub supports_telemetry: bool,
+    pub max_context_tokens: usize,
+    pub max_concurrent_requests: usize,
+}
+
+impl Default for BackendCapabilities {
+    fn default() -> Self {
+        Self {
+            backend_name: "openai-compatible".to_string(),
+            supports_streaming: true,
+            supports_tool_calling: true,
+            supports_dflash: false,
+            supports_prefix_cache: false,
+            supports_profile_switching: false,
+            supports_telemetry: false,
+            max_context_tokens: 32_768,
+            max_concurrent_requests: 1,
+        }
+    }
+}
+
+/// Live NINE-Core backend status snapshot for TUI/Web sidebars and inference policies.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NineCoreTelemetry {
     pub connected: bool,
     pub state: String,
     pub profile: String,
     pub model_name: String,
+    #[serde(default)]
+    pub active_model_path: String,
     pub split_mode: String,
+    #[serde(default)]
+    pub ctx: u32,
+    #[serde(default)]
+    pub kv_global: String,
+    #[serde(default)]
+    pub kv_swa: String,
     pub use_dflash: bool,
     pub draft_n_max: u32,
     pub gpu0_vram_used_mib: f64,
@@ -237,10 +559,33 @@ pub struct NineCoreTelemetry {
     pub gpu1_util_pct: f64,
     pub gpu1_temp_c: f64,
     pub rolling_decode_tps: f64,
+    #[serde(default)]
+    pub rolling_prefill_tps: f64,
+    #[serde(default)]
+    pub rolling_ttft_ms: f64,
     pub rolling_draft_acceptance: Option<f64>,
+    #[serde(default)]
+    pub dflash_advice: String,
 }
 
-/// Real-time protocol events pushed from `nine-agent-core` to TUI, Web IDE, or Headless Exec.
+/// Budget breakdown reported by `ContextManager`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TokenBudgetReport {
+    pub model_context_limit: usize,
+    pub system_prompt_tokens: usize,
+    pub tool_definitions_tokens: usize,
+    pub pinned_memory_tokens: usize,
+    pub project_instructions_tokens: usize,
+    pub conversation_history_tokens: usize,
+    pub retrieved_memory_tokens: usize,
+    pub reserved_output_tokens: usize,
+    pub total_used_tokens: usize,
+    pub usage_ratio: f64,
+    pub is_estimated: bool,
+    pub recommended_action: String,
+}
+
+/// Real-time protocol events pushed from `nine-agent-core` to TUI, Web IDE, Mobile PWA, or Headless Exec.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
@@ -250,19 +595,35 @@ pub enum AgentEvent {
         turn_id: String,
         user_input: String,
     },
+    TurnStateChanged {
+        #[serde(default)]
+        session_id: String,
+        #[serde(default)]
+        turn_id: String,
+        state: TurnState,
+        cancellable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
     ReasoningDelta {
         #[serde(default)]
         session_id: String,
+        #[serde(default)]
+        turn_id: String,
         delta: String,
     },
     ContentDelta {
         #[serde(default)]
         session_id: String,
+        #[serde(default)]
+        turn_id: String,
         delta: String,
     },
     ToolCallStarted {
         #[serde(default)]
         session_id: String,
+        #[serde(default)]
+        turn_id: String,
         call_id: String,
         name: String,
         arguments: String,
@@ -271,16 +632,32 @@ pub enum AgentEvent {
     ApprovalRequired {
         #[serde(default)]
         session_id: String,
+        #[serde(default)]
+        turn_id: String,
         request_id: String,
         call_id: String,
         tool_name: String,
         arguments: String,
         risk: ToolRisk,
+        #[serde(default)]
+        side_effect: SideEffectClass,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<DateTime<Utc>>,
+    },
+    ApprovalResolved {
+        #[serde(default)]
+        session_id: String,
+        request_id: String,
+        decision: ApprovalDecision,
+        #[serde(default)]
+        reason: Option<String>,
     },
     ToolCallCompleted {
         #[serde(default)]
         session_id: String,
+        #[serde(default)]
+        turn_id: String,
         call_id: String,
         name: String,
         output: ToolOutput,
@@ -294,6 +671,30 @@ pub enum AgentEvent {
         timings: TurnTimings,
         steps: usize,
         estimated_context_tokens: usize,
+    },
+    TurnCancelled {
+        #[serde(default)]
+        session_id: String,
+        turn_id: String,
+        reason: String,
+    },
+    PersistenceFailed {
+        #[serde(default)]
+        session_id: String,
+        operation: String,
+        message: String,
+        retryable: bool,
+    },
+    SessionUpdated {
+        session_id: String,
+        action: String,
+        #[serde(default)]
+        title: String,
+    },
+    ResyncRequired {
+        missed_from_seq: u64,
+        latest_seq: u64,
+        reason: String,
     },
     Info {
         #[serde(default)]
@@ -310,7 +711,131 @@ pub enum AgentEvent {
     },
 }
 
-/// Persistent memory entry stored in SQLite + FTS5.
+impl AgentEvent {
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::TurnStarted { session_id, .. }
+            | Self::TurnStateChanged { session_id, .. }
+            | Self::ReasoningDelta { session_id, .. }
+            | Self::ContentDelta { session_id, .. }
+            | Self::ToolCallStarted { session_id, .. }
+            | Self::ApprovalRequired { session_id, .. }
+            | Self::ApprovalResolved { session_id, .. }
+            | Self::ToolCallCompleted { session_id, .. }
+            | Self::TurnCompleted { session_id, .. }
+            | Self::TurnCancelled { session_id, .. }
+            | Self::PersistenceFailed { session_id, .. }
+            | Self::SessionUpdated { session_id, .. }
+            | Self::Info { session_id, .. }
+            | Self::Error { session_id, .. } => {
+                if session_id.is_empty() {
+                    None
+                } else {
+                    Some(session_id.as_str())
+                }
+            }
+            Self::ResyncRequired { .. } | Self::TelemetryUpdated { .. } => None,
+        }
+    }
+
+    pub fn turn_id(&self) -> Option<&str> {
+        match self {
+            Self::TurnStarted { turn_id, .. }
+            | Self::TurnStateChanged { turn_id, .. }
+            | Self::ReasoningDelta { turn_id, .. }
+            | Self::ContentDelta { turn_id, .. }
+            | Self::ToolCallStarted { turn_id, .. }
+            | Self::ApprovalRequired { turn_id, .. }
+            | Self::ToolCallCompleted { turn_id, .. }
+            | Self::TurnCompleted { turn_id, .. }
+            | Self::TurnCancelled { turn_id, .. } => {
+                if turn_id.is_empty() {
+                    None
+                } else {
+                    Some(turn_id.as_str())
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Critical events MUST never be dropped silently and flush any buffered streaming deltas first.
+    pub fn is_critical(&self) -> bool {
+        !matches!(
+            self,
+            Self::ContentDelta { .. } | Self::ReasoningDelta { .. } | Self::TelemetryUpdated { .. }
+        )
+    }
+}
+
+/// Sequenced event envelope enabling gap detection, replay, deduplication, and WS resync.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventEnvelope {
+    pub seq: u64,
+    pub timestamp: DateTime<Utc>,
+    pub critical: bool,
+    #[serde(flatten)]
+    pub event: AgentEvent,
+}
+
+impl EventEnvelope {
+    pub fn wrap(seq: u64, event: AgentEvent) -> Self {
+        Self {
+            seq,
+            timestamp: Utc::now(),
+            critical: event.is_critical(),
+            event,
+        }
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.event.session_id()
+    }
+
+    pub fn turn_id(&self) -> Option<&str> {
+        self.event.turn_id()
+    }
+}
+
+/// Memory scope hierarchy (Phase 8).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryScope {
+    Global,
+    User,
+    #[default]
+    Workspace,
+    Project,
+    Session,
+    Temporary,
+}
+
+impl MemoryScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::User => "user",
+            Self::Workspace => "workspace",
+            Self::Project => "project",
+            Self::Session => "session",
+            Self::Temporary => "temporary",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "global" => Some(Self::Global),
+            "user" => Some(Self::User),
+            "workspace" => Some(Self::Workspace),
+            "project" => Some(Self::Project),
+            "session" => Some(Self::Session),
+            "temporary" | "temp" => Some(Self::Temporary),
+            _ => None,
+        }
+    }
+}
+
+/// Persistent memory entry stored in SQLite + FTS5 (v0.2.0 metadata backward-compatible).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryEntry {
     pub id: i64,
@@ -323,6 +848,20 @@ pub struct MemoryEntry {
     pub pinned: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default = "default_confidence")]
+    pub confidence: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_accessed: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+fn default_confidence() -> f32 {
+    1.0
 }
 
 /// Summary metadata for a stored session.
@@ -333,6 +872,25 @@ pub struct SessionSummary {
     pub workspace: String,
     pub message_count: usize,
     pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub turn_state: TurnState,
+    #[serde(default)]
+    pub unsaved: bool,
+    #[serde(default)]
+    pub summary_version: u32,
+}
+
+/// Persisted record of a turn run for crash recovery (`Interrupted` restoration without re-running side effects).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnRunRecord {
+    pub turn_id: String,
+    pub session_id: String,
+    pub state: TurnState,
+    pub user_input: String,
+    pub executed_side_effects: Vec<String>,
+    pub error_message: Option<String>,
+    pub started_at: String,
     pub updated_at: String,
 }
 
@@ -345,4 +903,52 @@ pub struct FileCheckpoint {
     pub previous_content: Option<String>,
     pub timestamp: String,
     pub summary: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_envelope_serialization_preserves_event_type_and_seq() {
+        let ev = AgentEvent::TurnStarted {
+            session_id: "sess_1".into(),
+            turn_id: "turn_1".into(),
+            user_input: "hello".into(),
+        };
+        let env = EventEnvelope::wrap(42, ev);
+        let raw = serde_json::to_string(&env).unwrap();
+        assert!(raw.contains(r#""seq":42"#));
+        assert!(raw.contains(r#""type":"turn_started""#));
+        assert!(raw.contains(r#""critical":true"#));
+        let back: EventEnvelope = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.seq, 42);
+        assert_eq!(back.session_id(), Some("sess_1"));
+        assert!(back.critical);
+    }
+
+    #[test]
+    fn test_critical_classification_and_mode_parsing() {
+        assert!(AgentEvent::PersistenceFailed {
+            session_id: "s".into(),
+            operation: "save".into(),
+            message: "locked".into(),
+            retryable: true,
+        }
+        .is_critical());
+        assert!(!AgentEvent::ContentDelta {
+            session_id: "s".into(),
+            turn_id: "t".into(),
+            delta: "hi".into(),
+        }
+        .is_critical());
+        assert_eq!(ExecutionMode::parse("coding"), Some(ExecutionMode::Coding));
+        assert_eq!(
+            ExecutionMode::parse("all-tools"),
+            Some(ExecutionMode::AllTools)
+        );
+        assert_eq!(ToolCategory::parse("pcuse"), Some(ToolCategory::Desktop));
+    }
 }

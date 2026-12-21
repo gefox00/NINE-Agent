@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+nine-context.workspace = true
 nine-core-client.workspace = true
 nine-memory.workspace = true
 nine-protocol.workspace = true
@@ -14,4 +15,6 @@ nine-tools.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
 uuid.workspace = true

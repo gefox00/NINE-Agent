@@ -328,5 +328,6 @@ input, select, textarea {
   border-radius: 999px; padding: 8px 14px; font-weight: 700; font-size: 13px; cursor: pointer;
 }
 
-.m-session-bar { display: flex; align-items: center; gap: 6px; padding: 7px 10px; background: var(--panel, #141e31); border: 1px solid var(--border, #243554); border-radius: 9px; font-size: .82rem; margin-bottom: 8px; }
+.m-session-bar { display: flex; align-items: center; gap: 6px; padding: 7px 10px; background: var(--panel, #141e31); border: 1px solid var(--border, #243554); border-radius: 9px; font-size: .82rem; margin: 6px 10px 0; }
+.m-persist-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; margin: 6px 10px 0; border-radius: 9px; background: rgba(248,113,113,.15); border: 1px solid var(--bad); color: var(--bad); font-size: 12.5px; font-weight: 600; }
 .m-item.active { border-color: var(--accent, #38bdf8); background: rgba(56,189,248,.12); }

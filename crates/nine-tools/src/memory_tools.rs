@@ -1,9 +1,11 @@
-//! Agent tools for persistent SQLite + FTS5 Memory Management.
+//! Agent tools for persistent SQLite + FTS5 Memory Management (v0.2.0 lifecycle + scopes).
 
 use crate::{AgentTool, ToolContext};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use nine_protocol::{ToolOutput, ToolRisk};
+use chrono::{Duration, Utc};
+use nine_memory::MemoryCreate;
+use nine_protocol::{SideEffectClass, ToolCategory, ToolOutput, ToolRisk};
 use serde_json::{json, Value};
 
 pub struct MemoryStoreTool;
@@ -13,10 +15,16 @@ impl AgentTool for MemoryStoreTool {
         "memory_store"
     }
     fn description(&self) -> &str {
-        "Persist a long-term memory entry (fact, decision, preference, codebase insight, or error fix) in SQLite FTS5. Set pinned=true to auto-inject into future prompts."
+        "Persist or update a long-term memory entry (auto-deduplicates & supersedes older versions of the same title). Supports scopes: global, user, workspace, project, session, temporary."
     }
     fn risk(&self) -> ToolRisk {
         ToolRisk::WorkspaceEdit
+    }
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Memory
+    }
+    fn side_effect(&self) -> SideEffectClass {
+        SideEffectClass::MemoryWrite
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -28,7 +36,10 @@ impl AgentTool for MemoryStoreTool {
                 "tags": { "type": "array", "items": { "type": "string" } },
                 "importance": { "type": "integer", "minimum": 1, "maximum": 10 },
                 "pinned": { "type": "boolean" },
-                "scope": { "type": "string", "description": "'global' or omit for current workspace" }
+                "scope": { "type": "string", "description": "'global', 'user', 'workspace', 'project', 'session', 'temporary', or omit for current workspace" },
+                "source": { "type": "string", "description": "Provenance of this memory (e.g. 'user', 'benchmark', 'code_audit')" },
+                "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "ttl_hours": { "type": "integer", "description": "Optional expiration in hours (useful for temporary scope)" }
             },
             "required": ["title", "content"]
         })
@@ -50,12 +61,23 @@ impl AgentTool for MemoryStoreTool {
             .get("scope")
             .and_then(|v| v.as_str())
             .unwrap_or(&ctx.memory_scope);
-        let importance = args.get("importance").and_then(|v| v.as_i64()).unwrap_or(6) as i32;
-        let pinned = args
+
+        let mut req = MemoryCreate::new(scope, category, title, content);
+        req.importance = args.get("importance").and_then(|v| v.as_i64()).unwrap_or(6) as i32;
+        req.pinned = args
             .get("pinned")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let tags: Vec<String> = args
+        req.source = args
+            .get("source")
+            .and_then(|v| v.as_str())
+            .unwrap_or("agent")
+            .to_string();
+        req.confidence = args
+            .get("confidence")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32;
+        req.tags = args
             .get("tags")
             .and_then(|v| v.as_array())
             .map(|a| {
@@ -64,13 +86,22 @@ impl AgentTool for MemoryStoreTool {
                     .collect()
             })
             .unwrap_or_default();
+        if let Some(hours) = args.get("ttl_hours").and_then(|v| v.as_i64()) {
+            if hours > 0 {
+                req.expires_at = Some(Utc::now() + Duration::hours(hours));
+            }
+        }
 
-        let entry = ctx
-            .store
-            .memory_store(scope, category, title, content, &tags, importance, pinned)?;
+        let entry = ctx.store.memory_store(req)?;
         Ok(ToolOutput::ok(format!(
-            "Saved memory #{} [{}|{}] '{}' (importance={}, pinned={})",
-            entry.id, entry.scope, entry.category, entry.title, entry.importance, entry.pinned
+            "Saved memory #{} [{}|{}] '{}' (importance={}, pinned={}, source={})",
+            entry.id,
+            entry.scope,
+            entry.category,
+            entry.title,
+            entry.importance,
+            entry.pinned,
+            entry.source
         )))
     }
 }
@@ -82,10 +113,13 @@ impl AgentTool for MemorySearchTool {
         "memory_search"
     }
     fn description(&self) -> &str {
-        "Search long-term agent memories using FTS5 BM25 + Japanese substring fallback."
+        "Search active non-superseded long-term agent memories using FTS5 BM25 + Japanese substring fallback."
     }
     fn risk(&self) -> ToolRisk {
         ToolRisk::ReadOnly
+    }
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Memory
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -112,8 +146,8 @@ impl AgentTool for MemorySearchTool {
         for m in hits {
             let pin = if m.pinned { " [PINNED]" } else { "" };
             out.push_str(&format!(
-                "- #{} [{}|{}|imp={}]{} {}: {}\n",
-                m.id, m.scope, m.category, m.importance, pin, m.title, m.content
+                "- #{} [{}|{}|imp={}|src={}]{} {}: {}\n",
+                m.id, m.scope, m.category, m.importance, m.source, pin, m.title, m.content
             ));
         }
         Ok(ToolOutput::ok(out))
@@ -127,10 +161,13 @@ impl AgentTool for MemoryListTool {
         "memory_list"
     }
     fn description(&self) -> &str {
-        "List recent/pinned long-term memories."
+        "List recent/pinned active long-term memories."
     }
     fn risk(&self) -> ToolRisk {
         ToolRisk::ReadOnly
+    }
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Memory
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -167,6 +204,12 @@ impl AgentTool for MemoryDeleteTool {
     }
     fn risk(&self) -> ToolRisk {
         ToolRisk::WorkspaceEdit
+    }
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Memory
+    }
+    fn side_effect(&self) -> SideEffectClass {
+        SideEffectClass::MemoryWrite
     }
     fn parameters_schema(&self) -> Value {
         json!({

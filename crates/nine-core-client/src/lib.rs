@@ -1,15 +1,47 @@
-//! OpenAI-compatible SSE streaming client + native Project NINE-Core telemetry/control integration.
+//! Inference Backend Abstraction (`InferenceBackend`), Cancellation-Aware OpenAI SSE Client,
+//! Project NINE-Core Native Integration (real `/nine/*` APIs + hysteresis profile policy),
+//! Generic OpenAI-Compatible Fallback, and Scriptable `MockInferenceBackend` for tests/benchmarks.
 
 use anyhow::{anyhow, Context, Result};
+use async_trait::async_trait;
 use futures_util::StreamExt;
 use nine_protocol::{
-    ChatMessage, NineCoreTelemetry, ToolCall, ToolCallFunction, ToolDefinition, TurnTimings,
+    BackendCapabilities, ChatMessage, NineCoreTelemetry, ToolCall, ToolCallFunction,
+    ToolDefinition, TurnTimings,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+#[derive(Debug, Error)]
+pub enum BackendError {
+    #[error("request cancelled")]
+    Cancelled,
+    #[error("backend unreachable: {0}")]
+    Unreachable(String),
+    #[error("backend HTTP {status}: {body}")]
+    Http { status: u16, body: String },
+    #[error("stream error: {0}")]
+    Stream(String),
+    #[error("unsupported operation: {0}")]
+    Unsupported(String),
+}
+
+impl BackendError {
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Unreachable(_) | Self::Stream(_) => true,
+            Self::Http { status, .. } => *status == 429 || *status >= 500,
+            _ => false,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -22,6 +54,8 @@ pub struct ClientConfig {
     pub temperature: f32,
     pub max_tokens: u32,
     pub reasoning_effort: String,
+    /// Fallback context limit when backend does not report active `ctx`.
+    pub default_context_limit: usize,
 }
 
 impl Default for ClientConfig {
@@ -34,6 +68,7 @@ impl Default for ClientConfig {
             temperature: 0.15,
             max_tokens: 4096,
             reasoning_effort: "low".to_string(),
+            default_context_limit: 32_768,
         }
     }
 }
@@ -52,10 +87,94 @@ pub enum StreamChunk {
     Reasoning(String),
 }
 
+/// Callback type for streaming chunks (Send + Sync friendly for trait objects).
+pub type ChunkCallback = Box<dyn FnMut(StreamChunk) + Send>;
+
+/// Unified abstraction over Project NINE-Core, generic OpenAI-compatible servers, and mock test backends.
+#[async_trait]
+pub trait InferenceBackend: Send + Sync {
+    fn backend_name(&self) -> &str;
+    async fn capabilities(&self) -> BackendCapabilities;
+    async fn chat_stream_boxed(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        cancel: CancellationToken,
+        on_chunk: ChunkCallback,
+    ) -> Result<CompletionResult, BackendError>;
+    async fn fetch_telemetry(&self) -> NineCoreTelemetry;
+    async fn switch_profile(&self, profile: &str, ctx: Option<u32>) -> Result<Value>;
+    async fn available_profiles(&self) -> Result<Vec<String>>;
+}
+
+/// Cooldown + hysteresis guard preventing rapid profile thrashing on dual-GPU NINE-Core.
+#[derive(Debug, Clone)]
+pub struct InferencePolicy {
+    pub auto_profile_switch: bool,
+    pub cooldown_secs: u64,
+    pub long_context_trigger_tokens: usize,
+    pub fast_decode_max_tokens: usize,
+    last_switch: Option<Instant>,
+}
+
+impl Default for InferencePolicy {
+    fn default() -> Self {
+        Self {
+            auto_profile_switch: false, // explicit opt-in so user's chosen profile isn't overridden unexpectedly
+            cooldown_secs: 120,
+            long_context_trigger_tokens: 24_576,
+            fast_decode_max_tokens: 8_192,
+            last_switch: None,
+        }
+    }
+}
+
+impl InferencePolicy {
+    /// Evaluates whether switching profile is recommended based on real telemetry & prompt size,
+    /// applying hysteresis + cooldown so profiles never flap back and forth.
+    pub fn recommend_profile(
+        &mut self,
+        telemetry: &NineCoreTelemetry,
+        estimated_prompt_tokens: usize,
+    ) -> Option<&'static str> {
+        if !self.auto_profile_switch || !telemetry.connected || telemetry.state != "ready" {
+            return None;
+        }
+        if let Some(prev) = self.last_switch {
+            if prev.elapsed() < Duration::from_secs(self.cooldown_secs) {
+                return None;
+            }
+        }
+        let active_ctx = telemetry.ctx as usize;
+        if active_ctx > 0 && estimated_prompt_tokens > (active_ctx * 85 / 100) {
+            if telemetry.profile != "LONG_CONTEXT" {
+                self.last_switch = Some(Instant::now());
+                return Some("LONG_CONTEXT");
+            }
+        } else if estimated_prompt_tokens >= self.long_context_trigger_tokens
+            && telemetry.profile != "LONG_CONTEXT"
+            && (active_ctx == 0 || active_ctx < 65_536)
+        {
+            self.last_switch = Some(Instant::now());
+            return Some("LONG_CONTEXT");
+        } else if estimated_prompt_tokens <= self.fast_decode_max_tokens
+            && telemetry.profile == "LONG_CONTEXT"
+            && telemetry.rolling_decode_tps > 0.0
+            && telemetry.rolling_decode_tps < 35.0
+        {
+            self.last_switch = Some(Instant::now());
+            return Some("BALANCED");
+        }
+        None
+    }
+}
+
 #[derive(Clone)]
 pub struct LlmClient {
     http: Client,
     pub config: ClientConfig,
+    /// Cached real NINE-Core context window discovered via `/nine/status`.
+    discovered_ctx: Arc<Mutex<Option<usize>>>,
 }
 
 impl LlmClient {
@@ -64,19 +183,50 @@ impl LlmClient {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(600))
             .build()?;
-        Ok(Self { http, config })
+        Ok(Self {
+            http,
+            config,
+            discovered_ctx: Arc::new(Mutex::new(None)),
+        })
     }
 
-    /// Streams `/v1/chat/completions` with OpenAI tool definitions, invoking `on_chunk` for live deltas.
+    pub fn effective_context_limit(&self) -> usize {
+        self.discovered_ctx
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .unwrap_or(self.config.default_context_limit)
+    }
+
+    /// Streams `/v1/chat/completions` with OpenAI tool definitions and cancellation support.
     pub async fn chat_stream<F>(
         &self,
         messages: &[ChatMessage],
         tools: &[ToolDefinition],
-        mut on_chunk: F,
+        on_chunk: F,
     ) -> Result<CompletionResult>
     where
         F: FnMut(StreamChunk),
     {
+        self.chat_stream_cancellable(messages, tools, CancellationToken::new(), on_chunk)
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    pub async fn chat_stream_cancellable<F>(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        cancel: CancellationToken,
+        mut on_chunk: F,
+    ) -> Result<CompletionResult, BackendError>
+    where
+        F: FnMut(StreamChunk),
+    {
+        if cancel.is_cancelled() {
+            return Err(BackendError::Cancelled);
+        }
+
         let url = format!(
             "{}/chat/completions",
             self.config.api_base.trim_end_matches('/')
@@ -122,21 +272,22 @@ impl LlmClient {
         }
 
         let t0 = Instant::now();
-        let resp = self
+        let send_fut = self
             .http
             .post(&url)
             .bearer_auth(&self.config.api_key)
             .json(&body)
-            .send()
-            .await
-            .with_context(|| {
-                format!("Failed to reach LLM endpoint {url}. Is NINE-Core server running?")
-            })?;
+            .send();
+
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(BackendError::Cancelled),
+            res = send_fut => res.map_err(|e| BackendError::Unreachable(format!("Failed to reach {url}: {e}")))?,
+        };
 
         if !resp.status().is_success() {
-            let status = resp.status();
+            let status = resp.status().as_u16();
             let txt = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("LLM HTTP {status}: {txt}"));
+            return Err(BackendError::Http { status, body: txt });
         }
 
         let mut stream = resp.bytes_stream();
@@ -146,7 +297,6 @@ impl LlmClient {
         let mut ttft_ms: Option<f64> = None;
         let mut timings = TurnTimings::default();
 
-        // Tool call assembly map keyed by delta.index
         #[derive(Default)]
         struct PendingCall {
             id: String,
@@ -155,8 +305,18 @@ impl LlmClient {
         }
         let mut pending_calls: BTreeMap<usize, PendingCall> = BTreeMap::new();
 
-        while let Some(item) = stream.next().await {
-            let bytes = item?;
+        loop {
+            let next_item = tokio::select! {
+                _ = cancel.cancelled() => {
+                    debug!("chat_stream aborted via cancellation token");
+                    return Err(BackendError::Cancelled);
+                }
+                item = stream.next() => item,
+            };
+            let Some(item) = next_item else {
+                break;
+            };
+            let bytes = item.map_err(|e| BackendError::Stream(e.to_string()))?;
             buf.push_str(&String::from_utf8_lossy(&bytes));
             while let Some(pos) = buf.find('\n') {
                 let line = buf[..pos].trim().to_string();
@@ -197,6 +357,20 @@ impl LlmClient {
                         .get("draft_n_accepted")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(timings.draft_n_accepted);
+                }
+
+                // Also capture standard OpenAI `usage` counts when llama.cpp `timings` isn't present
+                if let Some(u) = val.get("usage") {
+                    if timings.prompt_n == 0 {
+                        timings.prompt_n =
+                            u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                    }
+                    if timings.predicted_n == 0 {
+                        timings.predicted_n = u
+                            .get("completion_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                    }
                 }
 
                 if let Some(delta) = val.pointer("/choices/0/delta") {
@@ -266,7 +440,6 @@ impl LlmClient {
             })
             .collect();
 
-        // Fallback parser: if a local model emits `<tool_call>{...}</tool_call>` inside content
         if tool_calls.is_empty() && content.contains("<tool_call>") {
             let parsed = parse_fallback_xml_tool_calls(&content);
             if !parsed.is_empty() {
@@ -282,7 +455,7 @@ impl LlmClient {
         })
     }
 
-    /// Queries NINE-Core's `/nine/status` and `/nine/metrics` for live GPU/TPS/DFlash telemetry.
+    /// Queries NINE-Core's real `/nine/status` and `/nine/metrics` endpoints.
     pub async fn fetch_nine_core_telemetry(&self) -> NineCoreTelemetry {
         let base = self.config.nine_core_base.trim_end_matches('/');
         let st_url = format!("{base}/nine/status");
@@ -298,6 +471,9 @@ impl LlmClient {
         else {
             return out;
         };
+        if !st_resp.status().is_success() {
+            return out;
+        }
         let Ok(st) = st_resp.json::<Value>().await else {
             return out;
         };
@@ -319,10 +495,31 @@ impl LlmClient {
                 .and_then(|v| v.as_str())
                 .unwrap_or("-")
                 .to_string();
+            out.active_model_path = cfg
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             out.split_mode = cfg
                 .get("split_mode")
                 .and_then(|v| v.as_str())
                 .unwrap_or("-")
+                .to_string();
+            out.ctx = cfg.get("ctx").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            if out.ctx > 0 {
+                if let Ok(mut g) = self.discovered_ctx.lock() {
+                    *g = Some(out.ctx as usize);
+                }
+            }
+            out.kv_global = cfg
+                .get("kv_global")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            out.kv_swa = cfg
+                .get("kv_swa")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
                 .to_string();
             out.use_dflash = cfg
                 .get("use_dflash")
@@ -368,34 +565,410 @@ impl LlmClient {
                     .get("rolling_avg_decode_tps")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0);
+                out.rolling_prefill_tps = m
+                    .get("rolling_avg_prefill_tps")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                out.rolling_ttft_ms = m
+                    .get("rolling_avg_ttft_ms")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
                 out.rolling_draft_acceptance =
                     m.get("rolling_draft_acceptance").and_then(|v| v.as_f64());
+                out.dflash_advice = m
+                    .get("dflash_controller_advice")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
             }
         }
         out
     }
 
-    /// Switches NINE-Core's active profile (`CODING`, `AGENTIC`, `LONG_CONTEXT`, `VISION`, `BALANCED`, etc.).
+    /// Queries NINE-Core's real `/nine/profiles` endpoint.
+    pub async fn fetch_nine_core_profiles(&self) -> Result<Vec<String>> {
+        let base = self.config.nine_core_base.trim_end_matches('/');
+        let url = format!("{base}/nine/profiles");
+        let resp = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .with_context(|| format!("Failed to reach {url}"))?;
+        let val = resp.json::<Value>().await?;
+        let mut names: Vec<String> = val
+            .get("profiles")
+            .and_then(|p| p.as_object())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Switches NINE-Core's active profile via `POST /nine/load` while preserving the currently
+    /// loaded `model` path (prevents NINE-Core from reverting to `DEFAULT_MODEL`).
     pub async fn switch_nine_core_profile(&self, profile: &str, ctx: Option<u32>) -> Result<Value> {
         let base = self.config.nine_core_base.trim_end_matches('/');
         let url = format!("{base}/nine/load");
+        let current = self.fetch_nine_core_telemetry().await;
         let mut payload = json!({ "profile": profile });
+        if !current.active_model_path.is_empty() {
+            payload["model"] = json!(current.active_model_path);
+        }
         if let Some(c) = ctx {
             payload["ctx"] = json!(c);
         }
+        info!(profile, preserved_model = %current.active_model_path, "switching NINE-Core profile");
         let resp = self
             .http
             .post(&url)
             .json(&payload)
-            .timeout(Duration::from_secs(180))
+            .timeout(Duration::from_secs(260)) // > NINE-Core server's 240s sync load wait
             .send()
             .await?;
         let status = resp.status();
         let val = resp.json::<Value>().await?;
         if !status.is_success() {
+            warn!(profile, status = %status, "NINE-Core profile switch failed");
             return Err(anyhow!("NINE-Core profile switch failed ({status}): {val}"));
         }
         Ok(val)
+    }
+}
+
+/// Native Project NINE-Core backend implementation (falls back gracefully when management APIs are absent).
+#[derive(Clone)]
+pub struct NineCoreBackend {
+    pub client: LlmClient,
+}
+
+impl NineCoreBackend {
+    pub fn new(client: LlmClient) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait]
+impl InferenceBackend for NineCoreBackend {
+    fn backend_name(&self) -> &str {
+        "nine-core"
+    }
+
+    async fn capabilities(&self) -> BackendCapabilities {
+        let tel = self.client.fetch_nine_core_telemetry().await;
+        if tel.connected {
+            BackendCapabilities {
+                backend_name: "nine-core".to_string(),
+                supports_streaming: true,
+                supports_tool_calling: true,
+                supports_dflash: tel.use_dflash,
+                supports_prefix_cache: true,
+                supports_profile_switching: true,
+                supports_telemetry: true,
+                max_context_tokens: if tel.ctx > 0 {
+                    tel.ctx as usize
+                } else {
+                    self.client.effective_context_limit()
+                },
+                max_concurrent_requests: 1, // NINE-Core launches llama-server with --parallel 1
+            }
+        } else {
+            BackendCapabilities {
+                backend_name: "openai-compatible".to_string(),
+                max_context_tokens: self.client.effective_context_limit(),
+                ..Default::default()
+            }
+        }
+    }
+
+    async fn chat_stream_boxed(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        cancel: CancellationToken,
+        on_chunk: ChunkCallback,
+    ) -> Result<CompletionResult, BackendError> {
+        self.client
+            .chat_stream_cancellable(messages, tools, cancel, on_chunk)
+            .await
+    }
+
+    async fn fetch_telemetry(&self) -> NineCoreTelemetry {
+        self.client.fetch_nine_core_telemetry().await
+    }
+
+    async fn switch_profile(&self, profile: &str, ctx: Option<u32>) -> Result<Value> {
+        self.client.switch_nine_core_profile(profile, ctx).await
+    }
+
+    async fn available_profiles(&self) -> Result<Vec<String>> {
+        self.client.fetch_nine_core_profiles().await
+    }
+}
+
+/// Pure OpenAI-compatible backend (LM Studio, vLLM, OpenAI, etc.) without NINE-Core endpoints.
+#[derive(Clone)]
+pub struct OpenAICompatibleBackend {
+    pub client: LlmClient,
+}
+
+impl OpenAICompatibleBackend {
+    pub fn new(client: LlmClient) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait]
+impl InferenceBackend for OpenAICompatibleBackend {
+    fn backend_name(&self) -> &str {
+        "openai-compatible"
+    }
+
+    async fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            backend_name: "openai-compatible".to_string(),
+            max_context_tokens: self.client.effective_context_limit(),
+            ..Default::default()
+        }
+    }
+
+    async fn chat_stream_boxed(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        cancel: CancellationToken,
+        on_chunk: ChunkCallback,
+    ) -> Result<CompletionResult, BackendError> {
+        self.client
+            .chat_stream_cancellable(messages, tools, cancel, on_chunk)
+            .await
+    }
+
+    async fn fetch_telemetry(&self) -> NineCoreTelemetry {
+        NineCoreTelemetry::default()
+    }
+
+    async fn switch_profile(&self, _profile: &str, _ctx: Option<u32>) -> Result<Value> {
+        Err(anyhow!(
+            "Profile switching is only supported by Project NINE-Core backend"
+        ))
+    }
+
+    async fn available_profiles(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Scripted step for deterministic `MockInferenceBackend` testing & benchmarking.
+#[derive(Debug, Clone)]
+pub struct MockTurnStep {
+    pub chunks: Vec<String>,
+    pub reasoning: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub delay_per_chunk_ms: u64,
+    pub fail_with: Option<String>,
+}
+
+impl MockTurnStep {
+    pub fn text(content: impl Into<String>) -> Self {
+        Self {
+            chunks: vec![content.into()],
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            delay_per_chunk_ms: 0,
+            fail_with: None,
+        }
+    }
+
+    pub fn tool_call(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        args: impl Into<String>,
+    ) -> Self {
+        Self {
+            chunks: Vec::new(),
+            reasoning: String::new(),
+            tool_calls: vec![ToolCall {
+                id: id.into(),
+                kind: "function".to_string(),
+                function: ToolCallFunction {
+                    name: name.into(),
+                    arguments: args.into(),
+                },
+            }],
+            delay_per_chunk_ms: 0,
+            fail_with: None,
+        }
+    }
+}
+
+/// Recorded invocation seen by `MockInferenceBackend` (useful for asserting tool counts & session prompts).
+#[derive(Debug, Clone)]
+pub struct MockRecordedCall {
+    pub messages: Vec<ChatMessage>,
+    pub tool_names: Vec<String>,
+}
+
+/// Deterministic, cancellation-aware mock LLM backend for concurrency, failover & benchmark tests.
+#[derive(Clone, Default)]
+pub struct MockInferenceBackend {
+    queue: Arc<Mutex<VecDeque<MockTurnStep>>>,
+    recorded: Arc<Mutex<Vec<MockRecordedCall>>>,
+    default_reply: Arc<Mutex<Option<String>>>,
+}
+
+impl MockInferenceBackend {
+    pub fn new(steps: Vec<MockTurnStep>) -> Self {
+        Self {
+            queue: Arc::new(Mutex::new(steps.into())),
+            recorded: Arc::new(Mutex::new(Vec::new())),
+            default_reply: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn echo_mode() -> Self {
+        let m = Self::default();
+        if let Ok(mut g) = m.default_reply.lock() {
+            *g = Some("ECHO".to_string());
+        }
+        m
+    }
+
+    pub fn push_step(&self, step: MockTurnStep) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.push_back(step);
+        }
+    }
+
+    pub fn recorded_calls(&self) -> Vec<MockRecordedCall> {
+        self.recorded.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl InferenceBackend for MockInferenceBackend {
+    fn backend_name(&self) -> &str {
+        "mock"
+    }
+
+    async fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            backend_name: "mock".to_string(),
+            supports_streaming: true,
+            supports_tool_calling: true,
+            max_context_tokens: 16_384,
+            max_concurrent_requests: 16,
+            ..Default::default()
+        }
+    }
+
+    async fn chat_stream_boxed(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        cancel: CancellationToken,
+        mut on_chunk: ChunkCallback,
+    ) -> Result<CompletionResult, BackendError> {
+        let t0 = Instant::now();
+        if let Ok(mut rec) = self.recorded.lock() {
+            rec.push(MockRecordedCall {
+                messages: messages.to_vec(),
+                tool_names: tools.iter().map(|t| t.function.name.clone()).collect(),
+            });
+        }
+
+        let step = self
+            .queue
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
+            .unwrap_or_else(|| {
+                let last_user = messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == nine_protocol::Role::User)
+                    .and_then(|m| m.content.clone())
+                    .unwrap_or_default();
+                let mode = self.default_reply.lock().ok().and_then(|g| g.clone());
+                if mode.as_deref() == Some("ECHO") {
+                    MockTurnStep::text(format!("echo:{last_user}"))
+                } else {
+                    MockTurnStep::text("ok")
+                }
+            });
+
+        if let Some(err) = step.fail_with {
+            return Err(BackendError::Http {
+                status: 503,
+                body: err,
+            });
+        }
+
+        if !step.reasoning.is_empty() {
+            on_chunk(StreamChunk::Reasoning(step.reasoning.clone()));
+        }
+
+        let mut full = String::new();
+        for chunk in step.chunks {
+            if step.delay_per_chunk_ms > 0 {
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(BackendError::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_millis(step.delay_per_chunk_ms)) => {}
+                }
+            } else if cancel.is_cancelled() {
+                return Err(BackendError::Cancelled);
+            }
+            full.push_str(&chunk);
+            on_chunk(StreamChunk::Content(chunk));
+        }
+
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let prompt_chars: usize = messages
+            .iter()
+            .map(|m| m.content.as_deref().map(|s| s.len()).unwrap_or(0))
+            .sum();
+        let tools_chars = serde_json::to_string(tools).map(|s| s.len()).unwrap_or(0);
+        let pred_n = (full.chars().count() / 3).max(1) as u64;
+
+        Ok(CompletionResult {
+            content: full,
+            reasoning: step.reasoning,
+            tool_calls: step.tool_calls,
+            timings: TurnTimings {
+                prompt_n: ((prompt_chars + tools_chars) / 3) as u64,
+                predicted_n: pred_n,
+                prompt_per_second: 10_000.0,
+                predicted_per_second: 500.0,
+                draft_n: 0,
+                draft_n_accepted: 0,
+                ttft_ms: elapsed_ms.min(5.0),
+                total_ms: elapsed_ms,
+            },
+        })
+    }
+
+    async fn fetch_telemetry(&self) -> NineCoreTelemetry {
+        NineCoreTelemetry {
+            connected: true,
+            state: "ready".into(),
+            profile: "MOCK".into(),
+            model_name: "mock-model".into(),
+            ctx: 16_384,
+            ..Default::default()
+        }
+    }
+
+    async fn switch_profile(&self, profile: &str, _ctx: Option<u32>) -> Result<Value> {
+        Ok(json!({ "ok": true, "profile": profile }))
+    }
+
+    async fn available_profiles(&self) -> Result<Vec<String>> {
+        Ok(vec![
+            "BALANCED".into(),
+            "FAST_DECODE".into(),
+            "LONG_CONTEXT".into(),
+        ])
     }
 }
 
@@ -406,8 +979,16 @@ struct XmlToolPayload {
     arguments: Value,
 }
 
+fn xml_tool_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"(?s)<tool_call>\s*(\{.*?\})\s*</tool_call>")
+            .unwrap_or_else(|_| regex::Regex::new("a^").expect("fallback regex"))
+    })
+}
+
 fn parse_fallback_xml_tool_calls(text: &str) -> Vec<ToolCall> {
-    let re = regex::Regex::new(r"(?s)<tool_call>\s*(\{.*?\})\s*</tool_call>").unwrap();
+    let re = xml_tool_regex();
     let mut out = Vec::new();
     for cap in re.captures_iter(text) {
         if let Ok(p) = serde_json::from_str::<XmlToolPayload>(&cap[1]) {
@@ -445,5 +1026,45 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, "read_file");
         assert!(calls[0].function.arguments.contains("Cargo.toml"));
+    }
+
+    #[tokio::test]
+    async fn test_mock_backend_cancellation_aborts_stream() {
+        let mock = MockInferenceBackend::new(vec![MockTurnStep {
+            chunks: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            delay_per_chunk_ms: 80,
+            fail_with: None,
+        }]);
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            c2.cancel();
+        });
+        let res = mock
+            .chat_stream_boxed(&[ChatMessage::user("hi")], &[], cancel, Box::new(|_| {}))
+            .await;
+        assert!(matches!(res, Err(BackendError::Cancelled)));
+    }
+
+    #[test]
+    fn test_inference_policy_cooldown_prevents_flapping() {
+        let mut pol = InferencePolicy {
+            auto_profile_switch: true,
+            cooldown_secs: 120,
+            ..Default::default()
+        };
+        let tel = NineCoreTelemetry {
+            connected: true,
+            state: "ready".into(),
+            profile: "BALANCED".into(),
+            ctx: 16_384,
+            ..Default::default()
+        };
+        assert_eq!(pol.recommend_profile(&tel, 15_000), Some("LONG_CONTEXT"));
+        // Immediate second call blocked by cooldown
+        assert_eq!(pol.recommend_profile(&tel, 15_000), None);
     }
 }

@@ -1,22 +1,48 @@
-//! Central Coding Agent Runtime (event-driven ReAct loop, approval gate, context compaction,
-//! checkpoint/undo, persistent SQLite memory & sessions, NINE-Core telemetry integration).
+//! Central Coding Agent Runtime (v0.2.0 Reliability Release).
+//!
+//! Guarantees:
+//! - Explicit per-session execution via `TurnRequest` (no global active-session execution races)
+//! - Independent shared-resource locks (`workspace_fs`, `desktop`, `browser`) separated from per-session locks
+//! - Zero global locks held across LLM network streaming or interactive approvals
+//! - Explicit persistence error propagation (`PersistenceFailed` event + `unsaved` marker)
+//! - Non-destructive `ContextManager` integration (structured summary + SQLite archive + 60/75/90% budget)
+//! - Sequenced `EventHub` with replay ring buffer for WebSocket lag recovery & reconnect resync
+//! - `CancellationToken`-driven turn cancellation + crash-recovery `Interrupted` turn restoration
+//! - Dynamic tool selection (`ExecutionMode` + mid-turn `tool_enable_category`) without weakening approvals
+//! - `InferenceBackend` abstraction (`NineCoreBackend`, `OpenAICompatibleBackend`, `MockInferenceBackend`)
 
 use anyhow::{anyhow, Result};
-use nine_core_client::{ClientConfig, LlmClient, StreamChunk};
+use chrono::{Duration as ChronoDuration, Utc};
+use nine_context::{
+    estimate_message_tokens, estimate_text_tokens, verify_tool_call_integrity, BudgetAction,
+    ContextBudgetConfig, ContextManager, StructuredSummary,
+};
+use nine_core_client::{
+    BackendError, ClientConfig, InferenceBackend, InferencePolicy, LlmClient, NineCoreBackend,
+    StreamChunk,
+};
 use nine_memory::{load_workspace_rules, AgentStore};
 use nine_protocol::{
-    AgentEvent, ApprovalDecision, ApprovalMode, ChatMessage, FileCheckpoint, NineCoreTelemetry,
-    SessionSummary, ToolRisk, TurnTimings,
+    AgentEvent, ApprovalDecision, ApprovalMode, BackendCapabilities, ChatMessage, EventEnvelope,
+    ExecutionMode, FileCheckpoint, NineCoreTelemetry, PendingApprovalInfo, SessionSummary,
+    SideEffectClass, TokenBudgetReport, ToolCategory, ToolOutput, ToolRisk, TurnRequest,
+    TurnRunRecord, TurnState, TurnTimings,
 };
 use nine_tools::browser_tools::BrowserManager;
 use nine_tools::mcp_client::McpManager;
 use nine_tools::{CheckpointStack, ToolContext, ToolRegistry};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+
+const EVENT_BROADCAST_CAPACITY: usize = 1024;
+const EVENT_REPLAY_CAPACITY: usize = 2048;
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -25,7 +51,11 @@ pub struct AgentConfig {
     pub artifacts_dir: PathBuf,
     pub client: ClientConfig,
     pub approval_mode: ApprovalMode,
+    pub execution_mode: ExecutionMode,
     pub max_steps: usize,
+    pub approval_ttl_secs: u64,
+    pub pinned_memory_token_budget: usize,
+    pub context_budget: ContextBudgetConfig,
 }
 
 impl AgentConfig {
@@ -37,23 +67,139 @@ impl AgentConfig {
             workspace,
             client: ClientConfig::default(),
             approval_mode: ApprovalMode::AutoEdit,
+            execution_mode: ExecutionMode::Auto,
             max_steps: 20,
+            approval_ttl_secs: 300,
+            pinned_memory_token_budget: 1_200,
+            context_budget: ContextBudgetConfig::default(),
         }
     }
 }
 
-pub struct AgentRuntime {
-    pub config: AgentConfig,
-    pub registry: ToolRegistry,
-    pub tool_ctx: ToolContext,
-    pub events_tx: broadcast::Sender<AgentEvent>,
+/// Outcome of a completed or cancelled turn request.
+#[derive(Debug, Clone)]
+pub struct TurnOutcome {
+    pub session_id: String,
+    pub turn_id: String,
+    pub state: TurnState,
+    pub final_text: String,
+    pub steps: usize,
+    pub timings: TurnTimings,
+    pub estimated_context_tokens: usize,
+}
 
-    sessions: RwLock<HashMap<String, SessionState>>,
-    active_session_id: RwLock<String>,
-    approval_mode: RwLock<ApprovalMode>,
-    always_approved: RwLock<HashSet<String>>,
-    pending_approvals: Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>,
-    turn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+/// Replay result returned by `EventHub::events_since`.
+#[derive(Debug, Clone)]
+pub enum ReplayResult {
+    Events {
+        events: Vec<EventEnvelope>,
+        latest_seq: u64,
+    },
+    GapTooLarge {
+        missed_from_seq: u64,
+        latest_seq: u64,
+    },
+}
+
+/// Sequenced event bus with bounded replay buffer for reliable WS/TUI recovery after lag or disconnect.
+pub struct EventHub {
+    seq: AtomicU64,
+    tx: broadcast::Sender<EventEnvelope>,
+    replay: std::sync::RwLock<VecDeque<EventEnvelope>>,
+}
+
+impl EventHub {
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
+        Self {
+            seq: AtomicU64::new(0),
+            tx,
+            replay: std::sync::RwLock::new(VecDeque::with_capacity(EVENT_REPLAY_CAPACITY)),
+        }
+    }
+
+    pub fn emit(&self, event: AgentEvent) -> EventEnvelope {
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let env = EventEnvelope::wrap(seq, event);
+        if let Ok(mut buf) = self.replay.write() {
+            if buf.len() >= EVENT_REPLAY_CAPACITY {
+                buf.pop_front();
+            }
+            buf.push_back(env.clone());
+        }
+        let _ = self.tx.send(env.clone());
+        env
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<EventEnvelope> {
+        self.tx.subscribe()
+    }
+
+    pub fn receiver_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
+    pub fn latest_seq(&self) -> u64 {
+        self.seq.load(Ordering::SeqCst)
+    }
+
+    pub fn events_since(&self, last_seq: u64, session_filter: Option<&str>) -> ReplayResult {
+        let latest_seq = self.latest_seq();
+        if last_seq >= latest_seq {
+            return ReplayResult::Events {
+                events: Vec::new(),
+                latest_seq,
+            };
+        }
+        let Ok(buf) = self.replay.read() else {
+            return ReplayResult::GapTooLarge {
+                missed_from_seq: last_seq + 1,
+                latest_seq,
+            };
+        };
+        let Some(oldest) = buf.front() else {
+            return ReplayResult::Events {
+                events: Vec::new(),
+                latest_seq,
+            };
+        };
+        if last_seq + 1 < oldest.seq {
+            return ReplayResult::GapTooLarge {
+                missed_from_seq: last_seq + 1,
+                latest_seq,
+            };
+        }
+        let events: Vec<EventEnvelope> = buf
+            .iter()
+            .filter(|e| e.seq > last_seq)
+            .filter(|e| match session_filter {
+                Some(sid) => e.session_id().map(|s| s == sid).unwrap_or(true),
+                None => true,
+            })
+            .cloned()
+            .collect();
+        ReplayResult::Events { events, latest_seq }
+    }
+}
+
+impl Default for EventHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Independent shared-resource locks preventing concurrent sessions from interleaving
+/// destructive workspace edits, Win32 desktop input, or CDP browser state.
+#[derive(Default)]
+struct ResourceLocks {
+    workspace_fs: Arc<Mutex<()>>,
+    desktop: Arc<Mutex<()>>,
+    browser: Arc<Mutex<()>>,
+}
+
+struct PendingApprovalEntry {
+    info: PendingApprovalInfo,
+    tx: oneshot::Sender<ApprovalDecision>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,14 +207,47 @@ pub struct SessionState {
     pub id: String,
     pub title: String,
     pub messages: Vec<ChatMessage>,
+    pub summary: Option<StructuredSummary>,
+    pub summary_version: u32,
+    pub turn_state: TurnState,
+    pub active_turn_id: Option<String>,
+    pub unsaved: bool,
+    pub enabled_categories: BTreeSet<ToolCategory>,
+    pub version: u64,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 impl SessionState {
     fn new(id: String) -> Self {
+        let now = Utc::now().to_rfc3339();
         Self {
             id,
             title: "New Session".into(),
             messages: Vec::new(),
+            summary: None,
+            summary_version: 0,
+            turn_state: TurnState::Idle,
+            active_turn_id: None,
+            unsaved: false,
+            enabled_categories: BTreeSet::new(),
+            version: 0,
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
+    pub fn to_summary(&self, workspace: &str) -> SessionSummary {
+        SessionSummary {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            workspace: workspace.to_string(),
+            message_count: self.messages.len(),
+            created_at: self.created_at.clone(),
+            updated_at: self.updated_at.clone(),
+            turn_state: self.turn_state,
+            unsaved: self.unsaved,
+            summary_version: self.summary_version,
         }
     }
 }
@@ -77,18 +256,190 @@ fn new_session_id() -> String {
     format!("sess_{}", &uuid::Uuid::new_v4().simple().to_string()[..10])
 }
 
+fn new_turn_id() -> String {
+    format!("turn_{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+}
+
+pub struct AgentRuntime {
+    pub config: AgentConfig,
+    pub registry: ToolRegistry,
+    pub tool_ctx: ToolContext,
+    pub backend: Arc<dyn InferenceBackend>,
+    pub events: Arc<EventHub>,
+    pub recovered_interrupted: Vec<TurnRunRecord>,
+
+    sessions: RwLock<HashMap<String, SessionState>>,
+    deleted_sessions: RwLock<HashSet<String>>,
+    /// UI convenience default session (NEVER used by `run_turn_request` to determine target).
+    default_session_id: RwLock<String>,
+    approval_mode: RwLock<ApprovalMode>,
+    execution_mode: RwLock<ExecutionMode>,
+    always_approved: RwLock<HashSet<String>>,
+    pending_approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
+    turn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    active_cancels: Mutex<HashMap<String, (String, CancellationToken)>>,
+    resource_locks: ResourceLocks,
+    inference_policy: Mutex<InferencePolicy>,
+}
+
 impl AgentRuntime {
-    #[allow(dead_code)]
-    async fn active_session(&self) -> Arc<Mutex<()>> {
-        self.turn_lock_for(&self.active_session_id.read().await.clone())
-            .await
+    pub fn new(config: AgentConfig) -> Result<Arc<Self>> {
+        let llm_client = LlmClient::new(config.client.clone())?;
+        let backend: Arc<dyn InferenceBackend> = Arc::new(NineCoreBackend::new(llm_client.clone()));
+        Self::with_backend_and_client(config, backend, llm_client)
     }
+
+    pub fn with_backend(
+        config: AgentConfig,
+        backend: Arc<dyn InferenceBackend>,
+    ) -> Result<Arc<Self>> {
+        let llm_client = LlmClient::new(config.client.clone())?;
+        Self::with_backend_and_client(config, backend, llm_client)
+    }
+
+    fn with_backend_and_client(
+        config: AgentConfig,
+        backend: Arc<dyn InferenceBackend>,
+        llm_client: LlmClient,
+    ) -> Result<Arc<Self>> {
+        std::fs::create_dir_all(&config.artifacts_dir)?;
+        let store = AgentStore::open(&config.db_path)?;
+        let recovered_interrupted = store.recover_interrupted_turns().unwrap_or_else(|e| {
+            warn!(error = %e, "failed to scan interrupted turns on startup");
+            Vec::new()
+        });
+        if !recovered_interrupted.is_empty() {
+            warn!(
+                count = recovered_interrupted.len(),
+                "recovered previously interrupted turns (no side effects auto-replayed)"
+            );
+        }
+
+        let memory_scope = config
+            .workspace
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+
+        let checkpoints = CheckpointStack::with_store(store.clone());
+        let tool_ctx = ToolContext {
+            workspace: config.workspace.clone(),
+            artifacts_dir: config.artifacts_dir.clone(),
+            memory_scope,
+            store,
+            checkpoints,
+            llm_client,
+            browser: BrowserManager::default(),
+            mcp: McpManager::for_workspace(&config.workspace),
+        };
+
+        let registry = ToolRegistry::with_default_tools();
+        let events = Arc::new(EventHub::new());
+        let session_id = new_session_id();
+        let mode = config.approval_mode;
+        let exec_mode = config.execution_mode;
+
+        let mut sessions = HashMap::new();
+        sessions.insert(session_id.clone(), SessionState::new(session_id.clone()));
+
+        Ok(Arc::new(Self {
+            config,
+            registry,
+            tool_ctx,
+            backend,
+            events,
+            recovered_interrupted,
+            sessions: RwLock::new(sessions),
+            deleted_sessions: RwLock::new(HashSet::new()),
+            default_session_id: RwLock::new(session_id),
+            approval_mode: RwLock::new(mode),
+            execution_mode: RwLock::new(exec_mode),
+            always_approved: RwLock::new(HashSet::new()),
+            pending_approvals: Mutex::new(HashMap::new()),
+            turn_locks: Mutex::new(HashMap::new()),
+            active_cancels: Mutex::new(HashMap::new()),
+            resource_locks: ResourceLocks::default(),
+            inference_policy: Mutex::new(InferencePolicy::default()),
+        }))
+    }
+
+    // ---------- Event Subscription & Replay ----------
+
+    pub fn subscribe(&self) -> broadcast::Receiver<EventEnvelope> {
+        self.events.subscribe()
+    }
+
+    pub fn latest_event_seq(&self) -> u64 {
+        self.events.latest_seq()
+    }
+
+    pub fn events_since(&self, last_seq: u64, session_filter: Option<&str>) -> ReplayResult {
+        self.events.events_since(last_seq, session_filter)
+    }
+
+    fn emit(&self, event: AgentEvent) -> EventEnvelope {
+        self.events.emit(event)
+    }
+
+    // ---------- Internal Session Helpers (Explicit Session ID Only) ----------
+
     async fn turn_lock_for(&self, id: &str) -> Arc<Mutex<()>> {
         let mut m = self.turn_locks.lock().await;
         m.entry(id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
+
+    async fn is_deleted(&self, id: &str) -> bool {
+        self.deleted_sessions.read().await.contains(id)
+    }
+
+    /// Ensures session `id` exists in memory. Only loads from SQLite on cold miss —
+    /// NEVER overwrites existing in-RAM state of an active or modified session!
+    async fn ensure_session_loaded(&self, id: &str) -> Result<()> {
+        if self.is_deleted(id).await {
+            return Err(anyhow!("Session '{id}' was deleted"));
+        }
+        if self.sessions.read().await.contains_key(id) {
+            return Ok(());
+        }
+        // Cold load from SQLite without holding sessions write lock across DB I/O
+        let loaded = self.tool_ctx.store.session_load(id)?;
+        let mut map = self.sessions.write().await;
+        if map.contains_key(id) {
+            return Ok(());
+        }
+        if let Some(loaded) = loaded {
+            let sum = loaded.summary;
+            let msgs = loaded.messages;
+            let sum_json = loaded.summary_json;
+            let parsed_summary = sum_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<StructuredSummary>(j).ok());
+            map.insert(
+                id.to_string(),
+                SessionState {
+                    id: sum.id,
+                    title: sum.title,
+                    messages: msgs,
+                    summary: parsed_summary,
+                    summary_version: sum.summary_version,
+                    turn_state: sum.turn_state,
+                    active_turn_id: None,
+                    unsaved: false,
+                    enabled_categories: BTreeSet::new(),
+                    version: 1,
+                    created_at: sum.created_at,
+                    updated_at: sum.updated_at,
+                },
+            );
+        } else {
+            map.insert(id.to_string(), SessionState::new(id.to_string()));
+        }
+        Ok(())
+    }
+
     async fn session_state(&self, id: &str) -> SessionState {
         self.sessions
             .read()
@@ -97,78 +448,88 @@ impl AgentRuntime {
             .cloned()
             .unwrap_or_else(|| SessionState::new(id.to_string()))
     }
+
     async fn with_session<R>(&self, id: &str, f: impl FnOnce(&mut SessionState) -> R) -> R {
         let mut map = self.sessions.write().await;
         let entry = map
             .entry(id.to_string())
             .or_insert_with(|| SessionState::new(id.to_string()));
-        f(entry)
+        let out = f(entry);
+        entry.version += 1;
+        entry.updated_at = Utc::now().to_rfc3339();
+        out
     }
-    async fn ensure_session(&self, id: &str) {
-        self.sessions
-            .write()
-            .await
-            .entry(id.to_string())
-            .or_insert_with(|| SessionState::new(id.to_string()));
+
+    async fn set_turn_state(
+        &self,
+        sid: &str,
+        turn_id: &str,
+        state: TurnState,
+        cancellable: bool,
+        detail: Option<String>,
+    ) {
+        self.with_session(sid, |st| {
+            st.turn_state = state;
+            st.active_turn_id = if state.is_active() {
+                Some(turn_id.to_string())
+            } else {
+                None
+            };
+        })
+        .await;
+        self.emit(AgentEvent::TurnStateChanged {
+            session_id: sid.to_string(),
+            turn_id: turn_id.to_string(),
+            state,
+            cancellable,
+            detail,
+        });
     }
-    async fn persist_session(&self, id: &str) {
+
+    /// Persists session state to SQLite. NEVER swallows errors: marks `unsaved = true` and emits
+    /// `AgentEvent::PersistenceFailed` so UI immediately warns the user!
+    async fn persist_session(&self, id: &str) -> Result<()> {
+        if self.is_deleted(id).await {
+            return Ok(());
+        }
         let st = self.session_state(id).await;
-        let _ = self.tool_ctx.store.session_save(
-            &st.id,
-            &st.title,
-            self.config.workspace.to_string_lossy().as_ref(),
-            &st.messages,
-        );
-    }
-}
-
-impl AgentRuntime {
-    pub fn new(config: AgentConfig) -> Result<Arc<Self>> {
-        std::fs::create_dir_all(&config.artifacts_dir)?;
-        let store = AgentStore::open(&config.db_path)?;
-        let llm_client = LlmClient::new(config.client.clone())?;
-        let memory_scope = config
-            .workspace
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("workspace")
-            .to_string();
-
-        let tool_ctx = ToolContext {
-            workspace: config.workspace.clone(),
-            artifacts_dir: config.artifacts_dir.clone(),
-            memory_scope,
-            store,
-            checkpoints: CheckpointStack::default(),
-            llm_client,
-            browser: BrowserManager::default(),
-            mcp: McpManager::for_workspace(&config.workspace),
-        };
-
-        let registry = ToolRegistry::with_default_tools();
-        let (events_tx, _) = broadcast::channel(512);
-        let session_id = new_session_id();
-        let mode = config.approval_mode;
-
-        let mut sessions = HashMap::new();
-        sessions.insert(session_id.clone(), SessionState::new(session_id.clone()));
-        Ok(Arc::new(Self {
-            config,
-            registry,
-            tool_ctx,
-            events_tx,
-            sessions: RwLock::new(sessions),
-            active_session_id: RwLock::new(session_id),
-            approval_mode: RwLock::new(mode),
-            always_approved: RwLock::new(HashSet::new()),
-            pending_approvals: Mutex::new(HashMap::new()),
-            turn_locks: Mutex::new(HashMap::new()),
-        }))
+        let sum_json = st
+            .summary
+            .as_ref()
+            .and_then(|s| serde_json::to_string(s).ok());
+        match self
+            .tool_ctx
+            .store
+            .session_save(&nine_memory::SessionSaveRecord {
+                id: &st.id,
+                title: &st.title,
+                workspace: self.config.workspace.to_string_lossy().as_ref(),
+                messages: &st.messages,
+                summary_json: sum_json.as_deref(),
+                summary_version: st.summary_version,
+                turn_state: st.turn_state,
+            }) {
+            Ok(()) => {
+                self.with_session(id, |s| s.unsaved = false).await;
+                Ok(())
+            }
+            Err(e) => {
+                let retryable = e.is_retryable();
+                let msg = e.to_string();
+                error!(session_id = id, retryable, error = %msg, "failed to persist session");
+                self.with_session(id, |s| s.unsaved = true).await;
+                self.emit(AgentEvent::PersistenceFailed {
+                    session_id: id.to_string(),
+                    operation: "session_save".to_string(),
+                    message: msg.clone(),
+                    retryable,
+                });
+                Err(anyhow!("Persistence failure (session_save): {msg}"))
+            }
+        }
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
-        self.events_tx.subscribe()
-    }
+    // ---------- Modes, Settings & Telemetry ----------
 
     pub async fn approval_mode(&self) -> ApprovalMode {
         *self.approval_mode.read().await
@@ -177,14 +538,50 @@ impl AgentRuntime {
     pub async fn set_approval_mode(&self, mode: ApprovalMode) {
         *self.approval_mode.write().await = mode;
         let sid = self.session_id().await;
-        let _ = self.events_tx.send(AgentEvent::Info {
+        self.emit(AgentEvent::Info {
             session_id: sid,
             message: format!("Approval mode switched to `{}`", mode.as_str()),
         });
     }
 
+    pub async fn execution_mode(&self) -> ExecutionMode {
+        *self.execution_mode.read().await
+    }
+
+    pub async fn set_execution_mode(&self, mode: ExecutionMode) {
+        *self.execution_mode.write().await = mode;
+        let sid = self.session_id().await;
+        self.emit(AgentEvent::Info {
+            session_id: sid,
+            message: format!("Execution tool mode switched to `{}`", mode.as_str()),
+        });
+    }
+
+    pub async fn backend_capabilities(&self) -> BackendCapabilities {
+        self.backend.capabilities().await
+    }
+
+    pub async fn fetch_telemetry(&self) -> NineCoreTelemetry {
+        let tel = self.backend.fetch_telemetry().await;
+        self.emit(AgentEvent::TelemetryUpdated {
+            telemetry: tel.clone(),
+        });
+        tel
+    }
+
+    pub async fn set_auto_profile_policy(&self, enabled: bool, cooldown_secs: Option<u64>) {
+        let mut pol = self.inference_policy.lock().await;
+        pol.auto_profile_switch = enabled;
+        if let Some(c) = cooldown_secs {
+            pol.cooldown_secs = c;
+        }
+    }
+
+    // ---------- Session Lifecycle APIs (Safe & Isolated) ----------
+
+    /// Returns the UI default session ID (kept for backward compatibility with single-session CLI/TUI).
     pub async fn session_id(&self) -> String {
-        self.active_session_id.read().await.clone()
+        self.default_session_id.read().await.clone()
     }
 
     pub async fn session_title(&self) -> String {
@@ -196,134 +593,506 @@ impl AgentRuntime {
     }
 
     pub async fn messages_for(&self, id: &str) -> Vec<ChatMessage> {
+        if let Err(e) = self.ensure_session_loaded(id).await {
+            warn!(session_id = id, error = %e, "messages_for could not load session from store");
+        }
         self.session_state(id).await.messages
     }
 
+    /// Pure read-only snapshot of a session (NEVER mutates `default_session_id` or overwrites in-flight RAM state).
+    pub async fn get_session_snapshot(
+        &self,
+        id: &str,
+    ) -> Result<(SessionSummary, Vec<ChatMessage>, Vec<PendingApprovalInfo>)> {
+        self.ensure_session_loaded(id).await?;
+        let st = self.session_state(id).await;
+        let sum = st.to_summary(self.config.workspace.to_string_lossy().as_ref());
+        let pending = self.pending_approvals_for(Some(id)).await;
+        Ok((sum, st.messages, pending))
+    }
+
     pub async fn session_summaries(&self) -> Vec<SessionSummary> {
-        let mut out = Vec::new();
-        for st in self.sessions.read().await.values() {
-            out.push(SessionSummary {
-                id: st.id.clone(),
-                title: st.title.clone(),
-                workspace: self.config.workspace.to_string_lossy().to_string(),
-                message_count: st.messages.len(),
-                created_at: String::new(),
-                updated_at: String::new(),
-            });
+        let ws = self.config.workspace.to_string_lossy().to_string();
+        let mut by_id: HashMap<String, SessionSummary> = HashMap::new();
+        if let Ok(persisted) = self.tool_ctx.store.session_list(50) {
+            for s in persisted {
+                by_id.insert(s.id.clone(), s);
+            }
         }
-        out.sort_by_key(|a| std::cmp::Reverse(a.message_count));
+        // In-memory state always takes precedence over stale disk snapshots;
+        // deleted sessions are filtered from BOTH disk and RAM views immediately.
+        let deleted = self.deleted_sessions.read().await;
+        by_id.retain(|k, _| !deleted.contains(k));
+        for st in self.sessions.read().await.values() {
+            if !deleted.contains(&st.id) {
+                by_id.insert(st.id.clone(), st.to_summary(&ws));
+            }
+        }
+        let mut out: Vec<SessionSummary> = by_id.into_values().collect();
+        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         out
     }
 
     pub async fn new_session(&self) -> String {
         let id = new_session_id();
-        self.ensure_session(&id).await;
-        *self.active_session_id.write().await = id.clone();
+        self.sessions
+            .write()
+            .await
+            .insert(id.clone(), SessionState::new(id.clone()));
+        *self.default_session_id.write().await = id.clone();
+        self.emit(AgentEvent::SessionUpdated {
+            session_id: id.clone(),
+            action: "created".into(),
+            title: "New Session".into(),
+        });
         id
     }
 
+    /// Selects a default UI session without ever overwriting active in-RAM state from SQLite.
     pub async fn switch_session(&self, id: &str) -> Result<()> {
-        if let Some((sum, msgs)) = self.tool_ctx.store.session_load(id)? {
-            self.with_session(id, |st| {
-                st.title = sum.title;
-                st.messages = msgs;
-            })
-            .await;
-        } else {
-            self.ensure_session(id).await;
-        }
-        *self.active_session_id.write().await = id.to_string();
+        self.ensure_session_loaded(id).await?;
+        *self.default_session_id.write().await = id.to_string();
+        let title = self.session_state(id).await.title;
+        self.emit(AgentEvent::SessionUpdated {
+            session_id: id.to_string(),
+            action: "switched".into(),
+            title,
+        });
         Ok(())
     }
 
+    /// Safely deletes a session: cancels any active turn first, acquires its turn lock to prevent
+    /// resurrection races, clears its pending approvals, removes from memory/locks & SQLite.
     pub async fn delete_session(&self, id: &str) -> Result<()> {
+        // 1. Mark deleted immediately and cancel any active turn on this session
+        self.deleted_sessions.write().await.insert(id.to_string());
+        let _ = self.cancel_turn(id, None).await;
+        self.deny_all_approvals_for_session(id, "Session deleted")
+            .await;
+
+        // 2. Wait for any in-flight turn on this session to unwind cleanly
+        let lock = self.turn_lock_for(id).await;
+        let _guard = lock.lock().await;
+
         self.sessions.write().await.remove(id);
-        if self.active_session_id.read().await.as_str() == id {
-            *self.active_session_id.write().await = new_session_id();
+        let needs_new_default = self.default_session_id.read().await.as_str() == id;
+        if needs_new_default {
+            let fresh = new_session_id();
+            self.sessions
+                .write()
+                .await
+                .insert(fresh.clone(), SessionState::new(fresh.clone()));
+            *self.default_session_id.write().await = fresh;
         }
+
         self.tool_ctx.store.session_delete(id)?;
+        drop(_guard);
+        self.turn_locks.lock().await.remove(id);
+
+        self.emit(AgentEvent::SessionUpdated {
+            session_id: id.to_string(),
+            action: "deleted".into(),
+            title: String::new(),
+        });
         Ok(())
+    }
+
+    pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
+        Ok(self.session_summaries().await)
+    }
+
+    pub async fn resume_session(&self, id: &str) -> Result<SessionSummary> {
+        self.ensure_session_loaded(id).await?;
+        let st = self.session_state(id).await;
+        *self.default_session_id.write().await = st.id.clone();
+        Ok(st.to_summary(self.config.workspace.to_string_lossy().as_ref()))
     }
 
     pub fn checkpoints(&self) -> Vec<FileCheckpoint> {
         self.tool_ctx.checkpoints.list()
     }
 
+    // ---------- Context Token Estimation & Non-Destructive Compaction ----------
+
     pub async fn estimate_context_tokens(&self) -> usize {
-        let msgs = self.session_state(&self.session_id().await).await.messages;
-        let chars: usize = msgs
-            .iter()
-            .map(|m| {
-                m.content.as_ref().map(|s| s.len()).unwrap_or(0)
-                    + m.tool_calls
-                        .as_ref()
-                        .map(|t| {
-                            t.iter()
-                                .map(|c| c.function.arguments.len() + c.function.name.len())
-                                .sum()
-                        })
-                        .unwrap_or(0)
-            })
-            .sum();
-        (chars / 3).max(msgs.len() * 12) + 800
+        self.estimate_context_tokens_for(&self.session_id().await)
+            .await
     }
 
-    /// Resolves a pending interactive approval request from TUI or Web UI.
+    pub async fn estimate_context_tokens_for(&self, sid: &str) -> usize {
+        let msgs = self.session_state(sid).await.messages;
+        let hist: usize = msgs.iter().map(estimate_message_tokens).sum();
+        hist + 600
+    }
+
+    pub async fn budget_report_for(&self, sid: &str) -> TokenBudgetReport {
+        let caps = self.backend.capabilities().await;
+        let ctx_mgr = ContextManager::new(self.config.context_budget.clone())
+            .with_context_limit(caps.max_context_tokens);
+        let (sys_base, pinned_txt, rules_txt) = self.build_prompt_sections();
+        let st = self.session_state(sid).await;
+        let cats = ToolRegistry::select_categories(
+            self.execution_mode().await,
+            "",
+            &st.enabled_categories,
+        );
+        let tools = self.registry.definitions_for_categories(&cats);
+        let (rep, _) =
+            ctx_mgr.evaluate_budget(&sys_base, &tools, &pinned_txt, &rules_txt, &st.messages, "");
+        rep
+    }
+
+    /// Acquires `turn_lock_for(sid)` so manual compaction NEVER races with an executing turn.
+    pub async fn compact_history(&self) -> Result<String> {
+        let sid = self.session_id().await;
+        self.compact_session(&sid).await
+    }
+
+    pub async fn compact_session(&self, sid: &str) -> Result<String> {
+        self.ensure_session_loaded(sid).await?;
+        let lock = self.turn_lock_for(sid).await;
+        let _guard = lock.lock().await;
+        self.compact_session_locked(sid, None, false).await
+    }
+
+    async fn compact_session_locked(
+        &self,
+        sid: &str,
+        keep_tail_override: Option<usize>,
+        allow_llm_summary: bool,
+    ) -> Result<String> {
+        if self.is_deleted(sid).await {
+            return Err(anyhow!("Session '{sid}' was deleted"));
+        }
+        let caps = self.backend.capabilities().await;
+        let ctx_mgr = ContextManager::new(self.config.context_budget.clone())
+            .with_context_limit(caps.max_context_tokens);
+
+        let (mut msgs, prev_sum) = {
+            let st = self.session_state(sid).await;
+            (st.messages, st.summary)
+        };
+
+        // First tidy huge tool outputs non-destructively
+        let _ = ctx_mgr.tidy_large_tool_outputs(sid, &mut msgs, &self.tool_ctx.store)?;
+
+        let outcome = if allow_llm_summary {
+            let backend = self.backend.clone();
+            ctx_mgr
+                .compact_messages(
+                    sid,
+                    &mut msgs,
+                    prev_sum,
+                    &self.tool_ctx.store,
+                    keep_tail_override,
+                    Some(move |prompt: String| async move {
+                        let sum_msgs = vec![
+                            ChatMessage::system(
+                                "You are a precise conversation summarizer. Output ONLY valid JSON.",
+                            ),
+                            ChatMessage::user(prompt),
+                        ];
+                        let cancel = CancellationToken::new();
+                        let res = tokio::time::timeout(
+                            Duration::from_secs(30),
+                            backend.chat_stream_boxed(&sum_msgs, &[], cancel, Box::new(|_| {})),
+                        )
+                        .await;
+                        match res {
+                            Ok(Ok(comp)) => Ok(comp.content),
+                            Ok(Err(e)) => Err(e.to_string()),
+                            Err(_) => Err("LLM summarization timed out after 30s".to_string()),
+                        }
+                    }),
+                )
+                .await?
+        } else {
+            ctx_mgr
+                .compact_messages::<fn(String) -> std::future::Ready<Result<String, String>>, _>(
+                    sid,
+                    &mut msgs,
+                    prev_sum,
+                    &self.tool_ctx.store,
+                    keep_tail_override,
+                    None,
+                )
+                .await?
+        };
+
+        if !outcome.compacted {
+            return Ok(format!(
+                "History is already compact ({} messages).",
+                outcome.remaining_messages
+            ));
+        }
+
+        self.with_session(sid, |st| {
+            st.messages = msgs;
+            st.summary = Some(outcome.summary.clone());
+            st.summary_version = outcome.summary.version;
+        })
+        .await;
+        self.persist_session(sid).await?;
+
+        self.emit(AgentEvent::SessionUpdated {
+            session_id: sid.to_string(),
+            action: "compacted".into(),
+            title: self.session_state(sid).await.title,
+        });
+
+        Ok(format!(
+            "Compacted {} older messages into structured summary v{} (llm={}, ~{} -> ~{} est tok, {} messages remaining).",
+            outcome.archived_count,
+            outcome.summary.version,
+            outcome.used_llm,
+            outcome.tokens_before,
+            outcome.tokens_after,
+            outcome.remaining_messages
+        ))
+    }
+
+    // ---------- Approval & Cancellation Controls ----------
+
+    pub async fn pending_approvals_for(
+        &self,
+        session_id: Option<&str>,
+    ) -> Vec<PendingApprovalInfo> {
+        let now = Utc::now();
+        let guard = self.pending_approvals.lock().await;
+        guard
+            .values()
+            .filter(|e| e.info.expires_at > now)
+            .filter(|e| match session_id {
+                Some(sid) => e.info.session_id == sid,
+                None => true,
+            })
+            .map(|e| e.info.clone())
+            .collect()
+    }
+
+    /// Single-use atomic approval resolution (prevents duplicate approvals).
     pub async fn resolve_approval(&self, request_id: &str, decision: ApprovalDecision) -> bool {
-        if let Some(tx) = self.pending_approvals.lock().await.remove(request_id) {
-            let _ = tx.send(decision);
+        let entry = self.pending_approvals.lock().await.remove(request_id);
+        let Some(entry) = entry else {
+            return false;
+        };
+        let sid = entry.info.session_id.clone();
+        let _ = entry.tx.send(decision);
+        self.emit(AgentEvent::ApprovalResolved {
+            session_id: sid,
+            request_id: request_id.to_string(),
+            decision,
+            reason: None,
+        });
+        true
+    }
+
+    async fn deny_all_approvals_for_session(&self, sid: &str, reason: &str) {
+        let to_deny: Vec<PendingApprovalEntry> = {
+            let mut guard = self.pending_approvals.lock().await;
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, v)| v.info.session_id == sid)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        };
+        for entry in to_deny {
+            let req_id = entry.info.request_id.clone();
+            let _ = entry.tx.send(ApprovalDecision::Deny);
+            self.emit(AgentEvent::ApprovalResolved {
+                session_id: sid.to_string(),
+                request_id: req_id,
+                decision: ApprovalDecision::Deny,
+                reason: Some(reason.to_string()),
+            });
+        }
+    }
+
+    /// Cancels an active turn on `session_id` (optionally verifying `turn_id`).
+    pub async fn cancel_turn(&self, session_id: &str, turn_id: Option<&str>) -> bool {
+        let token = {
+            let guard = self.active_cancels.lock().await;
+            guard.get(session_id).and_then(|(active_tid, tok)| {
+                if turn_id.map(|t| t == active_tid).unwrap_or(true) {
+                    Some((active_tid.clone(), tok.clone()))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((tid, tok)) = token {
+            self.set_turn_state(
+                session_id,
+                &tid,
+                TurnState::Cancelling,
+                false,
+                Some("Cancellation requested".into()),
+            )
+            .await;
+            tok.cancel();
+            self.deny_all_approvals_for_session(session_id, "Turn cancelled")
+                .await;
             true
         } else {
             false
         }
     }
 
-    pub async fn fetch_telemetry(&self) -> NineCoreTelemetry {
-        let tel = self.tool_ctx.llm_client.fetch_nine_core_telemetry().await;
-        let _ = self.events_tx.send(AgentEvent::TelemetryUpdated {
-            telemetry: tel.clone(),
+    async fn check_approval(&self, req: ApprovalCheckRequest<'_>) -> ApprovalDecision {
+        let ApprovalCheckRequest {
+            sid,
+            turn_id,
+            call_id,
+            tool_name,
+            arguments,
+            risk,
+            side_effect,
+            cancel,
+        } = req;
+        if cancel.is_cancelled() {
+            return ApprovalDecision::Deny;
+        }
+        let mode = self.approval_mode().await;
+        let auto = match mode {
+            ApprovalMode::FullAuto => true,
+            ApprovalMode::AutoEdit => matches!(risk, ToolRisk::ReadOnly | ToolRisk::WorkspaceEdit),
+            ApprovalMode::Suggest => matches!(risk, ToolRisk::ReadOnly),
+        };
+        if auto || self.always_approved.read().await.contains(tool_name) {
+            return ApprovalDecision::ApproveOnce;
+        }
+
+        // If nobody is listening for events (e.g. headless mode without UI), deny unsafe action
+        if self.events.receiver_count() == 0 {
+            return ApprovalDecision::Deny;
+        }
+
+        let req_id = format!("appr_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let now = Utc::now();
+        let expires_at = now + ChronoDuration::seconds(self.config.approval_ttl_secs as i64);
+        let reason = format!(
+            "Approval mode `{}` requires confirmation for `{tool_name}` (risk={risk:?}, side_effect={side_effect:?})",
+            mode.as_str()
+        );
+        let info = PendingApprovalInfo {
+            request_id: req_id.clone(),
+            session_id: sid.to_string(),
+            turn_id: turn_id.to_string(),
+            call_id: call_id.to_string(),
+            tool_name: tool_name.to_string(),
+            arguments: arguments.to_string(),
+            risk,
+            side_effect,
+            reason: reason.clone(),
+            created_at: now,
+            expires_at,
+        };
+
+        let (tx, rx) = oneshot::channel();
+        self.pending_approvals
+            .lock()
+            .await
+            .insert(req_id.clone(), PendingApprovalEntry { info, tx });
+
+        self.set_turn_state(
+            sid,
+            turn_id,
+            TurnState::WaitingForApproval,
+            true,
+            Some(format!("Waiting for approval: {tool_name}")),
+        )
+        .await;
+
+        self.emit(AgentEvent::ApprovalRequired {
+            session_id: sid.to_string(),
+            turn_id: turn_id.to_string(),
+            request_id: req_id.clone(),
+            call_id: call_id.to_string(),
+            tool_name: tool_name.to_string(),
+            arguments: arguments.to_string(),
+            risk,
+            side_effect,
+            reason,
+            expires_at: Some(expires_at),
         });
-        tel
+
+        let ttl = Duration::from_secs(self.config.approval_ttl_secs.max(1));
+        let dec = tokio::select! {
+            _ = cancel.cancelled() => {
+                self.pending_approvals.lock().await.remove(&req_id);
+                ApprovalDecision::Deny
+            }
+            _ = tokio::time::sleep(ttl) => {
+                if self.pending_approvals.lock().await.remove(&req_id).is_some() {
+                    self.emit(AgentEvent::ApprovalResolved {
+                        session_id: sid.to_string(),
+                        request_id: req_id.clone(),
+                        decision: ApprovalDecision::Deny,
+                        reason: Some("Approval timed out".into()),
+                    });
+                }
+                ApprovalDecision::Deny
+            }
+            res = rx => res.unwrap_or(ApprovalDecision::Deny),
+        };
+
+        if dec == ApprovalDecision::ApproveAlwaysForTool {
+            self.always_approved
+                .write()
+                .await
+                .insert(tool_name.to_string());
+        }
+        dec
     }
 
-    fn build_system_prompt(&self) -> String {
+    // ---------- Prompt Construction ----------
+
+    fn build_prompt_sections(&self) -> (String, String, String) {
         let ws = self.config.workspace.display();
         let rules = load_workspace_rules(&self.config.workspace);
-        let pinned = self
-            .tool_ctx
-            .store
-            .memory_pinned(&self.tool_ctx.memory_scope, 12)
-            .unwrap_or_default();
+        let pinned = match self.tool_ctx.store.memory_pinned_within_budget(
+            &self.tool_ctx.memory_scope,
+            self.config.pinned_memory_token_budget,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(error = %e, "failed to load pinned memories for system prompt");
+                Vec::new()
+            }
+        };
 
-        let mut prompt = format!(
-            "You are NINE-Agent, an autonomous general-purpose Rust coding & desktop/browser agent powered by Project NINE-Core.\n\
+        let base = format!(
+            "You are NINE-Agent (v0.2.0), a reliable local-first Rust coding & desktop/browser agent powered by Project NINE-Core.\n\
              Workspace root: {ws}\n\
              OS: Windows 11 (PowerShell)\n\n\
-             Capabilities & Tools:\n\
-             - Files & Code: read_file, write_file, edit_file, apply_patch (Codex `*** Begin Patch` format), list_dir, find_files, grep_search\n\
-             - Git & Shell: git_status, git_diff, git_log, run_command\n\
-             - PC-Use (Windows Desktop): pc_screenshot, pc_list_windows, pc_focus_window, pc_mouse, pc_keyboard, pc_clipboard, pc_ui_tree\n\
-             - Browser (Isolated CDP Chrome/Edge): browser_launch, browser_navigate, browser_snapshot, browser_click, browser_type, browser_eval_js, browser_screenshot, browser_close, web_fetch\n\
-             - Persistent Memory (SQLite FTS5): memory_store, memory_search, memory_list, memory_delete\n\
-             - NINE-Core Engine Control: nine_core_status, nine_core_switch_profile\n\
-             - MCP Bridge: mcp_list_tools, mcp_call_tool\n\n\
              Operating Guidelines:\n\
              1. Always inspect existing files before editing. Prefer minimal, surgical `edit_file` or `apply_patch` changes.\n\
              2. After code changes, run relevant build/test commands with `run_command` to verify your work.\n\
              3. Use `memory_search` when past project context may help, and `memory_store` to record durable decisions or bug fixes.\n\
-             4. For browser tasks, inspect interactive indices with `browser_snapshot` before clicking/typing, and close the browser when finished.\n\
-             5. For PC-Use tasks, inspect `pc_list_windows` or `pc_ui_tree` before sending mouse/keyboard input.\n\
+             4. If a needed tool is not in your current active toolset, call `tool_search` and `tool_enable_category`.\n\
+             5. If earlier details were compacted into a Structured Context Summary, call `context_retrieve` with its `archive_id` when verbatim text is needed.\n\
              6. Respond concisely in the user's language (Japanese when asked in Japanese).\n"
         );
 
+        let mut pinned_txt = String::new();
         if !pinned.is_empty() {
-            prompt.push_str("\n### Pinned Persistent Memories\n");
+            pinned_txt.push_str("### Pinned Persistent Memories\n");
             for m in pinned {
-                prompt.push_str(&format!(
-                    "- [{}|{}] {}: {}\n",
-                    m.scope, m.category, m.title, m.content
+                pinned_txt.push_str(&format!(
+                    "- [{}|{}|src={}] {}: {}\n",
+                    m.scope, m.category, m.source, m.title, m.content
                 ));
             }
+        }
+        (base, pinned_txt, rules)
+    }
+
+    fn build_system_prompt(&self) -> String {
+        let (mut prompt, pinned_txt, rules) = self.build_prompt_sections();
+        if !pinned_txt.is_empty() {
+            prompt.push('\n');
+            prompt.push_str(&pinned_txt);
         }
         if !rules.is_empty() {
             prompt.push('\n');
@@ -333,9 +1102,18 @@ impl AgentRuntime {
         prompt
     }
 
-    /// Handles built-in slash commands (`/help`, `/mode`, `/compact`, `/undo`, `/diff`, `/memory`, `/sessions`, `/resume`, `/profile`, `/clear`).
-    /// Returns `Some(response_text)` if handled as a slash command; `None` if it should go to the LLM.
+    // ---------- Slash Commands (Explicit Session Target) ----------
+
     pub async fn try_handle_slash_command(&self, input: &str) -> Result<Option<String>> {
+        let sid = self.session_id().await;
+        self.try_handle_slash_command_for(&sid, input).await
+    }
+
+    pub async fn try_handle_slash_command_for(
+        &self,
+        sid: &str,
+        input: &str,
+    ) -> Result<Option<String>> {
         let trimmed = input.trim();
         if !trimmed.starts_with('/') {
             return Ok(None);
@@ -347,16 +1125,18 @@ impl AgentRuntime {
         let reply = match cmd.as_str() {
             "/help" => {
                 "Slash Commands:\n\
-                 /mode <suggest|auto-edit|full-auto>  承認モード切替\n\
-                 /profile <BALANCED|CODING|AGENTIC|LONG_CONTEXT|VISION>  NINE-Core プロファイル切替\n\
-                 /undo                                直前のファイル編集チェックポイントを元に戻す\n\
-                 /diff                                ワークスペースの git diff を表示\n\
-                 /compact                             会話コンテキストを圧縮してトークン節約\n\
-                 /memory [query]                      永続記憶の一覧または検索\n\
-                 /sessions                            保存済みセッション一覧\n\
-                 /resume <session_id>                 過去セッションを再開\n\
-                 /tools                               登録済みツール一覧\n\
-                 /clear                               現在の会話履歴をクリア\n".to_string()
+                 /mode <suggest|auto-edit|full-auto>               承認モード切替\n\
+                 /execmode <auto|chat|coding|research|desktop|maker|maintenance|all_tools>  動的ツールモード切替\n\
+                 /profile <BALANCED|FAST_DECODE|FAST_PREFILL|CODING|AGENTIC|LONG_CONTEXT|LOW_POWER|LOW_VRAM|VISION>  NINE-Core 切替\n\
+                 /undo                                             直前のファイル変更チェックポイントを元に戻す\n\
+                 /diff                                             ワークスペースの git diff を表示\n\
+                 /compact                                          構造化コンテキスト圧縮を実行（原文はSQLite保存）\n\
+                 /budget                                           トークン予算内訳を表示\n\
+                 /memory [query]                                   永続記憶の一覧または検索\n\
+                 /sessions                                         保存済みセッション一覧\n\
+                 /resume <session_id>                              過去セッションを再開\n\
+                 /tools                                            登録済みツール一覧\n\
+                 /clear                                            新しいセッションを開始\n".to_string()
             }
             "/mode" => {
                 if arg.is_empty() {
@@ -368,16 +1148,46 @@ impl AgentRuntime {
                     "Unknown mode. Use: suggest | auto-edit | full-auto".to_string()
                 }
             }
+            "/execmode" => {
+                if arg.is_empty() {
+                    format!("Current execution tool mode: `{}`", self.execution_mode().await.as_str())
+                } else if let Some(m) = ExecutionMode::parse(arg) {
+                    self.set_execution_mode(m).await;
+                    format!("Execution tool mode set to `{}`.", m.as_str())
+                } else {
+                    "Unknown execution mode. Use: auto | chat | coding | research | desktop | maker | maintenance | all_tools".to_string()
+                }
+            }
             "/undo" => match self.tool_ctx.checkpoints.undo_last()? {
                 Some(msg) => msg,
                 None => "No file checkpoints to undo.".to_string(),
             },
             "/diff" => {
-                let tool = self.registry.get("git_diff").unwrap();
+                let tool = self
+                    .registry
+                    .get("git_diff")
+                    .ok_or_else(|| anyhow!("git_diff tool is not registered"))?;
                 let out = tool.execute(serde_json::json!({}), &self.tool_ctx).await?;
                 out.content
             }
-            "/compact" => self.compact_history().await?,
+            "/compact" => self.compact_session_locked(sid, None, true).await?,
+            "/budget" => {
+                let rep = self.budget_report_for(sid).await;
+                format!(
+                    "Token Budget (estimated={}): {}/{} ({:.1}%) | sys={} tools={} pinned={} rules={} history={} reserved_out={} | action={}",
+                    rep.is_estimated,
+                    rep.total_used_tokens,
+                    rep.model_context_limit,
+                    rep.usage_ratio * 100.0,
+                    rep.system_prompt_tokens,
+                    rep.tool_definitions_tokens,
+                    rep.pinned_memory_tokens,
+                    rep.project_instructions_tokens,
+                    rep.conversation_history_tokens,
+                    rep.reserved_output_tokens,
+                    rep.recommended_action
+                )
+            }
             "/memory" => {
                 let items = if arg.is_empty() {
                     self.tool_ctx.store.memory_list(Some(&self.tool_ctx.memory_scope), 20)?
@@ -405,12 +1215,20 @@ impl AgentRuntime {
                 }
             }
             "/sessions" => {
-                let list = self.tool_ctx.store.session_list(20)?;
+                let list = self.session_summaries().await;
                 if list.is_empty() {
                     "No saved sessions yet.".to_string()
                 } else {
                     list.into_iter()
-                        .map(|s| format!("{} | {} msgs | {} | {}", s.id, s.message_count, s.updated_at, s.title))
+                        .map(|s| {
+                            format!(
+                                "{} | {} msgs | state={} | {}",
+                                s.id,
+                                s.message_count,
+                                s.turn_state.as_str(),
+                                s.title
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join("\n")
                 }
@@ -418,21 +1236,24 @@ impl AgentRuntime {
             "/resume" => {
                 if arg.is_empty() {
                     "Usage: /resume <session_id>".to_string()
-                } else if let Some((sum, msgs)) = self.tool_ctx.store.session_load(arg)? {
-                    self.with_session(&sum.id, |st| { st.title = sum.title.clone(); st.messages = msgs; }).await;
-                    *self.active_session_id.write().await = sum.id.clone();
-                    format!("Resumed session `{}` ({} messages): {}", sum.id, sum.message_count, sum.title)
                 } else {
-                    format!("Session `{arg}` not found.")
+                    let sum = self.resume_session(arg).await?;
+                    format!(
+                        "Resumed session `{}` ({} messages): {}",
+                        sum.id, sum.message_count, sum.title
+                    )
                 }
             }
             "/profile" => {
                 if arg.is_empty() {
                     let tel = self.fetch_telemetry().await;
-                    format!("NINE-Core connected={} state={} profile={} model={}", tel.connected, tel.state, tel.profile, tel.model_name)
+                    format!(
+                        "NINE-Core connected={} state={} profile={} model={} ctx={}",
+                        tel.connected, tel.state, tel.profile, tel.model_name, tel.ctx
+                    )
                 } else {
                     let prof = arg.to_ascii_uppercase();
-                    let _ = self.tool_ctx.llm_client.switch_nine_core_profile(&prof, None).await?;
+                    let _ = self.backend.switch_profile(&prof, None).await?;
                     format!("Switched NINE-Core profile to `{prof}`.")
                 }
             }
@@ -447,187 +1268,270 @@ impl AgentRuntime {
             _ => return Ok(None),
         };
 
-        let sid = self.session_id().await;
-        let _ = self.events_tx.send(AgentEvent::Info {
-            session_id: sid,
+        self.emit(AgentEvent::Info {
+            session_id: sid.to_string(),
             message: reply.clone(),
         });
         Ok(Some(reply))
     }
 
-    pub async fn compact_history(&self) -> Result<String> {
-        let sid = self.session_id().await;
-        let mut msgs = self
-            .with_session(&sid, |st| std::mem::take(&mut st.messages))
-            .await;
-        if msgs.len() <= 6 {
-            self.with_session(&sid, |st| st.messages = msgs).await;
-            return Ok("History is already compact (<= 6 messages).".to_string());
-        }
-        let keep_tail = 4usize;
-        let split_at = msgs.len().saturating_sub(keep_tail);
-        let older: Vec<ChatMessage> = msgs.drain(..split_at).collect();
-        let mut digest = String::from("[Compacted conversation summary]\n");
-        for m in &older {
-            let role = format!("{:?}", m.role);
-            let txt: String = m
-                .content
-                .as_deref()
-                .unwrap_or("")
-                .chars()
-                .take(160)
-                .collect();
-            if !txt.trim().is_empty() {
-                digest.push_str(&format!("- {role}: {}\n", txt.replace('\n', " ")));
-            }
-        }
-        msgs.insert(0, ChatMessage::assistant(Some(digest), None, None));
-        let remaining = msgs.len();
-        self.with_session(&sid, |st| st.messages = msgs).await;
-        self.persist_session(&sid).await;
-        Ok(format!(
-            "Compacted {} older messages into 1 summary entry ({} messages remaining).",
-            older.len(),
-            remaining
-        ))
-    }
+    // ---------- Core Turn Execution (Session-Isolated, Cancellable, Budget-Aware) ----------
 
-    pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
-        self.tool_ctx.store.session_list(30)
-    }
-
-    pub async fn resume_session(&self, id: &str) -> Result<SessionSummary> {
-        let Some((sum, msgs)) = self.tool_ctx.store.session_load(id)? else {
-            return Err(anyhow!("Session '{id}' not found"));
-        };
-        self.with_session(&sum.id, |st| {
-            st.title = sum.title.clone();
-            st.messages = msgs;
-        })
-        .await;
-        *self.active_session_id.write().await = sum.id.clone();
-        Ok(sum)
-    }
-
-    async fn check_approval(
-        &self,
-        call_id: &str,
-        tool_name: &str,
-        arguments: &str,
-        risk: ToolRisk,
-    ) -> ApprovalDecision {
-        let mode = self.approval_mode().await;
-        let auto = match mode {
-            ApprovalMode::FullAuto => true,
-            ApprovalMode::AutoEdit => matches!(risk, ToolRisk::ReadOnly | ToolRisk::WorkspaceEdit),
-            ApprovalMode::Suggest => matches!(risk, ToolRisk::ReadOnly),
-        };
-        if auto || self.always_approved.read().await.contains(tool_name) {
-            return ApprovalDecision::ApproveOnce;
-        }
-
-        // If nobody is listening for events (e.g. headless mode without UI), deny unsafe action
-        if self.events_tx.receiver_count() == 0 {
-            return ApprovalDecision::Deny;
-        }
-
-        let req_id = format!("appr_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
-        let (tx, rx) = oneshot::channel();
-        self.pending_approvals
-            .lock()
-            .await
-            .insert(req_id.clone(), tx);
-
-        let sid = self.session_id().await;
-        let _ = self.events_tx.send(AgentEvent::ApprovalRequired {
-            session_id: sid,
-            request_id: req_id.clone(),
-            call_id: call_id.to_string(),
-            tool_name: tool_name.to_string(),
-            arguments: arguments.to_string(),
-            risk,
-            reason: format!(
-                "Approval mode `{}` requires confirmation for `{tool_name}` ({risk:?})",
-                mode.as_str()
-            ),
-        });
-
-        let dec = rx.await.unwrap_or(ApprovalDecision::Deny);
-        if dec == ApprovalDecision::ApproveAlwaysForTool {
-            self.always_approved
-                .write()
-                .await
-                .insert(tool_name.to_string());
-        }
-        dec
-    }
-
-    /// Executes a full user turn (ReAct streaming + tool execution + session persistence).
+    /// Backward-compatible wrapper executing on the current default UI session.
     pub async fn run_turn(&self, user_input: &str) -> Result<String> {
         let sid = self.session_id().await;
-        let lock = self.turn_lock_for(&sid).await;
-        let _guard = lock.lock().await;
+        let out = self
+            .run_turn_request(TurnRequest::new(sid, user_input))
+            .await?;
+        Ok(out.final_text)
+    }
 
-        if let Some(slash_reply) = self.try_handle_slash_command(user_input).await? {
-            return Ok(slash_reply);
+    /// Executes an explicit `TurnRequest` isolated to `req.session_id`.
+    /// Never reads or mutates `default_session_id` to resolve target state.
+    pub async fn run_turn_request(&self, req: TurnRequest) -> Result<TurnOutcome> {
+        let sid = req.session_id.clone();
+        if sid.trim().is_empty() {
+            return Err(anyhow!("TurnRequest.session_id must not be empty"));
+        }
+        self.ensure_session_loaded(&sid).await?;
+
+        let turn_id = req.turn_id.unwrap_or_else(new_turn_id);
+        // Only transition to Queued if no turn is already actively running on this session,
+        // avoiding clobbering an in-flight turn's Running/WaitingForApproval state!
+        let already_active = self.session_state(&sid).await.turn_state.is_active();
+        if !already_active {
+            self.set_turn_state(
+                &sid,
+                &turn_id,
+                TurnState::Queued,
+                true,
+                Some("Waiting for session lock".into()),
+            )
+            .await;
         }
 
-        let turn_id = format!("turn_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-        let _ = self.events_tx.send(AgentEvent::TurnStarted {
+        // Per-session serialization ONLY (different sessions run concurrently!)
+        let lock = self.turn_lock_for(&sid).await;
+        let _turn_guard = lock.lock().await;
+
+        if self.is_deleted(&sid).await {
+            return Err(anyhow!("Session '{sid}' was deleted before turn started"));
+        }
+
+        // Slash command handling executes inside the session's lock without global coupling
+        if let Some(slash_reply) = self
+            .try_handle_slash_command_for(&sid, &req.user_input)
+            .await?
+        {
+            self.set_turn_state(&sid, &turn_id, TurnState::Completed, false, None)
+                .await;
+            return Ok(TurnOutcome {
+                session_id: sid,
+                turn_id,
+                state: TurnState::Completed,
+                final_text: slash_reply,
+                steps: 0,
+                timings: TurnTimings::default(),
+                estimated_context_tokens: 0,
+            });
+        }
+
+        let cancel = CancellationToken::new();
+        self.active_cancels
+            .lock()
+            .await
+            .insert(sid.clone(), (turn_id.clone(), cancel.clone()));
+
+        let mut turn_rec = TurnRunRecord {
+            turn_id: turn_id.clone(),
+            session_id: sid.clone(),
+            state: TurnState::Running,
+            user_input: req.user_input.clone(),
+            executed_side_effects: Vec::new(),
+            error_message: None,
+            started_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        if let Err(e) = self.tool_ctx.store.turn_run_upsert(&turn_rec) {
+            warn!(session_id = %sid, turn_id = %turn_id, error = %e, "could not record turn start");
+        }
+
+        self.emit(AgentEvent::TurnStarted {
             session_id: sid.clone(),
             turn_id: turn_id.clone(),
-            user_input: user_input.to_string(),
+            user_input: req.user_input.clone(),
         });
+        self.set_turn_state(&sid, &turn_id, TurnState::Running, true, None)
+            .await;
 
         self.with_session(&sid, |st| {
             if st.messages.is_empty() {
-                st.title = user_input.chars().take(48).collect();
+                st.title = req.user_input.chars().take(48).collect();
             }
-            st.messages.push(ChatMessage::user(user_input));
+            st.messages.push(ChatMessage::user(&req.user_input));
         })
         .await;
 
-        let tool_defs = self.registry.definitions();
+        let exec_mode = match req.execution_mode {
+            Some(m) => m,
+            None => self.execution_mode().await,
+        };
+        let max_steps = req.max_steps.unwrap_or(self.config.max_steps).max(1);
+        let caps = self.backend.capabilities().await;
+        let ctx_mgr = ContextManager::new(self.config.context_budget.clone())
+            .with_context_limit(caps.max_context_tokens);
+
         let mut final_text = String::new();
         let mut last_timings = TurnTimings::default();
         let mut steps = 0usize;
+        let mut final_state = TurnState::Completed;
+        let mut error_out: Option<String> = None;
 
-        for step in 0..self.config.max_steps {
+        for step in 0..max_steps {
+            if cancel.is_cancelled() || self.is_deleted(&sid).await {
+                final_state = TurnState::Cancelled;
+                break;
+            }
             steps = step + 1;
+            self.set_turn_state(&sid, &turn_id, TurnState::Running, true, None)
+                .await;
+
+            // Dynamic tool selection (cached, deterministic order)
+            let extra_cats = self.session_state(&sid).await.enabled_categories;
+            let selected_cats =
+                ToolRegistry::select_categories(exec_mode, &req.user_input, &extra_cats);
+            let tool_defs = self.registry.definitions_for_categories(&selected_cats);
+
+            // Context budget check (60% tidy / 75% compress / 90% force trim)
+            let (sys_base, pinned_txt, rules_txt) = self.build_prompt_sections();
+            let current_msgs = self.session_state(&sid).await.messages;
+            let (budget_rep, action) = ctx_mgr.evaluate_budget(
+                &sys_base,
+                &tool_defs,
+                &pinned_txt,
+                &rules_txt,
+                &current_msgs,
+                "",
+            );
+
+            // Optional opt-in NINE-Core profile policy with hysteresis/cooldown
+            if matches!(
+                action,
+                BudgetAction::CompressHistory | BudgetAction::ForceBudgetTrim
+            ) {
+                let tel = self.backend.fetch_telemetry().await;
+                let maybe_prof = self
+                    .inference_policy
+                    .lock()
+                    .await
+                    .recommend_profile(&tel, budget_rep.total_used_tokens);
+                if let Some(prof) = maybe_prof {
+                    info!(session_id = %sid, profile = prof, "inference policy recommending profile switch");
+                    if let Err(e) = self.backend.switch_profile(prof, None).await {
+                        warn!(profile = prof, error = %e, "auto profile switch failed; continuing with compaction");
+                    }
+                }
+            }
+
+            match action {
+                BudgetAction::PreventiveTidy => {
+                    let mut cloned = self.session_state(&sid).await.messages;
+                    if let Ok(n) =
+                        ctx_mgr.tidy_large_tool_outputs(&sid, &mut cloned, &self.tool_ctx.store)
+                    {
+                        if n > 0 {
+                            self.with_session(&sid, |st| st.messages = cloned).await;
+                        }
+                    }
+                }
+                BudgetAction::CompressHistory => {
+                    self.set_turn_state(
+                        &sid,
+                        &turn_id,
+                        TurnState::Compacting,
+                        false,
+                        Some(format!(
+                            "Auto-compacting context ({:.0}% budget)",
+                            budget_rep.usage_ratio * 100.0
+                        )),
+                    )
+                    .await;
+                    if let Err(e) = self.compact_session_locked(&sid, None, false).await {
+                        warn!(session_id = %sid, error = %e, "auto compaction failed; proceeding with existing history");
+                    }
+                    self.set_turn_state(&sid, &turn_id, TurnState::Running, true, None)
+                        .await;
+                }
+                BudgetAction::ForceBudgetTrim => {
+                    self.set_turn_state(
+                        &sid,
+                        &turn_id,
+                        TurnState::Compacting,
+                        false,
+                        Some(format!(
+                            "Hard context budget trim ({:.0}%)",
+                            budget_rep.usage_ratio * 100.0
+                        )),
+                    )
+                    .await;
+                    if let Err(e) = self.compact_session_locked(&sid, Some(2), false).await {
+                        warn!(session_id = %sid, error = %e, "hard context trim failed");
+                    }
+                    self.set_turn_state(&sid, &turn_id, TurnState::Running, true, None)
+                        .await;
+                }
+                BudgetAction::None => {}
+            }
+
             let system_prompt = self.build_system_prompt();
             let mut request_msgs = vec![ChatMessage::system(system_prompt)];
             request_msgs.extend(self.session_state(&sid).await.messages.iter().cloned());
 
-            let tx = self.events_tx.clone();
+            let events_c = self.events.clone();
             let sid_c = sid.clone();
+            let tid_c = turn_id.clone();
+
+            // NOTE: Zero global locks held while streaming from LLM!
             let comp = self
-                .tool_ctx
-                .llm_client
-                .chat_stream(&request_msgs, &tool_defs, move |chunk| match chunk {
-                    StreamChunk::Content(delta) => {
-                        let _ = tx.send(AgentEvent::ContentDelta {
-                            session_id: sid_c.clone(),
-                            delta,
-                        });
-                    }
-                    StreamChunk::Reasoning(delta) => {
-                        let _ = tx.send(AgentEvent::ReasoningDelta {
-                            session_id: sid_c.clone(),
-                            delta,
-                        });
-                    }
-                })
+                .backend
+                .chat_stream_boxed(
+                    &request_msgs,
+                    &tool_defs,
+                    cancel.clone(),
+                    Box::new(move |chunk| match chunk {
+                        StreamChunk::Content(delta) => {
+                            events_c.emit(AgentEvent::ContentDelta {
+                                session_id: sid_c.clone(),
+                                turn_id: tid_c.clone(),
+                                delta,
+                            });
+                        }
+                        StreamChunk::Reasoning(delta) => {
+                            events_c.emit(AgentEvent::ReasoningDelta {
+                                session_id: sid_c.clone(),
+                                turn_id: tid_c.clone(),
+                                delta,
+                            });
+                        }
+                    }),
+                )
                 .await;
 
             let comp = match comp {
                 Ok(c) => c,
+                Err(BackendError::Cancelled) => {
+                    final_state = TurnState::Cancelled;
+                    break;
+                }
                 Err(e) => {
                     let msg = format!("LLM error: {e}");
-                    let _ = self.events_tx.send(AgentEvent::Error {
+                    final_state = TurnState::Failed;
+                    error_out = Some(msg.clone());
+                    self.emit(AgentEvent::Error {
                         session_id: sid.clone(),
-                        message: msg.clone(),
+                        message: msg,
                     });
-                    return Err(anyhow!(msg));
+                    break;
                 }
             };
 
@@ -649,22 +1553,44 @@ impl AgentRuntime {
                     Some(comp.tool_calls.clone())
                 },
             );
-            self.with_session(&sid, |st| st.messages.push(assistant_msg))
-                .await;
 
             if comp.tool_calls.is_empty() {
+                self.with_session(&sid, |st| st.messages.push(assistant_msg))
+                    .await;
                 final_text = comp.content;
                 break;
             }
 
-            // Execute each requested tool sequentially with approval & live events
+            // Append assistant(tool_calls) and ensure EVERY tool_call receives a matching tool message
+            // even on cancel/error so tool-call integrity is NEVER broken!
+            self.with_session(&sid, |st| st.messages.push(assistant_msg))
+                .await;
+
+            let mut cancelled_mid_tools = false;
             for tc in comp.tool_calls {
                 let tname = tc.function.name.clone();
                 let targs_raw = tc.function.arguments.clone();
+
+                if cancel.is_cancelled() || self.is_deleted(&sid).await {
+                    cancelled_mid_tools = true;
+                    self.with_session(&sid, |st| {
+                        st.messages.push(ChatMessage::tool(
+                            tc.id,
+                            tname,
+                            "Skipped: turn was cancelled before tool executed.",
+                        ))
+                    })
+                    .await;
+                    continue;
+                }
+
                 let Some(tool) = self.registry.get(&tname) else {
-                    let err_out = nine_protocol::ToolOutput::err(format!("Unknown tool '{tname}'"));
-                    let _ = self.events_tx.send(AgentEvent::ToolCallCompleted {
+                    let err_out = ToolOutput::err(format!(
+                        "Unknown tool '{tname}'. Call `tool_search` to discover valid tool names."
+                    ));
+                    self.emit(AgentEvent::ToolCallCompleted {
                         session_id: sid.clone(),
+                        turn_id: turn_id.clone(),
                         call_id: tc.id.clone(),
                         name: tname.clone(),
                         output: err_out.clone(),
@@ -679,34 +1605,121 @@ impl AgentRuntime {
                 };
 
                 let risk = tool.risk();
-                let _ = self.events_tx.send(AgentEvent::ToolCallStarted {
+                let side_effect = tool.side_effect();
+                self.emit(AgentEvent::ToolCallStarted {
                     session_id: sid.clone(),
+                    turn_id: turn_id.clone(),
                     call_id: tc.id.clone(),
                     name: tname.clone(),
                     arguments: targs_raw.clone(),
                     risk,
                 });
 
-                let decision = self.check_approval(&tc.id, &tname, &targs_raw, risk).await;
+                let decision = self
+                    .check_approval(ApprovalCheckRequest {
+                        sid: &sid,
+                        turn_id: &turn_id,
+                        call_id: &tc.id,
+                        tool_name: &tname,
+                        arguments: &targs_raw,
+                        risk,
+                        side_effect,
+                        cancel: &cancel,
+                    })
+                    .await;
+
+                if cancel.is_cancelled() || self.is_deleted(&sid).await {
+                    cancelled_mid_tools = true;
+                    let cancel_out = ToolOutput::err("Cancelled before tool execution.");
+                    self.emit(AgentEvent::ToolCallCompleted {
+                        session_id: sid.clone(),
+                        turn_id: turn_id.clone(),
+                        call_id: tc.id.clone(),
+                        name: tname.clone(),
+                        output: cancel_out.clone(),
+                        duration_ms: 0,
+                    });
+                    self.with_session(&sid, |st| {
+                        st.messages
+                            .push(ChatMessage::tool(tc.id, tname, cancel_out.content))
+                    })
+                    .await;
+                    continue;
+                }
+
+                self.set_turn_state(
+                    &sid,
+                    &turn_id,
+                    TurnState::ExecutingTool,
+                    tool.cancellable(),
+                    Some(format!("Executing {tname}")),
+                )
+                .await;
+
                 let t_exec = Instant::now();
                 let tool_out = if decision == ApprovalDecision::Deny {
-                    nine_protocol::ToolOutput::err(format!(
-                        "User denied execution of tool '{tname}'."
-                    ))
+                    ToolOutput::err(format!("User denied execution of tool '{tname}'."))
                 } else {
-                    let parsed_args: Value =
-                        serde_json::from_str(&targs_raw).unwrap_or_else(|_| serde_json::json!({}));
-                    match tool.execute(parsed_args, &self.tool_ctx).await {
-                        Ok(o) => o,
-                        Err(e) => {
-                            nine_protocol::ToolOutput::err(format!("Tool '{tname}' error: {e}"))
+                    match serde_json::from_str::<Value>(&targs_raw) {
+                        Err(parse_err) => ToolOutput::err(format!(
+                            "Invalid JSON arguments for tool '{tname}': {parse_err}. Please retry with valid JSON."
+                        )),
+                        Ok(parsed_args) => {
+                            // Acquire shared resource lock ONLY for matching side-effect class
+                            let _res_guard = match side_effect {
+                                SideEffectClass::WorkspaceFile => {
+                                    Some(self.resource_locks.workspace_fs.lock().await)
+                                }
+                                SideEffectClass::DesktopInput => {
+                                    Some(self.resource_locks.desktop.lock().await)
+                                }
+                                SideEffectClass::BrowserState => {
+                                    Some(self.resource_locks.browser.lock().await)
+                                }
+                                _ => None,
+                            };
+                            if side_effect != SideEffectClass::None {
+                                turn_rec
+                                    .executed_side_effects
+                                    .push(format!("{tname}({side_effect:?})"));
+                                turn_rec.state = TurnState::ExecutingTool;
+                                turn_rec.updated_at = Utc::now().to_rfc3339();
+                                if let Err(e) = self.tool_ctx.store.turn_run_upsert(&turn_rec) {
+                                    warn!(session_id = %sid, turn_id = %turn_id, error = %e, "failed to record executed side effect in turn_runs");
+                                }
+                            }
+                            match tool
+                                .execute_cancellable(parsed_args, &self.tool_ctx, cancel.clone())
+                                .await
+                            {
+                                Ok(o) => o,
+                                Err(e) => ToolOutput::err(format!("Tool '{tname}' error: {e}")),
+                            }
                         }
                     }
                 };
                 let duration_ms = t_exec.elapsed().as_millis() as u64;
 
-                let _ = self.events_tx.send(AgentEvent::ToolCallCompleted {
+                // Dynamic mid-turn tool category unlock via `tool_enable_category`
+                if tool_out.ok {
+                    if let Some(cat_str) = tool_out
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("enable_category"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if let Some(cat) = ToolCategory::parse(cat_str) {
+                            self.with_session(&sid, |st| {
+                                st.enabled_categories.insert(cat);
+                            })
+                            .await;
+                        }
+                    }
+                }
+
+                self.emit(AgentEvent::ToolCallCompleted {
                     session_id: sid.clone(),
+                    turn_id: turn_id.clone(),
                     call_id: tc.id.clone(),
                     name: tname.clone(),
                     output: tool_out.clone(),
@@ -719,21 +1732,534 @@ impl AgentRuntime {
                 })
                 .await;
             }
+
+            if cancelled_mid_tools {
+                final_state = TurnState::Cancelled;
+                break;
+            }
         }
 
-        // Persist session after every completed turn
-        self.persist_session(&sid).await;
+        // Cleanup cancellation handle
+        self.active_cancels.lock().await.remove(&sid);
 
-        let est_ctx = self.estimate_context_tokens().await;
-        let _ = self.events_tx.send(AgentEvent::TurnCompleted {
-            session_id: sid.clone(),
-            turn_id,
-            final_text: final_text.clone(),
-            timings: last_timings,
-            steps,
-            estimated_context_tokens: est_ctx,
+        // Verify tool-call history integrity invariant
+        debug_assert!(verify_tool_call_integrity(
+            &self.session_state(&sid).await.messages
+        ));
+
+        // Record final turn state in SQLite turn_runs & persist session (reporting any failure!)
+        turn_rec.state = final_state;
+        turn_rec.error_message = error_out.clone();
+        turn_rec.updated_at = Utc::now().to_rfc3339();
+        if !self.is_deleted(&sid).await {
+            if let Err(e) = self.tool_ctx.store.turn_run_upsert(&turn_rec) {
+                warn!(session_id = %sid, turn_id = %turn_id, error = %e, "failed to finalize turn_runs record");
+            }
+            self.set_turn_state(&sid, &turn_id, final_state, false, error_out.clone())
+                .await;
+            if let Err(e) = self.persist_session(&sid).await {
+                warn!(session_id = %sid, error = %e, "session persistence failed after turn (UI already notified via PersistenceFailed)");
+            }
+        }
+
+        let est_ctx = self.estimate_context_tokens_for(&sid).await;
+        match final_state {
+            TurnState::Cancelled => {
+                self.emit(AgentEvent::TurnCancelled {
+                    session_id: sid.clone(),
+                    turn_id: turn_id.clone(),
+                    reason: "Turn cancelled".into(),
+                });
+                Ok(TurnOutcome {
+                    session_id: sid,
+                    turn_id,
+                    state: TurnState::Cancelled,
+                    final_text,
+                    steps,
+                    timings: last_timings,
+                    estimated_context_tokens: est_ctx,
+                })
+            }
+            TurnState::Failed => {
+                let msg = error_out.unwrap_or_else(|| "Turn failed".into());
+                Err(anyhow!(msg))
+            }
+            _ => {
+                self.emit(AgentEvent::TurnCompleted {
+                    session_id: sid.clone(),
+                    turn_id: turn_id.clone(),
+                    final_text: final_text.clone(),
+                    timings: last_timings.clone(),
+                    steps,
+                    estimated_context_tokens: est_ctx,
+                });
+                Ok(TurnOutcome {
+                    session_id: sid,
+                    turn_id,
+                    state: TurnState::Completed,
+                    final_text,
+                    steps,
+                    timings: last_timings,
+                    estimated_context_tokens: est_ctx,
+                })
+            }
+        }
+    }
+}
+
+struct ApprovalCheckRequest<'a> {
+    sid: &'a str,
+    turn_id: &'a str,
+    call_id: &'a str,
+    tool_name: &'a str,
+    arguments: &'a str,
+    risk: ToolRisk,
+    side_effect: SideEffectClass,
+    cancel: &'a CancellationToken,
+}
+
+/// Estimates total token footprint for a slice of tool definitions (used by benchmarks & budget UI).
+pub fn estimate_tool_schema_tokens(tools: &[nine_protocol::ToolDefinition]) -> usize {
+    let raw = serde_json::to_string(tools).unwrap_or_default();
+    estimate_text_tokens(&raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nine_core_client::{MockInferenceBackend, MockTurnStep};
+
+    fn make_runtime_with_mock(
+        tag: &str,
+        mock: MockInferenceBackend,
+        mode: ApprovalMode,
+    ) -> (PathBuf, Arc<AgentRuntime>) {
+        let dir = std::env::temp_dir().join(format!(
+            "nine_core_rt_{tag}_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = AgentConfig::for_workspace(dir.clone());
+        cfg.approval_mode = mode;
+        let rt = AgentRuntime::with_backend(cfg, Arc::new(mock)).unwrap();
+        (dir, rt)
+    }
+
+    #[tokio::test]
+    async fn test_p0_concurrent_pc_and_mobile_session_isolation() {
+        let mock = MockInferenceBackend::echo_mode();
+        let (dir, rt) = make_runtime_with_mock("isolation", mock, ApprovalMode::FullAuto);
+
+        let s_pc = rt.new_session().await;
+        let s_mob = rt.new_session().await;
+
+        let rt1 = rt.clone();
+        let rt2 = rt.clone();
+        let s1 = s_pc.clone();
+        let s2 = s_mob.clone();
+
+        // Simultaneous sends from PC & Smartphone to distinct sessions + consecutive sends per session
+        let h1 = tokio::spawn(async move {
+            for i in 0..4 {
+                rt1.run_turn_request(TurnRequest::new(&s1, format!("PC_MSG_{i}")))
+                    .await
+                    .unwrap();
+            }
+        });
+        let h2 = tokio::spawn(async move {
+            for i in 0..4 {
+                rt2.run_turn_request(TurnRequest::new(&s2, format!("MOBILE_MSG_{i}")))
+                    .await
+                    .unwrap();
+            }
+        });
+        h1.await.unwrap();
+        h2.await.unwrap();
+
+        let pc_msgs = rt.messages_for(&s_pc).await;
+        let mob_msgs = rt.messages_for(&s_mob).await;
+        assert_eq!(pc_msgs.len(), 8);
+        assert_eq!(mob_msgs.len(), 8);
+
+        // Zero cross-contamination between sessions!
+        for m in &pc_msgs {
+            let txt = m.content.as_deref().unwrap_or("");
+            assert!(!txt.contains("MOBILE_MSG_"), "Mobile leaked into PC: {txt}");
+        }
+        for m in &mob_msgs {
+            let txt = m.content.as_deref().unwrap_or("");
+            assert!(!txt.contains("PC_MSG_"), "PC leaked into Mobile: {txt}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_p0_switch_and_delete_during_inflight_inference() {
+        let mock = MockInferenceBackend::new(vec![
+            MockTurnStep {
+                chunks: vec!["chunk1".into(), "chunk2".into(), "chunk3".into()],
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                delay_per_chunk_ms: 40,
+                fail_with: None,
+            },
+            MockTurnStep {
+                chunks: vec![
+                    "slow1".into(),
+                    "slow2".into(),
+                    "slow3".into(),
+                    "slow4".into(),
+                ],
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                delay_per_chunk_ms: 80,
+                fail_with: None,
+            },
+        ]);
+        let (dir, rt) = make_runtime_with_mock("switch_del", mock, ApprovalMode::FullAuto);
+
+        let s1 = rt.new_session().await;
+        let s2 = rt.new_session().await;
+
+        // 1. Switch UI session while s1 is running — s1's RAM messages must NOT be overwritten
+        let rt1 = rt.clone();
+        let s1_c = s1.clone();
+        let h = tokio::spawn(async move {
+            rt1.run_turn_request(TurnRequest::new(&s1_c, "inflight_s1"))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        rt.switch_session(&s2).await.unwrap();
+        rt.switch_session(&s1).await.unwrap();
+        let out = h.await.unwrap();
+        assert_eq!(out.state, TurnState::Completed);
+        assert_eq!(out.final_text, "chunk1chunk2chunk3");
+        assert_eq!(rt.messages_for(&s1).await.len(), 2);
+
+        // 2. Delete s2 while inference is running — must cancel cleanly & NEVER resurrect in SQLite
+        let rt2 = rt.clone();
+        let s2_c = s2.clone();
+        let h2 = tokio::spawn(async move {
+            rt2.run_turn_request(TurnRequest::new(&s2_c, "will_be_deleted"))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        rt.delete_session(&s2).await.unwrap();
+        let _ = h2.await.unwrap();
+        assert!(
+            rt.tool_ctx.store.session_load(&s2).unwrap().is_none(),
+            "deleted session was resurrected in SQLite!"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_p0_approval_bound_to_executing_session_across_switch() {
+        let mock = MockInferenceBackend::new(vec![
+            MockTurnStep::tool_call(
+                "call_sh1",
+                "run_command",
+                r#"{"command":"Write-Output hi"}"#,
+            ),
+            MockTurnStep::text("command finished"),
+        ]);
+        let (dir, rt) = make_runtime_with_mock("appr_iso", mock, ApprovalMode::Suggest);
+        let mut rx = rt.subscribe();
+
+        let s_exec = rt.new_session().await;
+        let s_other = rt.new_session().await;
+        // Switch UI default away from s_exec BEFORE running s_exec
+        rt.switch_session(&s_other).await.unwrap();
+
+        let rt1 = rt.clone();
+        let s_exec_c = s_exec.clone();
+        let handle = tokio::spawn(async move {
+            let mut req = TurnRequest::new(&s_exec_c, "コマンドを実行して");
+            req.execution_mode = Some(ExecutionMode::Coding);
+            rt1.run_turn_request(req).await.unwrap()
         });
 
-        Ok(final_text)
+        // Wait for ApprovalRequired event and verify it carries s_exec (NOT s_other!)
+        let req_id = loop {
+            let env = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let AgentEvent::ApprovalRequired {
+                session_id,
+                request_id,
+                ..
+            } = env.event
+            {
+                assert_eq!(
+                    session_id, s_exec,
+                    "Approval misrouted to wrong session_id!"
+                );
+                break request_id;
+            }
+        };
+
+        // Pending approvals queryable by s_exec only
+        assert_eq!(rt.pending_approvals_for(Some(&s_exec)).await.len(), 1);
+        assert_eq!(rt.pending_approvals_for(Some(&s_other)).await.len(), 0);
+
+        // Single-use approval: first resolve succeeds, duplicate fails
+        assert!(
+            rt.resolve_approval(&req_id, ApprovalDecision::ApproveOnce)
+                .await
+        );
+        assert!(
+            !rt.resolve_approval(&req_id, ApprovalDecision::ApproveOnce)
+                .await
+        );
+
+        let out = handle.await.unwrap();
+        assert_eq!(out.state, TurnState::Completed);
+        assert_eq!(out.final_text, "command finished");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_p1_cancellation_mid_stream_and_event_replay() {
+        let mock = MockInferenceBackend::new(vec![MockTurnStep {
+            chunks: vec![
+                "t1".into(),
+                "t2".into(),
+                "t3".into(),
+                "t4".into(),
+                "t5".into(),
+            ],
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            delay_per_chunk_ms: 80,
+            fail_with: None,
+        }]);
+        let (dir, rt) = make_runtime_with_mock("cancel", mock, ApprovalMode::FullAuto);
+        let sid = rt.new_session().await;
+
+        let rt1 = rt.clone();
+        let sid_c = sid.clone();
+        let handle = tokio::spawn(async move {
+            rt1.run_turn_request(TurnRequest::new(&sid_c, "slow response"))
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(rt.cancel_turn(&sid, None).await);
+
+        let out = handle.await.unwrap();
+        assert_eq!(out.state, TurnState::Cancelled);
+
+        // Sequenced EventHub replay contains TurnCancelled
+        let ReplayResult::Events { events, latest_seq } = rt.events_since(0, Some(&sid)) else {
+            panic!("expected replay events");
+        };
+        assert!(latest_seq > 0);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.event, AgentEvent::TurnCancelled { .. })));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_p1_dynamic_tool_mode_and_mid_turn_category_unlock() {
+        let mock = MockInferenceBackend::new(vec![
+            MockTurnStep::text("こんにちは！"),
+            MockTurnStep::tool_call(
+                "call_unlock",
+                "tool_enable_category",
+                r#"{"category":"desktop"}"#,
+            ),
+            MockTurnStep::text("Desktop tools unlocked."),
+        ]);
+        let mock_handle = mock.clone();
+        let (dir, rt) = make_runtime_with_mock("dyn_tools", mock, ApprovalMode::FullAuto);
+        let sid = rt.new_session().await;
+
+        // 1. Simple Japanese greeting -> 0 tools sent!
+        rt.run_turn_request(TurnRequest::new(&sid, "こんにちは"))
+            .await
+            .unwrap();
+        let calls = mock_handle.recorded_calls();
+        assert_eq!(calls[0].tool_names.len(), 0);
+
+        // 2. Mid-turn unlock adds Desktop tools on step 2 of the same turn
+        let mut req = TurnRequest::new(
+            &sid,
+            "少し長い依頼なので必要に応じて追加カテゴリを有効化してから作業を進めてください",
+        );
+        req.execution_mode = Some(ExecutionMode::Auto);
+        rt.run_turn_request(req).await.unwrap();
+        let calls = mock_handle.recorded_calls();
+        assert!(calls[1]
+            .tool_names
+            .iter()
+            .any(|n| n == "tool_enable_category"));
+        assert!(
+            calls[2].tool_names.iter().any(|n| n == "pc_screenshot"),
+            "desktop category was not unlocked for step 2: {:?}",
+            calls[2].tool_names
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_p0_compaction_during_active_turn_and_persistence_error_notification() {
+        let mock = MockInferenceBackend::new(vec![MockTurnStep {
+            chunks: vec!["working...".into(), "done!".into()],
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            delay_per_chunk_ms: 40,
+            fail_with: None,
+        }]);
+        let (dir, rt) = make_runtime_with_mock("compact_race", mock, ApprovalMode::FullAuto);
+        let sid = rt.new_session().await;
+
+        // Seed 14 messages so compaction has plenty of older groups to compress
+        rt.with_session(&sid, |st| {
+            for i in 0..7 {
+                st.messages
+                    .push(ChatMessage::user(format!("要件 {i}: port={}", 8000 + i)));
+                st.messages.push(ChatMessage::assistant(
+                    Some(format!("完了 {i}")),
+                    None,
+                    None,
+                ));
+            }
+        })
+        .await;
+
+        // Launch turn & concurrent compaction on the same session; lock must serialize them cleanly
+        let rt1 = rt.clone();
+        let rt2 = rt.clone();
+        let s1 = sid.clone();
+        let s2 = sid.clone();
+        let h_turn = tokio::spawn(async move {
+            rt1.run_turn_request(TurnRequest::new(&s1, "最終確認"))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let h_comp = tokio::spawn(async move { rt2.compact_session(&s2).await.unwrap() });
+
+        let out = h_turn.await.unwrap();
+        let comp_msg = h_comp.await.unwrap();
+        assert_eq!(out.state, TurnState::Completed);
+        assert!(comp_msg.contains("Compacted"));
+        // Most recent turn ("最終確認" + "working...done!") must still exist intact in tail
+        let msgs = rt.messages_for(&sid).await;
+        assert!(msgs
+            .iter()
+            .any(|m| m.content.as_deref() == Some("working...done!")));
+
+        // Verify persistence failure emits PersistenceFailed event & marks session unsaved!
+        let mut rx = rt.subscribe();
+        rt.tool_ctx.store.set_query_only(true).unwrap();
+        let persist_err = rt.persist_session(&sid).await;
+        assert!(
+            persist_err.is_err(),
+            "persist_session should fail in query_only mode"
+        );
+        let (snap_unsaved, _, _) = rt.get_session_snapshot(&sid).await.unwrap();
+        assert!(
+            snap_unsaved.unsaved,
+            "session must be flagged unsaved on write failure"
+        );
+
+        let mut saw_persist_event = false;
+        while let Ok(env) = rx.try_recv() {
+            if let AgentEvent::PersistenceFailed {
+                session_id,
+                operation,
+                message,
+                ..
+            } = env.event
+            {
+                assert_eq!(session_id, sid);
+                assert_eq!(operation, "session_save");
+                assert!(!message.is_empty());
+                saw_persist_event = true;
+                break;
+            }
+        }
+        assert!(
+            saw_persist_event,
+            "PersistenceFailed event must be emitted to UI!"
+        );
+
+        // Recover writeability and verify unsaved flag clears cleanly
+        rt.tool_ctx.store.set_query_only(false).unwrap();
+        rt.persist_session(&sid).await.unwrap();
+        let (snap_saved, _, _) = rt.get_session_snapshot(&sid).await.unwrap();
+        assert!(
+            !snap_saved.unsaved,
+            "unsaved flag must clear once persistence succeeds"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_p1_crash_recovery_marks_stale_runs_interrupted_without_replaying_side_effects() {
+        let dir = std::env::temp_dir().join(format!(
+            "nine_core_rt_crash_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Simulate a process crash mid-tool-execution with recorded side effects
+        {
+            let cfg = AgentConfig::for_workspace(dir.clone());
+            let rt1 = AgentRuntime::with_backend(cfg, Arc::new(MockInferenceBackend::echo_mode()))
+                .unwrap();
+            let sid = rt1.new_session().await;
+            let now = Utc::now().to_rfc3339();
+            rt1.tool_ctx
+                .store
+                .turn_run_upsert(&nine_protocol::TurnRunRecord {
+                    turn_id: "crashed_turn_1".into(),
+                    session_id: sid.clone(),
+                    state: TurnState::ExecutingTool,
+                    user_input: "modify important file".into(),
+                    executed_side_effects: vec!["write_file(WorkspaceFile)".into()],
+                    error_message: None,
+                    started_at: now.clone(),
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+
+        // Restart runtime against the same workspace DB
+        let mock2 = MockInferenceBackend::echo_mode();
+        let mock2_handle = mock2.clone();
+        let cfg2 = AgentConfig::for_workspace(dir.clone());
+        let rt2 = AgentRuntime::with_backend(cfg2, Arc::new(mock2)).unwrap();
+
+        assert_eq!(rt2.recovered_interrupted.len(), 1);
+        assert!(
+            mock2_handle.recorded_calls().is_empty(),
+            "recovery must NEVER automatically re-run LLM or side-effecting tools!"
+        );
+        let rec = &rt2.recovered_interrupted[0];
+        assert_eq!(rec.turn_id, "crashed_turn_1");
+        assert_eq!(rec.state, TurnState::Interrupted);
+        assert_eq!(
+            rec.executed_side_effects,
+            vec!["write_file(WorkspaceFile)".to_string()]
+        );
+        let rt3 = AgentRuntime::with_backend(
+            AgentConfig::for_workspace(dir.clone()),
+            Arc::new(MockInferenceBackend::echo_mode()),
+        )
+        .unwrap();
+        assert!(rt3.recovered_interrupted.is_empty());
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

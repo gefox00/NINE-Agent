@@ -1,4 +1,7 @@
 let ws = null;
+let wsReconnectTimer = null;
+let wsBackoffMs = 1200;
+let lastSeq = 0;
 let curAssistant = null;
 let curContent = null;
 let curReason = null;
@@ -7,8 +10,73 @@ let authRequired = false;
 let currentDir = ".";
 let initialReplayed = false;
 let activeSessionId = null;
+let activeTurnId = null;
+let activeTurnState = "idle";
 let sessionBusy = false;
 let speechRec = null;
+const clientId = `mobile-${Math.random().toString(36).slice(2, 8)}`;
+
+function escHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function escJsStr(s) {
+  return String(s ?? "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+
+function isTurnActive(state) {
+  return ["queued", "running", "waiting_for_approval", "executing_tool", "compacting", "cancelling"].includes(state);
+}
+
+function mUpdateTurnState(state, detail) {
+  activeTurnState = state || "idle";
+  const pill = document.getElementById("mTurnState");
+  if (pill) {
+    pill.textContent = detail ? `${activeTurnState}` : activeTurnState;
+    pill.className = isTurnActive(activeTurnState)
+      ? "m-pill ok"
+      : "m-pill";
+  }
+  const active = isTurnActive(activeTurnState);
+  const sendBtn = document.getElementById("mSendBtn");
+  const cancelBtn = document.getElementById("mCancelBtn");
+  if (sendBtn) sendBtn.disabled = active;
+  if (cancelBtn) {
+    cancelBtn.style.display = active ? "inline-block" : "none";
+    cancelBtn.disabled = activeTurnState === "cancelling";
+  }
+}
+
+function mShowPersistBanner(msg) {
+  const b = document.getElementById("mPersistBanner");
+  const t = document.getElementById("mPersistText");
+  if (t) t.textContent = msg;
+  if (b) b.style.display = "flex";
+}
+
+function mHidePersistBanner() {
+  const b = document.getElementById("mPersistBanner");
+  if (b) b.style.display = "none";
+}
+
+function mApplyPendingApprovals(pending) {
+  const sheet = document.getElementById("mApprovalSheet");
+  if (!Array.isArray(pending) || pending.length === 0) {
+    sheet.style.display = "none";
+    pendingReqId = null;
+    return;
+  }
+  const req = pending[0];
+  pendingReqId = req.request_id;
+  document.getElementById("mApprovalText").textContent =
+    `[${req.risk}${req.side_effect ? ` / ${req.side_effect}` : ""}] ${req.tool_name} ${(req.arguments || "").slice(0, 220)}`;
+  sheet.style.display = "block";
+}
 
 async function mFetch(url, opts = {}) {
   const r = await fetch(url, { credentials: "same-origin", ...opts });
@@ -59,22 +127,33 @@ function setWsDot(online) {
 }
 
 function connectWs() {
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
   if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(`${proto}://${location.host}/ws`);
-  ws.onopen = () => setWsDot(true);
+  const params = new URLSearchParams();
+  if (lastSeq > 0) params.set("last_seq", String(lastSeq));
+  if (activeSessionId) params.set("session_id", activeSessionId);
+  const qs = params.toString();
+  ws = new WebSocket(`${proto}://${location.host}/ws${qs ? `?${qs}` : ""}`);
+  ws.onopen = () => {
+    wsBackoffMs = 1200;
+    setWsDot(true);
+  };
   ws.onmessage = (e) => {
     try { handleEvent(JSON.parse(e.data)); } catch {}
   };
   ws.onclose = () => {
     setWsDot(false);
-    if (!authRequired) setTimeout(connectWs, 1800);
+    if (!authRequired) {
+      const wait = wsBackoffMs;
+      wsBackoffMs = Math.min(wsBackoffMs * 2, 15000);
+      wsReconnectTimer = setTimeout(connectWs, wait);
+    }
   };
   ws.onerror = () => setWsDot(false);
-}
-
-function escHtml(s) {
-  return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 function renderDiffHtml(diff) {
@@ -117,6 +196,62 @@ function ensureAssistant() {
   log.appendChild(curAssistant);
 }
 
+function renderMobileHistory(messages) {
+  const log = document.getElementById("mChatLog");
+  log.innerHTML = "";
+  curAssistant = null;
+  curContent = null;
+  curReason = null;
+  if (!Array.isArray(messages) || messages.length === 0) {
+    const sys = document.createElement("div");
+    sys.className = "m-sys";
+    sys.textContent = "NINE-Agent v0.2.0 モバイル UI 準備完了。";
+    log.appendChild(sys);
+    return;
+  }
+  for (const m of messages) {
+    if (m.role === "user" && m.content) {
+      appendMsg("user", m.content);
+    } else if (m.role === "assistant") {
+      if (m.reasoning_content || m.content) {
+        const div = document.createElement("div");
+        div.className = "m-msg assistant";
+        if (m.reasoning_content) {
+          const det = document.createElement("details");
+          det.innerHTML = `<summary class="m-muted" style="cursor:pointer;">💭 思考プロセス</summary><div class="rtxt m-muted" style="margin-top:4px;">${escHtml(m.reasoning_content)}</div>`;
+          div.appendChild(det);
+        }
+        if (m.content) {
+          const body = document.createElement("div");
+          body.textContent = m.content;
+          div.appendChild(body);
+        }
+        log.appendChild(div);
+      }
+      if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        for (const tc of m.tool_calls) {
+          const card = document.createElement("div");
+          card.className = "m-tool";
+          const fn = (tc.function && tc.function.name) || "tool";
+          const args = (tc.function && tc.function.arguments) || "";
+          card.innerHTML = `<div class="m-tool-head"><span>⚙ ${escHtml(fn)}</span><span>履歴</span></div>
+            <div class="m-mono m-muted">${escHtml(args.slice(0, 180))}</div>`;
+          log.appendChild(card);
+        }
+      }
+    } else if (m.role === "tool" && m.content) {
+      const card = document.createElement("div");
+      card.className = "m-tool";
+      card.innerHTML = `<div class="m-tool-head"><span>📦 ${escHtml(m.name || "tool")}</span><span>結果</span></div>
+        <details><summary class="m-muted" style="cursor:pointer;margin-top:4px;">出力を表示</summary><pre class="m-tool-out">${escHtml(m.content.slice(0, 2500))}</pre></details>`;
+      log.appendChild(card);
+    } else if (m.role === "system" && m.content) {
+      appendMsg("info", m.content);
+    }
+  }
+  scrollChat();
+}
+
 function openImgModal(src) {
   document.getElementById("imgModalSrc").src = src;
   document.getElementById("imgModal").style.display = "flex";
@@ -126,12 +261,69 @@ function closeImgModal() {
 }
 
 function handleEvent(ev) {
+  if (!ev || typeof ev !== "object") return;
+
+  // Monotonic sequence deduplication
+  if (typeof ev.seq === "number" && ev.seq > 0) {
+    if (ev.type !== "resync_required" && ev.seq <= lastSeq) {
+      return;
+    }
+    if (ev.seq > lastSeq) lastSeq = ev.seq;
+  }
+
+  // Global events
+  if (ev.type === "telemetry_updated") {
+    renderTel(ev.telemetry);
+    return;
+  }
+  if (ev.type === "resync_required") {
+    if (typeof ev.latest_seq === "number" && ev.latest_seq > lastSeq) {
+      lastSeq = ev.latest_seq;
+    }
+    appendMsg("info", `再同期を実行中... (${ev.reason || "lag"})`);
+    if (activeSessionId) {
+      mReloadSnapshot(activeSessionId, true).catch(() => {});
+    }
+    return;
+  }
+  if (ev.type === "session_updated") {
+    mLoadSessions().catch(() => {});
+    return;
+  }
+
+  // Always show persistence failure alerts
+  if (ev.type === "persistence_failed") {
+    const sidTag = ev.session_id ? ` [${ev.session_id}]` : "";
+    const msg = `⚠ 保存失敗${sidTag} (${ev.operation}): ${ev.message}`;
+    mShowPersistBanner(msg);
+    if (!ev.session_id || !activeSessionId || ev.session_id === activeSessionId) {
+      appendMsg("err", msg);
+    }
+    return;
+  }
+
+  // Strict session isolation: never pollute the mobile session with PC session events
+  if (ev.session_id && activeSessionId && ev.session_id !== activeSessionId) {
+    if (["turn_started", "turn_completed", "turn_cancelled", "turn_state_changed"].includes(ev.type)) {
+      mLoadSessions().catch(() => {});
+    }
+    return;
+  }
+
+  // Receiving live events means initial replay should not wipe live cards
+  initialReplayed = true;
+
   switch (ev.type) {
     case "turn_started":
-      if (ev.session_id) activeSessionId = ev.session_id;
+      if (ev.session_id && !activeSessionId) activeSessionId = ev.session_id;
+      activeTurnId = ev.turn_id || null;
       curAssistant = null;
       appendMsg("user", ev.user_input);
-      document.getElementById("mSendBtn").disabled = true;
+      mUpdateTurnState("running");
+      break;
+    case "turn_state_changed":
+      if (ev.turn_id) activeTurnId = ev.turn_id;
+      mUpdateTurnState(ev.state, ev.detail);
       break;
     case "reasoning_delta":
       ensureAssistant();
@@ -159,23 +351,27 @@ function handleEvent(ev) {
     case "approval_required":
       pendingReqId = ev.request_id;
       document.getElementById("mApprovalText").textContent =
-        `[${ev.risk}] ${ev.tool_name} ${(ev.arguments || "").slice(0, 220)}`;
+        `[${ev.risk}${ev.side_effect ? ` / ${ev.side_effect}` : ""}] ${ev.tool_name} ${(ev.arguments || "").slice(0, 220)}`;
       document.getElementById("mApprovalSheet").style.display = "block";
       scrollChat();
       break;
+    case "approval_resolved":
+      if (!pendingReqId || pendingReqId === ev.request_id) {
+        document.getElementById("mApprovalSheet").style.display = "none";
+        pendingReqId = null;
+      }
+      break;
     case "tool_call_completed": {
-      document.getElementById("mApprovalSheet").style.display = "none";
-      pendingReqId = null;
       const log = document.getElementById("mChatLog");
       const card = document.getElementById(`mtc-${ev.call_id}`) || document.createElement("div");
       card.className = "m-tool";
-      const badge = ev.output.ok ? "✅" : "❌";
-      let html = `<div class="m-tool-head"><span>${badge} ${escHtml(ev.name)}</span><span>${ev.duration_ms}ms</span></div>`;
-      html += `<details ${ev.output.ok ? "" : "open"}><summary class="m-muted" style="cursor:pointer;margin-top:4px;">出力を表示</summary><pre class="m-tool-out">${escHtml((ev.output.content || "").slice(0, 2500))}</pre></details>`;
-      if (ev.output.diff) {
+      const badge = ev.output && ev.output.ok ? "✅" : "❌";
+      let html = `<div class="m-tool-head"><span>${badge} ${escHtml(ev.name)}</span><span>${escHtml(ev.duration_ms)}ms</span></div>`;
+      html += `<details ${ev.output && ev.output.ok ? "" : "open"}><summary class="m-muted" style="cursor:pointer;margin-top:4px;">出力を表示</summary><pre class="m-tool-out">${escHtml(((ev.output && ev.output.content) || "").slice(0, 2500))}</pre></details>`;
+      if (ev.output && ev.output.diff) {
         html += `<div class="m-diff">${renderDiffHtml(ev.output.diff)}</div>`;
       }
-      if (ev.output.artifact_path) {
+      if (ev.output && ev.output.artifact_path) {
         const fname = ev.output.artifact_path.split(/[\\/]/).pop();
         const url = `/api/artifacts/${encodeURIComponent(fname)}?t=${Date.now()}`;
         html += `<img class="m-shot-img" src="${url}" alt="${escHtml(fname)}" onclick="openImgModal(this.src)" />`;
@@ -186,26 +382,37 @@ function handleEvent(ev) {
       break;
     }
     case "turn_completed": {
-      if (ev.session_id) activeSessionId = ev.session_id;
       curAssistant = null;
-      document.getElementById("mSendBtn").disabled = false;
+      activeTurnId = null;
+      mUpdateTurnState("completed");
+      document.getElementById("mApprovalSheet").style.display = "none";
+      pendingReqId = null;
       const t = ev.timings || {};
       const acc = t.draft_n > 0 ? ` | DFlash ${((t.draft_n_accepted / t.draft_n) * 100).toFixed(0)}%` : "";
       appendMsg("info", `完了 (${ev.steps}step | ${(t.predicted_per_second || 0).toFixed(1)} t/s | TTFT ${(t.ttft_ms || 0).toFixed(0)}ms${acc})`);
-      mRefreshState();
+      mRefreshState().catch(() => {});
       break;
     }
+    case "turn_cancelled":
+      curAssistant = null;
+      activeTurnId = null;
+      mUpdateTurnState("cancelled");
+      document.getElementById("mApprovalSheet").style.display = "none";
+      pendingReqId = null;
+      appendMsg("info", `⏹ 中断しました: ${ev.reason || "cancelled"}`);
+      mRefreshState().catch(() => {});
+      break;
     case "info":
       appendMsg("info", ev.message);
-      mRefreshState();
+      mRefreshState().catch(() => {});
       break;
     case "error":
       curAssistant = null;
-      document.getElementById("mSendBtn").disabled = false;
+      activeTurnId = null;
+      mUpdateTurnState("failed");
+      document.getElementById("mApprovalSheet").style.display = "none";
+      pendingReqId = null;
       appendMsg("err", ev.message);
-      break;
-    case "telemetry_updated":
-      renderTel(ev.telemetry);
       break;
   }
 }
@@ -219,9 +426,31 @@ function mSend() {
     connectWs();
     return;
   }
-  ws.send(JSON.stringify({ action: "send", text, session_id: activeSessionId }));
+  initialReplayed = true;
+  const execSel = document.getElementById("mExecModeSel");
+  ws.send(JSON.stringify({
+    action: "send",
+    text,
+    session_id: activeSessionId,
+    client_id: clientId,
+    execution_mode: execSel ? execSel.value : undefined,
+  }));
   inp.value = "";
   inp.style.height = "auto";
+}
+
+async function mCancel() {
+  if (!activeSessionId) return;
+  mUpdateTurnState("cancelling");
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify({
+      action: "cancel",
+      session_id: activeSessionId,
+      turn_id: activeTurnId,
+    }));
+  } else {
+    await mFetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/cancel`, { method: "POST" }).catch(() => {});
+  }
 }
 
 function mQuick(text) {
@@ -236,7 +465,7 @@ function mQuickSwitch(text) {
 }
 
 function mApprove(decision) {
-  if (!pendingReqId || !ws) return;
+  if (!pendingReqId || !ws || ws.readyState !== 1) return;
   ws.send(JSON.stringify({ action: "approve", request_id: pendingReqId, decision }));
   document.getElementById("mApprovalSheet").style.display = "none";
   pendingReqId = null;
@@ -304,7 +533,7 @@ async function mLoadFiles(dir) {
   document.getElementById("mCurDir").textContent = r.dir || ".";
   const list = document.getElementById("mFileList");
   list.innerHTML = (r.entries || []).map((e) => {
-    const safe = e.path.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    const safe = escJsStr(e.path);
     const fn = e.is_dir ? `mLoadFiles('${safe}')` : `mViewFile('${safe}')`;
     return `<div class="m-item m-mono" onclick="${fn}">${e.is_dir ? "📁" : "📄"} ${escHtml(e.name)}</div>`;
   }).join("") || `<div class="m-muted">ファイルなし</div>`;
@@ -338,8 +567,14 @@ async function mUndo() {
 }
 
 async function mCompact() {
-  const r = await mFetch("/api/compact", { method: "POST" }).then((x) => x.json());
-  appendMsg("info", r.message);
+  const url = activeSessionId
+    ? `/api/sessions/${encodeURIComponent(activeSessionId)}/compact`
+    : "/api/compact";
+  const r = await mFetch(url, { method: "POST" }).then((x) => x.json());
+  appendMsg(r.ok ? "info" : "err", r.message);
+  if (r.ok && activeSessionId) {
+    await mReloadSnapshot(activeSessionId, true);
+  }
   mRefreshState();
 }
 
@@ -350,6 +585,17 @@ async function mChangeMode(mode) {
     body: JSON.stringify({ mode }),
   });
   appendMsg("info", `承認モードを ${mode} に変更しました`);
+}
+
+async function mChangeExecMode(mode) {
+  const r = await mFetch("/api/mode/execution", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode }),
+  }).then((x) => x.json());
+  if (!r.error) {
+    appendMsg("info", `実行モードを ${r.execution_mode} に変更しました`);
+  }
 }
 
 async function mSwitchProfile() {
@@ -372,8 +618,8 @@ async function mLoadMemories() {
       <div class="m-card-head" style="margin-bottom:4px;font-size:13px;">
         <span>${m.pinned ? "📌 " : ""}${escHtml(m.title)}</span>
         <span class="m-row">
-          <button class="m-btn xs sec" type="button" onclick="mPinMem(${m.id}, ${!m.pinned})">${m.pinned ? "解除" : "固定"}</button>
-          <button class="m-btn xs bad" type="button" onclick="mDelMem(${m.id})">×</button>
+          <button class="m-btn xs sec" type="button" onclick="mPinMem(${Number(m.id)}, ${!m.pinned})">${m.pinned ? "解除" : "固定"}</button>
+          <button class="m-btn xs bad" type="button" onclick="mDelMem(${Number(m.id)})">×</button>
         </span>
       </div>
       <div class="m-muted">${escHtml(m.content)}</div>
@@ -384,7 +630,7 @@ async function mAddMemory() {
   const title = document.getElementById("mMemTitle").value.trim();
   const content = document.getElementById("mMemContent").value.trim();
   if (!title || !content) return;
-  await mFetch("/api/memory", {
+  const res = await mFetch("/api/memory", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -393,7 +639,11 @@ async function mAddMemory() {
       category: document.getElementById("mMemCat").value,
       pinned: document.getElementById("mMemPin").checked,
     }),
-  });
+  }).then((x) => x.json());
+  if (!res.ok) {
+    mShowPersistBanner(`⚠ 記憶保存失敗: ${res.error || "unknown"}`);
+    return;
+  }
   document.getElementById("mMemTitle").value = "";
   document.getElementById("mMemContent").value = "";
   mLoadMemories();
@@ -415,41 +665,74 @@ async function mDelMem(id) {
 
 async function mLoadSessions() {
   const r = await mFetch("/api/sessions").then((x) => x.json());
-  if (r.active_session_id) activeSessionId = r.active_session_id;
+  if (!activeSessionId && r.active) activeSessionId = r.active;
+  const selected = activeSessionId || r.active;
   document.getElementById("mSessList").innerHTML = (r.sessions || []).map((s) => {
-    const active = s.id === (r.active_session_id || activeSessionId);
-    return `<div class="m-item ${active ? "active" : ""}" onclick="mResumeSession('${escHtml(s.id)}')">
-      <div class="m-row"><b>${active ? "● " : ""}${escHtml(s.title || s.id)}</b>
-        <button class="m-btn xs bad" onclick="event.stopPropagation(); mDeleteSession('${escHtml(s.id)}')">×</button></div>
-      <div class="m-mono m-muted">${escHtml(s.id)} • ${s.message_count} msgs</div>
+    const active = s.id === selected;
+    const safeId = escJsStr(s.id);
+    const flags = [
+      isTurnActive(s.turn_state) ? "⏳" : "",
+      s.unsaved ? "⚠未保存" : "",
+    ].filter(Boolean).join(" ");
+    return `<div class="m-item ${active ? "active" : ""}" onclick="mResumeSession('${safeId}')">
+      <div class="m-row" style="justify-content:space-between;"><b>${active ? "● " : ""}${escHtml(s.title || s.id)}</b>
+        <button class="m-btn xs bad" onclick="event.stopPropagation(); mDeleteSession('${safeId}')">×</button></div>
+      <div class="m-mono m-muted">${escHtml(s.id)} • ${escHtml(s.message_count)} msgs ${escHtml(flags)}</div>
     </div>`;
   }).join("") || `<div class="m-muted">履歴なし</div>`;
 }
 
-async function mResumeSession(id) {
-  if (sessionBusy || id === activeSessionId) return;
-  sessionBusy = true;
-  const r = await mFetch(`/api/sessions/${encodeURIComponent(id)}/switch`, { method: "POST" }).then((x) => x.json());
-  sessionBusy = false;
-  if (r.ok) {
-    activeSessionId = r.session_id;
+async function mReloadSnapshot(id, renderMessages) {
+  if (!id) return false;
+  const r = await mFetch(`/api/sessions/${encodeURIComponent(id)}`).then((x) => x.json());
+  if (!r.ok) return false;
+  activeSessionId = r.session_id;
+  if (typeof r.latest_seq === "number" && r.latest_seq > lastSeq) {
+    lastSeq = r.latest_seq;
+  }
+  const mTitle = document.getElementById("mActiveSessionTitle");
+  if (mTitle) mTitle.textContent = r.title || r.session_id;
+  const mId = document.getElementById("mActiveSessionId");
+  if (mId) mId.textContent = r.session_id;
+  mUpdateTurnState(r.turn_state || "idle");
+  if (r.unsaved) {
+    mShowPersistBanner(`⚠ セッション ${r.session_id} に未保存変更があります`);
+  } else {
+    mHidePersistBanner();
+  }
+  mApplyPendingApprovals(r.pending_approvals || []);
+  if (renderMessages) {
     initialReplayed = true;
-    document.getElementById("mChatLog").innerHTML = "";
-    for (const m of (r.messages || [])) {
-      if (m.role === "user" && m.content) appendMsg("user", m.content);
-      else if (m.role === "assistant" && m.content) appendMsg("assistant", m.content);
+    renderMobileHistory(r.messages || []);
+  }
+  return true;
+}
+
+async function mResumeSession(id) {
+  if (sessionBusy || !id || id === activeSessionId) return;
+  sessionBusy = true;
+  try {
+    const ok = await mReloadSnapshot(id, true);
+    if (ok) {
+      await mLoadSessions();
+      mTab("chat", document.querySelector(".m-tab"));
     }
-    mLoadSessions();
-    mTab("chat", document.querySelector(".m-tab"));
+  } finally {
+    sessionBusy = false;
   }
 }
+
 async function mDeleteSession(id) {
   const r = await mFetch(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }).then((x) => x.json());
   if (r.ok) {
     if (id === activeSessionId) {
-      activeSessionId = r.active_session_id;
+      activeSessionId = r.active || null;
       initialReplayed = false;
-      document.getElementById("mChatLog").innerHTML = "";
+      if (activeSessionId) {
+        await mReloadSnapshot(activeSessionId, true);
+      } else {
+        document.getElementById("mChatLog").innerHTML = "";
+      }
     }
     mLoadSessions();
     mRefreshState();
@@ -460,7 +743,11 @@ async function mClearSession() {
   const r = await mFetch("/api/sessions", { method: "POST" }).then((x) => x.json());
   if (r.ok) {
     activeSessionId = r.session_id;
+    activeTurnId = null;
     initialReplayed = true;
+    mUpdateTurnState("idle");
+    mHidePersistBanner();
+    mApplyPendingApprovals([]);
     document.getElementById("mChatLog").innerHTML = "";
     appendMsg("info", `新しいセッションを開始しました (${r.session_id})`);
     mLoadSessions();
@@ -490,20 +777,25 @@ function renderTel(t) {
   const bars = document.getElementById("mGpuBars");
   if (t.connected) {
     pill.className = "m-pill ok";
-    pill.textContent = `${t.profile} • ${t.rolling_decode_tps.toFixed(0)}t/s`;
-    const df = t.use_dflash ? `ON n=${t.draft_n_max}${t.rolling_draft_acceptance != null ? ` (${(t.rolling_draft_acceptance*100).toFixed(0)}%)` : ""}` : "OFF";
-    body.innerHTML = `Model: <b>${escHtml(t.model_name)}</b><br/>Profile: ${escHtml(t.profile)} | Split: ${escHtml(t.split_mode)}<br/>DFlash-2: ${df} | ${t.rolling_decode_tps.toFixed(1)} tok/s`;
+    pill.textContent = `${t.profile} • ${Number(t.rolling_decode_tps || 0).toFixed(0)}t/s`;
+    const df = t.use_dflash
+      ? `ON n=${escHtml(t.draft_n_max)}${t.rolling_draft_acceptance != null ? ` (${(t.rolling_draft_acceptance * 100).toFixed(0)}%)` : ""}`
+      : "OFF";
+    body.innerHTML = `Model: <b>${escHtml(t.model_name)}</b><br/>Profile: ${escHtml(t.profile)} | Split: ${escHtml(t.split_mode)}<br/>DFlash-2: ${df} | ${Number(t.rolling_decode_tps || 0).toFixed(1)} tok/s`;
     const p0 = t.gpu0_vram_total_mib > 0 ? Math.min(100, (t.gpu0_vram_used_mib / t.gpu0_vram_total_mib) * 100) : 0;
     const p1 = t.gpu1_vram_total_mib > 0 ? Math.min(100, (t.gpu1_vram_used_mib / t.gpu1_vram_total_mib) * 100) : 0;
     bars.innerHTML = `
-      <div class="m-bar-row">GPU0 RTX 4070 Ti S: ${(t.gpu0_vram_used_mib/1024).toFixed(1)}/${(t.gpu0_vram_total_mib/1024).toFixed(0)} GiB • ${t.gpu0_temp_c.toFixed(0)}°C
+      <div class="m-bar-row">GPU0 RTX 4070 Ti S: ${(t.gpu0_vram_used_mib / 1024).toFixed(1)}/${(t.gpu0_vram_total_mib / 1024).toFixed(0)} GiB • ${t.gpu0_temp_c.toFixed(0)}°C
         <div class="m-bar-track"><div class="m-bar-fill" style="width:${p0.toFixed(1)}%"></div></div>
       </div>
-      <div class="m-bar-row">GPU1 RTX 3060: ${(t.gpu1_vram_used_mib/1024).toFixed(1)}/${(t.gpu1_vram_total_mib/1024).toFixed(0)} GiB • ${t.gpu1_temp_c.toFixed(0)}°C
+      <div class="m-bar-row">GPU1 RTX 3060: ${(t.gpu1_vram_used_mib / 1024).toFixed(1)}/${(t.gpu1_vram_total_mib / 1024).toFixed(0)} GiB • ${t.gpu1_temp_c.toFixed(0)}°C
         <div class="m-bar-track"><div class="m-bar-fill" style="width:${p1.toFixed(1)}%"></div></div>
       </div>`;
     const sel = document.getElementById("mProfileSel");
-    if (sel && t.profile) sel.value = t.profile;
+    if (sel && t.profile) {
+      const opt = Array.from(sel.options).find((o) => o.value === t.profile);
+      if (opt) sel.value = t.profile;
+    }
   } else {
     pill.className = "m-pill";
     pill.textContent = "オフライン";
@@ -515,30 +807,42 @@ function renderTel(t) {
 async function mRefreshState() {
   let st;
   try {
-    st = await mFetch("/api/state").then((x) => x.json());
+    const q = activeSessionId ? `?session_id=${encodeURIComponent(activeSessionId)}` : "";
+    st = await mFetch(`/api/state${q}`).then((x) => x.json());
   } catch {
     return;
   }
   const wsName = (st.workspace || "").split(/[\\/]/).filter(Boolean).pop() || st.workspace;
-  if (st.session_id) activeSessionId = st.session_id;
+  if (!activeSessionId && st.session_id) activeSessionId = st.session_id;
+  if (typeof st.latest_seq === "number" && !initialReplayed) {
+    lastSeq = Math.max(lastSeq, st.latest_seq);
+  }
   const mTitle = document.getElementById("mActiveSessionTitle");
   if (mTitle) mTitle.textContent = st.session_title || st.session_id || "-";
   const mId = document.getElementById("mActiveSessionId");
   if (mId) mId.textContent = st.session_id || "-";
-  document.getElementById("mWsSub").textContent = `${wsName} • ${st.session_title || st.session_id || ""} • ${st.approval_mode} • ${st.tool_count} tools`;
-  document.getElementById("mModeSel").value = st.approval_mode;
+  document.getElementById("mWsSub").textContent =
+    `${wsName} • ${st.execution_mode || "auto"} • ${st.approval_mode} • ${st.tool_count} tools`;
+  if (st.approval_mode) document.getElementById("mModeSel").value = st.approval_mode;
+  const execSel = document.getElementById("mExecModeSel");
+  if (execSel && st.execution_mode) execSel.value = st.execution_mode;
+  mUpdateTurnState(st.turn_state || "idle");
+  if (st.unsaved) {
+    mShowPersistBanner(`⚠ セッション ${st.session_id} に未保存変更があります`);
+  }
+  mApplyPendingApprovals(st.pending_approvals || []);
   renderTel(st.telemetry);
   document.getElementById("mCpList").innerHTML = (st.checkpoints || []).slice().reverse().map((c) =>
     `<div class="m-item m-mono">${escHtml(c.timestamp)} ${escHtml(c.summary)}</div>`
   ).join("") || `<div class="m-muted">チェックポイントなし</div>`;
 
-  if (!initialReplayed && Array.isArray(st.messages) && st.messages.length > 0) {
+  if (!initialReplayed) {
     initialReplayed = true;
-    const log = document.getElementById("mChatLog");
-    log.innerHTML = "";
-    for (const m of st.messages) {
-      if (m.role === "user" && m.content) appendMsg("user", m.content);
-      else if (m.role === "assistant" && m.content) appendMsg("assistant", m.content);
+    if (Array.isArray(st.messages) && st.messages.length > 0) {
+      renderMobileHistory(st.messages);
+    }
+    if (Array.isArray(st.recovered_interrupted) && st.recovered_interrupted.length > 0) {
+      appendMsg("info", `前回の異常終了から ${st.recovered_interrupted.length} 件の中断タスクを検出しました。`);
     }
   }
 }

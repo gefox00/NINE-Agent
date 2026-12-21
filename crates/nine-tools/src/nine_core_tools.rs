@@ -3,7 +3,7 @@
 use crate::{AgentTool, ToolContext};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use nine_protocol::{ToolOutput, ToolRisk};
+use nine_protocol::{SideEffectClass, ToolCategory, ToolOutput, ToolRisk};
 use serde_json::{json, Value};
 
 pub struct NineCoreStatusTool;
@@ -17,6 +17,9 @@ impl AgentTool for NineCoreStatusTool {
     }
     fn risk(&self) -> ToolRisk {
         ToolRisk::ReadOnly
+    }
+    fn category(&self) -> ToolCategory {
+        ToolCategory::NineCore
     }
     fn parameters_schema(&self) -> Value {
         json!({ "type": "object", "properties": {} })
@@ -45,6 +48,12 @@ impl AgentTool for NineCoreSwitchProfileTool {
     }
     fn risk(&self) -> ToolRisk {
         ToolRisk::SystemAction
+    }
+    fn category(&self) -> ToolCategory {
+        ToolCategory::NineCore
+    }
+    fn side_effect(&self) -> SideEffectClass {
+        SideEffectClass::EngineConfig
     }
     fn parameters_schema(&self) -> Value {
         json!({

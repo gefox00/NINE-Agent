@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/nine-protocol",
     "crates/nine-memory",
+    "crates/nine-context",
     "crates/nine-tools",
     "crates/nine-core-client",
     "crates/nine-agent-core",
@@ -13,7 +14,7 @@ members = [
 
 [workspace.package]
 edition = "2021"
-version = "0.1.0"
+version = "0.2.0"
 license = "MIT"
 
 [workspace.dependencies]
@@ -34,10 +35,14 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-subtle = "2"
 similar = "2"
+subtle = "2"
+thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.26"
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
@@ -51,6 +56,7 @@ windows-sys = { version = "0.59", features = [
 
 nine-protocol = { path = "crates/nine-protocol" }
 nine-memory = { path = "crates/nine-memory" }
+nine-context = { path = "crates/nine-context" }
 nine-tools = { path = "crates/nine-tools" }
 nine-core-client = { path = "crates/nine-core-client" }
 nine-agent-core = { path = "crates/nine-agent-core" }

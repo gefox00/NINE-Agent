@@ -19,6 +19,10 @@ All endpoints below were verified directly against `NINE-Core/src/server/nine_se
 | `/nine/telemetry` | `GET` | Live per-GPU VRAM used/total, GPU utilization %, GPU temperature (°C) for RTX 4070 Ti SUPER (GPU0) and RTX 3060 (GPU1) |
 | `/nine/profiles` | `GET` | Dynamically fetches all supported NINE-Core execution profiles (`BALANCED`, `FAST_DECODE`, `FAST_PREFILL`, `CODING`, `AGENTIC`, `LONG_CONTEXT`, `LOW_POWER`, `LOW_VRAM`, `VISION`) |
 | `/nine/load` | `POST` | Profile switching; **v0.2.0 bugfix** reads active `model_path` from `/nine/status` before calling `POST /nine/load` so switching profile preserves the currently loaded model instead of reverting to `DEFAULT_MODEL`, with a 260s HTTP timeout covering NINE-Core's 240s reload window |
+| `/nine/capabilities` | `GET` | **Sept v1.0**: reports live `vision` (`mmproj_loaded`, `mmproj_available_on_disk`), `embeddings` (OpenVINO NPU/CPU worker state, 0 MiB CUDA VRAM), `rerank` mode, and `tokenize` exactness |
+| `/nine/embeddings` & `/v1/embeddings` | `POST` | **Sept v1.0**: 384-dim `all-MiniLM-L6-v2` embeddings via persistent `py -3.11` OpenVINO NPU/CPU or ONNX Runtime CPU worker (max batch 64, LRU cache, backpressure) |
+| `/nine/rerank` | `POST` | **Sept v1.0**: hybrid dense + lexical reranking (`cross_encoder_loaded: false`) |
+| `/nine/tokenize` | `POST` | **Sept v1.0**: exact backend tokenization when `llama-server` is `ready`, explicit `estimated` fallback when unloaded |
 
 ### Dynamic Context Limit Discovery
 

@@ -208,8 +208,8 @@
             <div class="row-sm">
               <button class="btn xs sec" type="button" onclick="addRagNote()">📝 メモをRAGへ登録</button>
               <input id="ragFileInput" type="file" multiple style="display:none;" onchange="learnRagUploadedFiles(this.files); this.value='';" />
-              <button class="btn xs ok" type="button" onclick="document.getElementById('ragFileInput').click()">📄 ファイル学習</button>
-              <a class="btn xs sec" href="/api/rag/export" style="text-decoration:none;">📤 JSONL</a>
+              <button class="btn xs ok" type="button" onclick="document.getElementById('ragFileInput').click()" title="テキスト・コード・3D構造情報をRAG知識ベースへ登録（モデル重みは更新しません）">📚 知識登録</button>
+              <a class="btn xs sec" href="/api/rag/export" style="text-decoration:none;" title="外部LoRA学習用JSONLデータセットを出力">📤 学習用JSONL</a>
             </div>
           </div>
         </details>

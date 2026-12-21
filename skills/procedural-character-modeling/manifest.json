@@ -1,0 +1,39 @@
+{
+  "id": "procedural-character-modeling",
+  "name": "Procedural Character Modeling (Quadruped Fox)",
+  "version": "1.0.0",
+  "description": "Clean-room parametric Blender bpy generator for organic quadruped fox characters using Loft/Sweep cross-sections, sculpted muzzle/ears/paws, multi-material coat zones, CoatColor vertex attributes, IK limb rig, configurable multi-tail bone chains, multi-angle rendering, and automated geometry quality checks. Does not copy external .blend assets.",
+  "tags": ["blender", "bpy", "procedural", "character", "fox", "loft", "sweep", "rig", "multi-tail", "3d"],
+  "triggers": ["fox", "狐", "白狐", "冬毛", "七尾", "九尾", "nine-tail", "seven-tail", "winter fox", "white fox", "quadruped", "procedural character", "character modeling"],
+  "required_tools": ["blender_execute", "blender_render", "blender_validate_geometry"],
+  "required_permissions": ["workspace_edit", "shell_exec"],
+  "dependencies": ["Blender >= 4.0 (verified on 5.3.1)", "Python stdlib + bpy + bmesh + mathutils"],
+  "supported_platforms": ["windows", "linux", "macos"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "preset": { "type": "string", "description": "Path to JSON preset under presets/ (e.g. summer_red, white_fox, winter_fox, seven_tail, nine_tail)" },
+      "out_dir": { "type": "string", "description": "Output directory for .blend, renders/, and metrics.json" },
+      "overrides": { "type": "object", "description": "Optional parameter overrides for iterative refinement cycles" }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "blend_path": { "type": "string" },
+      "metrics_path": { "type": "string" },
+      "renders": { "type": "array", "items": { "type": "string" } },
+      "quality_score": { "type": "number" },
+      "passed": { "type": "boolean" }
+    }
+  },
+  "validation": "Run scripts/generate_fox.py in Blender --factory-startup --python and verify metrics.json reports non_manifold=0, z_min near 0.0, all parts connected, and exact tail/IK counts.",
+  "confidence": 0.85,
+  "success_count": 0,
+  "failure_count": 0,
+  "last_verified": null,
+  "source": "clean-room procedural synthesis (Sept Hard Roast Mission)",
+  "lifecycle": "draft",
+  "revision_number": 1,
+  "updated_at": "2026-12-22T00:00:00Z"
+}

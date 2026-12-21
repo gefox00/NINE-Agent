@@ -11,7 +11,20 @@ All metrics below were **measured on this host** (Intel Core Ultra 9 285K, RTX 4
 | `openvino-cpu` | `openvino_model_qint8_quantized.xml` | 620.72 | 4.724 | 5.093 | 21.490 | 347.87 texts/s | **0 MiB** | min 0.9964 / mean 0.9974 |
 | `onnx-cpu` | `model_qint8_avx512_vnni.onnx` | 147.03 | 4.181 | 4.918 | 29.487 | 276.68 texts/s | **0 MiB** | min 0.9904 / mean 0.9922 |
 
-## 2. Retrieval Accuracy & Latency (10-doc Bilingual Smoke Set)
+## 2. 100-Query Bilingual & Synonym RAG Benchmark (`rag_eval_100.py`, HR-05)
+
+Raw data: [rag_eval_100_results.json](rag_eval_100_results.json). Corpus: **28 technical docs** (EN + JP + Blender/CUDA/NINE-Core), **100 queries** (`dev=29`, `eval=71`, `cross_lingual JP→EN=25`, `synonym=25`). OpenVINO NPU `all-MiniLM-L6-v2` IR load: **`975.84 ms`** (**0 MiB CUDA VRAM**).
+
+| Method | All R@5 | All R@10 | All MRR | nDCG@10 | Eval R@5 | Cross-Lingual R@5 | Synonym R@5 | Synonym MRR | P50 (ms) | P95 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **A.** SQLite FTS5 + LIKE | `0.56` | `0.56` | `0.555` | `0.5563` | `0.5634` | **`0.08`** | `0.80` | `0.80` | `0.061` | `0.102` |
+| **B.** Feature-Hash Hybrid (256-dim) | `0.54` | `0.54` | `0.530` | `0.5326` | `0.5775` | **`0.08`** | `0.80` | `0.76` | `0.991` | `1.044` |
+| **C.** OpenVINO NPU `all-MiniLM-L6-v2` (384-dim) | **`0.82`** | **`0.88`** | **`0.742`** | **`0.7749`** | **`0.8310`** | **`0.68`** (+60 pts) | **`0.96`** | `0.924` | `3.340` | `3.563` |
+| **D.** NPU MiniLM + Adaptive Lexical Reranker | **`0.88`** | **`0.92`** | **`0.8474`** | **`0.8644`** | **`0.8873`** | **`0.80`** (10× vs A/B) | **`1.00`** | **`1.00`** | `3.406` | `3.616` |
+
+> **Hard Roast Finding (HR-05)**: The earlier 10-doc smoke set hid a major weakness: **256-dim feature hashing (`B`) offers ZERO cross-lingual JP→EN improvement over FTS5+LIKE (`0.08` vs `0.08`)** and slightly hurts overall MRR (`0.530` vs `0.555`). Feature hashing is demoted strictly to an offline fallback. Neural embeddings on Intel AI Boost NPU (`C`/`D`) deliver a **10× gain on JP→EN cross-lingual Recall@5** (`0.08 → 0.80`) with **0 MiB CUDA VRAM** at ~3.4 ms P50.
+
+### Prior 10-doc Bilingual Smoke Set (Retained for Historical Comparison)
 
 | Method | Recall@5 | Recall@10 | MRR | nDCG@10 | P50 (ms) | P95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -19,20 +32,16 @@ All metrics below were **measured on this host** (Intel Core Ultra 9 285K, RTX 4
 | Hybrid CJK 256-dim + FTS5 (`NINE-Core KnowledgeStore`) | **1.0000** | **1.0000** | **1.0000** | **1.0000** | **1.268** | **2.810** |
 | OpenVINO NPU `all-MiniLM-L6-v2` (load 982.44 ms) | **1.0000** | — | **0.9500** | — | **4.948** | **5.911** |
 
-> **Honesty Note**: This 10-document bilingual set demonstrates why unsegmented Japanese queries fail under SQLite FTS5 `unicode61` alone (`0.80`, missing `"コハクの尻尾の構造"` and `"キツネの耳の色と形"`). Because `all-MiniLM-L6-v2` is English/code-trained (`multilingual: false`) and 10 documents is small, a larger distractor corpus (1,000+ docs) is required before generalizing multilingual dense accuracy.
+## 3. Real Kohaku Challenge (Read-Only Assets — Verified Forensic Counts)
 
-## 3. Real Kohaku Challenge (Read-Only Assets)
-
-Assets verified read-only (never modified, never committed):
-- `Kohaku_RedFox.blend` (Blender 5.3.1 `--factory-startup --disable-autoexec`, **~450 ms**):
-  - 18 objects, **18,692** vertices, **17,119** faces, 11 materials (`Copper & cream • painted coat`, `Baltic amber`, etc.)
-  - Rig `Red Fox | Rig`: **47 bones**, **8 tail bones** (`Tail.01`..`Tail.08`) totaling **0.663 m** length (`0.0607 + 0.0743 + 0.087 + 0.0899 + 0.0901 + 0.0937 + 0.0822 + 0.0851`).
-  - Color attributes: `Display`, `Fur`, `Biscuit` (no UV layers).
-  - Actions: `01 Stand | 基本姿勢`, `02 Curious | 片足上げ`.
-- `Kohaku_Motions.blend` (inspected read-only in **449.8 ms**).
-- `artifacts/red_fox.glb` (`trimesh 5.2.2`, **906.16 ms**): **86,016** vertices, **43,008** faces, extents `[1.4216, 1.1242, 2.5186]`, `watertight=false`, surface area `6.543`.
-- Isolated candidate generation (`generated_kohaku_tail.blend`, temp dir, **465.4 ms**):
-  - Target length: `0.663 m` -> generated curved tapered tail (`97` verts, `96` faces, dims `[0.2791, 0.6829, 0.2808]`, **7** bones vs reference **8** bones — exact delta documented for future refinement).
+Full Tests 01–09 matrix and Cycle 1→2→3 refinement log: [KOHAKU_CHALLENGE.md](KOHAKU_CHALLENGE.md).
+- `Kohaku_RedFox.blend` (`935,322` B, **Zstandard `28 b5 2f fd`**, Blender 5.3.1 `--factory-startup --disable-autoexec`):
+  - **`data_objects=27`**, `scene_objects=18`, **`data_meshes=21`**, `data_materials=11`, `fps=24`, `shape_key_blocks=0`, `actions=2`.
+  - Armature object `Red Fox | Rig` / data `Red Fox | Skeleton`: **47 bones**, **8 tail bones** (`Tail.01`..`Tail.08`, `0.663 m`), **4 IK constraints** (`Forearm.L/R -> MCH-Front.L/R`, `Shin.L/R -> MCH-Hind.L/R`).
+- `Kohaku_Motions.blend` (`2,636,219` B, **Zstandard `28 b5 2f fd`**, Blender 5.3.1):
+  - `data_objects=27`, `scene_objects=18`, `data_meshes=21`, `data_materials=11`, **`actions=21`**, **`shape_key_blocks=6`** (`Key` + `Key.001..Key.005`, 17 total key entries), **`fps=30`**.
+- `artifacts/red_fox.glb` (`3,020,944` B, `trimesh 5.2.2`): **10** nodes, **10** meshes, **10** materials, **0** skins, **0** animations, **86,016** verts / **43,008** faces (`watertight=false`).
+- Clean-room skill `skills/procedural-character-modeling/` generated `NINE Fox Prototype 01` (Cycles 1→3) and 4 fresh-scene variants (`white_fox`, `winter_fox`, `seven_tail` [42 tail bones / 71 total], `nine_tail` [45 tail bones / 74 total]) with `0` non-manifold/boundary edges and `grounding_error = 0.0015 m`.
 
 ## 4. K01–K24 Coverage Status
 
@@ -46,7 +55,7 @@ Assets verified read-only (never modified, never committed):
 | K09 | FTS5 vs Hybrid comparison | MEASURED | Table above |
 | K10 | Embedding generation speed | MEASURED | NPU 285.7 t/s, OV-CPU 347.9 t/s, ORT-CPU 276.7 t/s |
 | K11 | Reranker accuracy | PASS (smoke) | `/nine/rerank` dense+lexical & JP tests |
-| K12 | Concurrent main-LLM impact | NOT RUN | `llama-server` was kept unloaded during tests (GPU VRAM contention=0 MiB confirmed for NPU worker) |
+| K12 | Concurrent main-LLM impact (K22) | **MEASURED (Live `:9193`)** | Main `161.30 tok/s` vs CPU `156.22` (`-3.15%`, CPU `36.0%`, `263.8 t/s`) vs **NPU `158.94` (`-1.46%`, CPU `18.4%`, `282.2 t/s`, `0 MiB` CUDA VRAM)**. Raw: [k22_and_vision_results.json](k22_and_vision_results.json). |
 | K13 | Long-term memory & conflicts | PASS | `test_experience_repeated_error_and_memory_conflicts` |
 | K14 | Skill selection & lifecycle | PASS | `test_skill_lifecycle_policy_guard_and_rollback` |
 | K15–K16 | Experience reuse & repeat suppression | PASS | Normalized signature test |

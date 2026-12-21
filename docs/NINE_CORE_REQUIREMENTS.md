@@ -14,10 +14,9 @@ This document records backend capabilities that do **not** yet exist in `NINE-Co
 - **Current Gap**: Cancelling a turn in NINE-Agent drops the HTTP SSE connection cleanly (`< 1 ms` client-side), relying on llama.cpp's client-disconnect detection to free the single inference slot. Under heavy prompt prefill, llama.cpp may continue prefilling until the next checkpoint before releasing the slot.
 - **Requested Enhancement**: Expose `POST /nine/cancel` (optionally scoped by `request_id` or `slot_id`) that signals the underlying llama.cpp slot to abort prompt evaluation and decode immediately.
 
-## R3. Accurate Tokenizer Proxy (`POST /tokenize` or `POST /nine/tokenize`)
+## R3. Accurate Tokenizer Proxy (`POST /tokenize` or `POST /nine/tokenize`) — **Resolved in Sept v1.0**
 
-- **Current Gap**: NINE-Core does not proxy llama.cpp's `/tokenize` endpoint. NINE-Agent v0.2.0 uses a conservative CJK-aware heuristic (`TokenBudgetReport.is_estimated = true`).
-- **Requested Enhancement**: Proxy `POST /tokenize` (and batch token counting) from the active llama.cpp server so `nine-context` can compute exact prompt/tool-schema/history budgets for any loaded GGUF vocabulary.
+- **Status Update (2026-12-22)**: `POST /nine/tokenize` is implemented in `NINE-Core/src/server/nine_server.py`. Returns exact counts when `llama-server` is `ready` and explicit estimated fallback when unloaded. Remaining client work: automatically route `nine-context` budget checks through `/nine/tokenize` whenever connected.
 
 ## R4. Live KV Cache & Slot Utilization Telemetry (`GET /nine/slots` / KV Fields in `/nine/telemetry`)
 

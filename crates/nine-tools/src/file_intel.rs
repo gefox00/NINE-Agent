@@ -30,6 +30,25 @@ pub const MAX_EXTRACT_CHARS: usize = 250_000;
 const MAX_ZIP_ENTRIES: usize = 200;
 const MAX_ZIP_EXTRACTED_BYTES: usize = 16 * 1024 * 1024;
 
+/// Unified intermediate representation for Knowledge Base registration (HR-03).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnowledgeArtifact {
+    pub source: String,
+    pub source_hash: String,
+    pub analyzer: String,
+    pub analyzer_version: String,
+    /// `"unsupported" | "header_only" | "metadata_only" | "structural" | "semantic" | "partial" | "failed"`
+    pub support_level: String,
+    pub extraction_status: String,
+    pub structured_data: Value,
+    pub semantic_description: String,
+    pub searchable_chunks: Vec<(String, String)>,
+    pub previews: Vec<String>,
+    pub relations: Vec<String>,
+    pub provenance: String,
+    pub validation: Value,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileAnalysisReport {
     pub filename: String,
@@ -1075,12 +1094,37 @@ fn parse_3d_or_binary(data: &[u8], ext: &str) -> (Value, String) {
         );
     }
 
-    if ext == ".blend" && data.starts_with(b"BLENDER") {
-        let hdr = String::from_utf8_lossy(&data[..data.len().min(12)]).to_string();
-        return (
-            json!({ "format": "Blender Scene", "header": hdr }),
-            "Blender .blend ファイル".to_string(),
-        );
+    if ext == ".blend"
+        || data.starts_with(b"BLENDER")
+        || data.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
+    {
+        let sig = crate::analyzers::detect_file_signature(data);
+        if matches!(
+            sig.label.as_str(),
+            "blend" | "blend_gzip" | "zstd_or_blend_zstd"
+        ) {
+            let compression = match sig.label.as_str() {
+                "blend_gzip" => "gzip",
+                "zstd_or_blend_zstd" => "zstd",
+                _ => "none",
+            };
+            let hdr = if sig.label == "blend" {
+                String::from_utf8_lossy(&data[..data.len().min(17)]).to_string()
+            } else {
+                String::new()
+            };
+            return (
+                json!({
+                    "format": "Blender Scene",
+                    "compression": compression,
+                    "signature": sig.label,
+                    "header": hdr,
+                    "support_level": "header_only",
+                    "note": "Compressed or uncompressed .blend detected. Use path-based inspection / LearnFileTool to run isolated read-only Blender CLI structural extraction.",
+                }),
+                format!("Blender .blend ファイル (compression={compression})"),
+            );
+        }
     }
 
     let hex: String = data
@@ -1509,6 +1553,77 @@ impl AgentTool for AnalyzeFileTool {
 
 pub struct LearnFileTool;
 
+/// Resolves a workspace-relative or uploads-directory file path with canonical containment checks.
+pub fn resolve_contained_disk_path(
+    workspace: &Path,
+    rel_path: Option<&str>,
+    upload_name: Option<&str>,
+) -> Option<PathBuf> {
+    let ws_canon = std::fs::canonicalize(workspace).ok()?;
+    if let Some(rel) = rel_path.filter(|s| !s.trim().is_empty()) {
+        let candidate = workspace.join(rel);
+        if let Ok(canon) = std::fs::canonicalize(&candidate) {
+            if canon.starts_with(&ws_canon) && canon.is_file() {
+                return Some(canon);
+            }
+        }
+    }
+    if let Some(name) = upload_name.filter(|s| !s.trim().is_empty()) {
+        let up_dir = uploads_dir(workspace);
+        let up_canon = std::fs::canonicalize(&up_dir).ok()?;
+        let candidate = up_dir.join(sanitize_filename(name));
+        if let Ok(canon) = std::fs::canonicalize(&candidate) {
+            if canon.starts_with(&up_canon) && canon.is_file() {
+                return Some(canon);
+            }
+        }
+    }
+    None
+}
+
+/// Shared HR-02 / HR-03 enrichment helper routing `.blend` and 3D assets through specialized
+/// analyzers exactly once to produce structured searchable `KnowledgeArtifact` content.
+pub fn enrich_report_with_specialized_analyzer(
+    rep: &mut FileAnalysisReport,
+    disk_path: Option<&Path>,
+    bytes: &[u8],
+) {
+    if !rep.text_extracted.trim().is_empty() && rep.kind != "model3d" {
+        return;
+    }
+    if let Some(analyzer) = crate::analyzers::select_analyzer(&rep.filename, bytes) {
+        if let Ok((insp, ex)) = analyzer.inspect_and_extract(&rep.filename, disk_path, bytes) {
+            if insp.supported {
+                let sum = analyzer.summarize(&insp, &ex);
+                rep.text_extracted = format!(
+                    "# Structured KnowledgeArtifact: {}\nAnalyzer: {}\nSummary: {}\n\n{}\n\nMeasured:\n{}\n\nEstimated:\n{}",
+                    rep.filename,
+                    insp.analyzer_id,
+                    sum,
+                    ex.text,
+                    serde_json::to_string_pretty(&insp.measured).unwrap_or_default(),
+                    serde_json::to_string_pretty(&insp.estimated).unwrap_or_default(),
+                );
+                rep.summary = sum;
+                rep.extraction_status = "structural".to_string();
+                return;
+            }
+        }
+    }
+    if rep.text_extracted.trim().is_empty()
+        && rep.kind == "model3d"
+        && rep.stats["format"] != "binary"
+    {
+        rep.text_extracted = format!(
+            "# 3D Model Artifact: {}\nSummary: {}\nMetadata:\n{}",
+            rep.filename,
+            rep.summary,
+            serde_json::to_string_pretty(&rep.stats).unwrap_or_default()
+        );
+        rep.extraction_status = "metadata_only".to_string();
+    }
+}
+
 #[async_trait]
 impl AgentTool for LearnFileTool {
     fn name(&self) -> &'static str {
@@ -1547,10 +1662,17 @@ impl AgentTool for LearnFileTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
         let (display, bytes, uri) = resolve_target_file(&args, ctx)?;
-        let report = analyze_file_bytes(&display, &bytes, None);
+        let mut report = analyze_file_bytes(&display, &bytes, None);
+
+        let disk_path = resolve_contained_disk_path(
+            &ctx.workspace,
+            args.get("path").and_then(|v| v.as_str()),
+            args.get("upload_name").and_then(|v| v.as_str()),
+        );
+        enrich_report_with_specialized_analyzer(&mut report, disk_path.as_deref(), &bytes);
         if report.text_extracted.trim().is_empty() {
             return Ok(ToolOutput::err(format!(
-                "No extractable text found in {} (status={}). {}",
+                "No extractable knowledge found in {} (status={}). {}",
                 report.filename, report.extraction_status, report.extraction_note
             )));
         }

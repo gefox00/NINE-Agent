@@ -803,7 +803,8 @@ function renderAttachBar() {
     const bLearn = document.createElement("button");
     bLearn.className = "btn xs ok";
     bLearn.type = "button";
-    bLearn.textContent = att.learned_doc_id ? "学習済" : "学習";
+    bLearn.textContent = att.learned_doc_id ? "登録済" : "知識登録";
+    bLearn.title = "知識ベースへ全文/構造登録（モデル重みは更新しません）";
     bLearn.disabled = Boolean(att.learned_doc_id);
     bLearn.onclick = () => learnAttachedItem(idx);
     chip.appendChild(bLearn);
@@ -850,12 +851,12 @@ async function learnAttachedItem(idx) {
     body: JSON.stringify({ upload_name: item.attachment.saved_name, collection }),
   }).then((r) => r.json());
   if (!res.ok) {
-    appendMsg("err", `学習エラー: ${res.error || "unknown"}`);
+    appendMsg("err", `知識登録エラー: ${res.error || "unknown"}`);
     return;
   }
   item.attachment.learned_doc_id = res.learned.doc_id;
   renderAttachBar();
-  appendMsg("info", `🧠 RAG 学習完了 (${res.learned.status}): ${item.attachment.filename} → ${res.learned.chunk_count} チャンク (col=${res.learned.collection})`);
+  appendMsg("info", `📚 知識登録完了 (${res.learned.status}, 重み未変更): ${item.attachment.filename} → ${res.learned.chunk_count} チャンク (col=${res.learned.collection})`);
   loadRag();
 }
 
@@ -871,14 +872,14 @@ async function learnRagUploadedFiles(fileList) {
         body: JSON.stringify({ filename: f.name, content_base64: b64, mime_type: f.type || undefined, learn: true, collection }),
       }).then((r) => r.json());
       if (!res.ok) {
-        appendMsg("err", `ファイル学習エラー (${f.name}): ${res.error || "unknown"}`);
+        appendMsg("err", `知識登録エラー (${f.name}): ${res.error || "unknown"}`);
       } else if (res.learned) {
-        appendMsg("info", `🧠 RAG 学習完了 (${res.learned.status}): ${f.name} → ${res.learned.chunk_count} chunks`);
+        appendMsg("info", `📚 知識登録完了 (${res.learned.status}, 重み未変更): ${f.name} → ${res.learned.chunk_count} chunks`);
       } else {
         appendMsg("info", `📎 保存・解析完了 (${f.name}): ${res.analysis?.summary || "テキスト抽出対象外"}`);
       }
     } catch (e) {
-      appendMsg("err", `ファイル学習エラー (${f.name}): ${e.message || e}`);
+      appendMsg("err", `知識登録エラー (${f.name}): ${e.message || e}`);
     }
   }
   loadRag();

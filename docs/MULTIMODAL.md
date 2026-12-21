@@ -6,7 +6,7 @@
 
 | Capability | Endpoint (`NINE-Core`) | Implementation Status | Notes |
 |---|---|---|---|
-| **Vision (`mmproj`)** | `/v1/chat/completions` (`image_url`) | Disk-ready (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`), active only under `VISION` profile | `GET /nine/capabilities` strictly distinguishes `supported_active` vs `mmproj_available_on_disk` |
+| **Vision (`mmproj`)** | `/v1/chat/completions` (`image_url`) | **Live Verified** (`VISION` profile, load `11.91s`) | Randomized `eval_probe.png`: Pass 1 (`max_tokens=256`) truncated after reasoning (`0/3`); Pass 2 (`max_tokens=1536`, `13.29s`) scored **`3/3` strict JSON match**. GPU0 tight (`15,551 / 16,376 MiB`, `511 MiB` free at `ctx=8192`). |
 | **Embeddings (384-dim)** | `POST /nine/embeddings` & `/v1/embeddings` fallback | **Live** via `py -3.11` persistent worker (`src/backends/openvino/embed_service.py`) | Cached `sentence-transformers/all-MiniLM-L6-v2` on **Intel AI Boost NPU** (fallback OpenVINO CPU -> ONNX Runtime CPU). **Zero CUDA GPU0/GPU1 VRAM.** |
 | **Rerank** | `POST /nine/rerank` | **Live** hybrid dense+lexical adaptive fusion (`lexical_only` fallback) | Honestly reports `cross_encoder_loaded: false` |
 | **Tokenize** | `POST /nine/tokenize` | Proxies `llama-server /tokenize` when ready; conservative CJK estimate otherwise | Reports `is_estimated: true/false` explicitly |

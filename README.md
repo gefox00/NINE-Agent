@@ -2,7 +2,7 @@
 
 **Project NINE-Core**（Windows 11 + NVIDIA デュアル GPU 向けローカル推論エンジン）および任意の OpenAI 互換 API と連携する、**Windows ネイティブ Rust 製ローカル AI コーディングエージェント環境**です。
 
-単一ネイティブバイナリ `nine-agent.exe`（9 Crate Cargo Workspace）で、Desktop Web IDE・スマホ対応 PWA・Ratatui TUI・ヘッドレス CLI・永続記憶・ハイブリッド RAG・ファイル添付/解析/学習・構造化コンテキスト管理・Blender 3D Maker 連携・53 種の組み込みツールを提供します。
+単一ネイティブバイナリ `nine-agent.exe`（9 Crate Cargo Workspace）で、Desktop Web IDE・スマホ対応 PWA・Ratatui TUI・ヘッドレス CLI・永続記憶・ハイブリッド RAG（RRF）・ファイル添付/解析/知識登録（モデル重み未更新）・構造化コンテキスト管理・Blender 3D Maker 連携・**83 種の組み込みツール**を提供します。
 
 ---
 
@@ -72,8 +72,9 @@
 | Desktop Web IDE (`127.0.0.1:9195`) / Mobile PWA (`0.0.0.0:9196`) / Ratatui TUI / Headless `exec` | **実装・検証済み** | 4 インターフェースすべて最新機能対応 |
 | セッション分離・構造化要約・SQLite v3 保護・WS 再同期・中断/復旧・動的ツール選択 | **実装・検証済み** | 39 自動テスト合格（B01–B10 ベンチマークは v0.2.0 時点計測） |
 | クロスデバイス承認 UI・GFM Markdown・折りたたみログ | **実装・検証済み** | Node.js XSS/構文検証・HTTP 承認 API 統合テスト合格 |
-| 53 種のネイティブ Rust ツール（FS/Patch/Git/Shell/Win32 PC-Use/CDP Browser/Research・RAG・学習/Memory/Context/MCP/NINE-Core/Blender 3D） | **実装・検証済み** | Win32 画面撮影はロック中/切断セッション (`WinDisc`) 時に明示的エラーを返却。Blender ツールはローカル Blender インストール必須 |
-| ローカルファースト SQLite v3 ハイブリッド RAG | **実装・検証済み** | 外部埋め込みモデル不要のローカルハッシュ射影 256 次元＋FTS5 BM25。ニューラル埋め込みは保留 |
+| 53+ → **83 種のネイティブ Rust ツール**（FS/Patch/Git/Shell/Win32 PC-Use/CDP Browser/Research・RAG・知識登録/Memory/Context/MCP/NINE-Core/Blender 3D/Sept・Skills・Experience・Eval） | **実装・検証済み** | 50/50 自動テスト合格（実データ `Kohaku_*.blend` 読取専用検証含む）。Win32 画面撮影は `WinDisc` 時に明示エラー返却。Blender ツールはローカル Blender 必須 |
+| ローカルファースト SQLite v4 ハイブリッド RRF RAG | **実装・検証済み** | 256 次元特徴ハッシュはオフライン軽量フォールバック（日英クロスリンガル R@5 `0.08`）。`NINE-Core` OpenVINO NPU `all-MiniLM-L6-v2`＋適応型再ランク時は 100 クエリで R@5 `0.88`（クロスリンガル `0.80`、同義語 `1.00`、CUDA VRAM `0 MiB`） |
+| クリーンルーム手続き型キャラクタースキル (`skills/procedural-character-modeling/`) | **実装・検証済み** | `Kohaku_*.blend` 非複製で夏毛/白狐/冬毛/七尾/九尾を新規 Blender シーンから生成・検証済み（[KOHAKU_CHALLENGE.md](docs/benchmarks/KOHAKU_CHALLENGE.md)） |
 | NINE-Core 動的プロファイル切替（`InferencePolicy`） | **実験的（デフォルト無効）** | モデル再読込を伴うため手動切替を推奨。オプトイン設定で利用可能 |
 | 正確な GGUF トークンカウント / サーバー側スロット強制キャンセル / 同時マルチスロット推論 | **NINE-Core 側未実装** | 要件を [`docs/NINE_CORE_REQUIREMENTS.md`](docs/NINE_CORE_REQUIREMENTS.md) に分離記録。現状は保守的推定＋クライアント側ストリーム切断で安全動作 |
 
@@ -183,4 +184,11 @@ cargo build --workspace --release
 - [テスト・検証手順 (`docs/TESTING.md`)](docs/TESTING.md)
 - [既知の制約 (`docs/KNOWN_LIMITATIONS.md`)](docs/KNOWN_LIMITATIONS.md)
 - [ベンチマーク結果 B01–B10 (`docs/benchmarks/RESULTS.md`)](docs/benchmarks/RESULTS.md)
+- [Blender 解析・手続き型生成 (`docs/BLENDER.md`)](docs/BLENDER.md)
+- [Kohaku Challenge 検証 (`docs/benchmarks/KOHAKU_CHALLENGE.md`)](docs/benchmarks/KOHAKU_CHALLENGE.md)
+- [Hard Roast 監査 (`docs/HARD_ROAST_AUDIT.md`)](docs/HARD_ROAST_AUDIT.md)
+- [設計判断記録 (`docs/DECISIONS.md`)](docs/DECISIONS.md)
+- [テスト結果 (`docs/TEST_RESULTS.md`)](docs/TEST_RESULTS.md)
+- [次期アクション (`docs/NEXT_ACTION.md`)](docs/NEXT_ACTION.md)
+- [ステータス一覧 (`STATUS.md`)](STATUS.md)
 - [変更履歴 (`CHANGELOG.md`)](CHANGELOG.md)

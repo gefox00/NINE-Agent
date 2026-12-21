@@ -41,4 +41,14 @@ This file tracks persistent progress across phases so work can resume seamlessly
 
 ## Log
 
-- **2026-12-22**: Started Phase 1 — creating `NINE-Core/src/backends/openvino/embed_service.py` (OpenVINO NPU/CPU + ONNX Runtime CPU persistent worker + LRU cache + benchmark CLI).
+- **2026-12-22 (Sept v1.0)**: Completed Phases 1–8 (`NINE-Core` `2626bbd`, `NINE-Agent` `02158f3`).
+- **2026-12-22 (Hard Roast Mission — Uncommitted, no `git push`)**:
+  - Fixed HR-01 (bounded `gzip` + Python 3.14 `compression.zstd` `.blend` peeking, `BLENDER-v402` regex bug, Rust `blend_gzip` + `zstd_or_blend_zstd`).
+  - Fixed HR-02 (single-source `discover_blender_exe()`, Windows `taskkill /F /T /PID` timeout, `ffprobe` 30s timeout, single-pass `FileAnalyzer::inspect_and_extract()`, shared `resolve_contained_disk_path()` + `enrich_report_with_specialized_analyzer()`).
+  - Fixed HR-03 (`KnowledgeArtifact` for `.blend`/`.glb` eliminating empty-text HTTP 422).
+  - Clarified HR-04 authority separation (`standalone_core` vs Agent workspace KB).
+  - Executed HR-05 100-query bilingual RAG benchmark (`rag_eval_100.py`): demoted 256-dim feature hashing (`0.08` JP→EN R@5) to offline fallback; NPU `all-MiniLM-L6-v2` + reranker hit **`0.88` overall / `0.80` JP→EN / `1.00` synonym R@5**.
+  - Fixed HR-06 UI/API misleading `"学習"` labels to `"知識登録"` (`model_weights_modified: false`).
+  - Created clean-room `skills/procedural-character-modeling/`, ran Prototype 01 Cycles 1→3 (`proto_v3` visually inspected) and Test 08 fresh-scene reuse (`white_fox`, `winter_fox`, `seven_tail`, `nine_tail` — all `100.0/100.0`, `0` non-manifold/boundary).
+  - Executed live isolated (`:9193`) **K22** (`Main` `161.30`, `CPU` `156.22` [`-3.15%`, `263.8 t/s`], `NPU` `158.94` [`-1.46%`, `282.2 t/s`, `0 MiB` CUDA VRAM]) and **Vision** (`Pass 1` `max_tokens=256` truncated `0/3`, `Pass 2` `max_tokens=1536` **`3/3` strict JSON exact match** in `13.29 s`).
+  - Gates passed: `NINE-Core` **45/45 Python + 26/26 Q4_G256 + NaN/Inf exit 2**; `NINE-Agent` **fmt / check / clippy `-D warnings` / 50/50 tests / release build (`20.52s`) / JS syntax**.

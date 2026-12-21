@@ -1477,7 +1477,8 @@ function mRenderAttachBar() {
     const bLearn = document.createElement("button");
     bLearn.className = "m-btn xs ok";
     bLearn.type = "button";
-    bLearn.textContent = att.learned_doc_id ? "済" : "学習";
+    bLearn.textContent = att.learned_doc_id ? "登録済" : "知識登録";
+    bLearn.title = "知識ベースへ登録（モデル重みは更新しません）";
     bLearn.disabled = Boolean(att.learned_doc_id);
     bLearn.onclick = () => mLearnAttachedItem(idx);
     chip.appendChild(bLearn);
@@ -1525,12 +1526,12 @@ async function mLearnAttachedItem(idx) {
     body: JSON.stringify({ upload_name: item.attachment.saved_name, collection }),
   }).then((r) => r.json());
   if (!res.ok) {
-    showToast(`学習失敗: ${res.error || "error"}`, "bad");
+    showToast(`知識登録失敗: ${res.error || "error"}`, "bad");
     return;
   }
   item.attachment.learned_doc_id = res.learned.doc_id;
   mRenderAttachBar();
-  showToast(`🧠 学習完了: ${res.learned.chunk_count} chunks`, "ok");
+  showToast(`📚 知識登録完了 (重み未変更): ${res.learned.chunk_count} chunks`, "ok");
   mLoadRag();
 }
 
@@ -1546,9 +1547,9 @@ async function mLearnRagUploadedFiles(fileList) {
         body: JSON.stringify({ filename: f.name, content_base64: b64, mime_type: f.type || undefined, learn: true, collection }),
       }).then((r) => r.json());
       if (!res.ok) {
-        showToast(`学習失敗 (${f.name}): ${res.error || "error"}`, "bad");
+        showToast(`知識登録失敗 (${f.name}): ${res.error || "error"}`, "bad");
       } else if (res.learned) {
-        showToast(`🧠 学習完了 (${f.name}): ${res.learned.chunk_count} chunks`, "ok");
+        showToast(`📚 知識登録完了 (${f.name}, 重み未変更): ${res.learned.chunk_count} chunks`, "ok");
       } else {
         showToast(`📎 解析完了 (${f.name})`, "ok");
       }

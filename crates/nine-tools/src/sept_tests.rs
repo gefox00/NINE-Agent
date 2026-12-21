@@ -321,3 +321,180 @@ fn test_verification_loop_render_compare_and_budget_allocation() {
     assert_eq!(cmp["pixel_similarity"], json!(1.0));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_hr01_compressed_blend_signatures_and_hr03_glb_artifact() {
+    use crate::file_intel::{analyze_file_bytes, enrich_report_with_specialized_analyzer};
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+
+    let raw_blend = b"BLENDER-v402\x00\x00\x00\x00TESTDATA";
+    assert_eq!(detect_file_signature(raw_blend).label, "blend");
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(raw_blend).unwrap();
+    let gz_blend = enc.finish().unwrap();
+    assert_eq!(detect_file_signature(&gz_blend).label, "blend_gzip");
+
+    let zst_magic = b"\x28\xb5\x2f\xfd\x00\x58\x00\x00\x00";
+    assert_eq!(detect_file_signature(zst_magic).label, "zstd_or_blend_zstd");
+
+    let rep_zst = analyze_file_bytes("fox_v53.blend", zst_magic, None);
+    assert_eq!(rep_zst.stats["format"], json!("Blender Scene"));
+    assert_eq!(rep_zst.stats["compression"], json!("zstd"));
+
+    // HR-03: GLB binary header triggers structured KnowledgeArtifact text instead of empty 422
+    let glb_json = br#"{"asset":{"version":"2.0"},"nodes":[{"name":"Body"},{"name":"Tail"}],"meshes":[{"name":"BodyMesh"}],"materials":[{"name":"FoxRed"}],"animations":[]}"#;
+    let mut padded = glb_json.to_vec();
+    while !padded.len().is_multiple_of(4) {
+        padded.push(b' ');
+    }
+    let mut glb = Vec::new();
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(20u32 + padded.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&(padded.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+    glb.extend_from_slice(&padded);
+    let mut rep_glb = analyze_file_bytes("red_fox.glb", &glb, None);
+    enrich_report_with_specialized_analyzer(&mut rep_glb, None, &glb);
+    assert!(
+        !rep_glb.text_extracted.trim().is_empty(),
+        "GLB must produce searchable KnowledgeArtifact text"
+    );
+    assert!(rep_glb.text_extracted.contains("red_fox.glb"));
+}
+
+#[test]
+fn test_kohaku_real_assets_readonly_bundle_and_fresh_session_recall() {
+    use crate::analyzers::save_blender_analysis_bundle;
+    use crate::file_intel::{analyze_file_bytes, enrich_report_with_specialized_analyzer};
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let agent_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let redfox = agent_root.join("Kohaku_RedFox.blend");
+    let motions = agent_root.join("Kohaku_Motions.blend");
+    if !redfox.exists() || !motions.exists() || crate::analyzers::discover_blender_exe().is_none() {
+        return;
+    }
+
+    let tmp = tmp_dir("kohaku_hr");
+    let bundle_dir = tmp.join("analysis_redfox");
+    save_blender_analysis_bundle(&redfox, &bundle_dir).unwrap();
+    for f in [
+        "scene.json",
+        "geometry.json",
+        "materials.json",
+        "skeleton.json",
+        "animations.json",
+        "summary.md",
+    ] {
+        assert!(bundle_dir.join(f).exists(), "missing bundle file {f}");
+    }
+    let scene: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(bundle_dir.join("scene.json")).unwrap())
+            .unwrap();
+    assert_eq!(scene["data_object_count"], json!(27));
+    assert_eq!(scene["scene_object_count"], json!(18));
+    assert_eq!(scene["mesh_data_block_count"], json!(21));
+
+    let skel: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(bundle_dir.join("skeleton.json")).unwrap())
+            .unwrap();
+    assert_eq!(skel[0]["object_name"], json!("Red Fox | Rig"));
+    assert_eq!(skel[0]["data_name"], json!("Red Fox | Skeleton"));
+    assert_eq!(skel[0]["bone_count"], json!(47));
+    assert_eq!(skel[0]["tail_bones"].as_array().unwrap().len(), 8);
+    assert_eq!(skel[0]["ik_constraints"].as_array().unwrap().len(), 4);
+
+    let bundle_m = tmp.join("analysis_motions");
+    save_blender_analysis_bundle(&motions, &bundle_m).unwrap();
+    let anim_m: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(bundle_m.join("animations.json")).unwrap())
+            .unwrap();
+    assert_eq!(anim_m["actions"].as_array().unwrap().len(), 21);
+    assert_eq!(anim_m["fps"], json!(30.0));
+    assert_eq!(anim_m["shape_keys"].as_array().unwrap().len(), 6);
+
+    // HR-02 & HR-03: Ingest both into AgentStore, close DB, reopen fresh session, query all 6 facts without re-parsing
+    let db_path = tmp.join("agent_kohaku.db");
+    let rf_bytes = std::fs::read(&redfox).unwrap();
+    let mut rf_rep = analyze_file_bytes("Kohaku_RedFox.blend", &rf_bytes, None);
+    enrich_report_with_specialized_analyzer(&mut rf_rep, Some(&redfox), &rf_bytes);
+    assert_eq!(rf_rep.extraction_status, "structural");
+    assert!(rf_rep.text_extracted.contains("Red Fox | Skeleton"));
+    assert!(rf_rep.text_extracted.contains("Tail.08"));
+
+    let doc_id = {
+        let store = AgentStore::open(&db_path).unwrap();
+        let out = store
+            .rag_upsert_document(RagDocInput {
+                collection: "kohaku_hr".into(),
+                source_type: "local_file".into(),
+                source_uri: "file://Kohaku_RedFox.blend".into(),
+                title: "Kohaku_RedFox.blend".into(),
+                content: rf_rep.text_extracted.clone(),
+                tags: vec!["blender".into(), "fox".into()],
+                chunk_size: None,
+                chunk_overlap: None,
+            })
+            .unwrap();
+        // Test 09: dedup on re-ingest of identical document
+        let out2 = store
+            .rag_upsert_document(RagDocInput {
+                collection: "kohaku_hr".into(),
+                source_type: "local_file".into(),
+                source_uri: "file://Kohaku_RedFox.blend".into(),
+                title: "Kohaku_RedFox.blend".into(),
+                content: rf_rep.text_extracted.clone(),
+                tags: vec!["blender".into(), "fox".into()],
+                chunk_size: None,
+                chunk_overlap: None,
+            })
+            .unwrap();
+        assert_eq!(out.doc_id, out2.doc_id);
+        assert_eq!(out2.status, "unchanged");
+        out.doc_id
+    };
+
+    // Fresh session (new AgentStore handle) recalls all structural facts purely from SQLite
+    {
+        let fresh = AgentStore::open(&db_path).unwrap();
+        for q in [
+            "bone_count",
+            "Tail.08",
+            "MCH-Front",
+            "data_object_count",
+            "Red Fox | Skeleton",
+            "material",
+        ] {
+            let hits = fresh
+                .knowledge_search(&KnowledgeSearchOptions {
+                    query: q.into(),
+                    collection: Some("kohaku_hr".into()),
+                    top_k: 5,
+                    use_rrf: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(
+                !hits.is_empty(),
+                "fresh session failed to recall Kohaku fact for query '{q}'"
+            );
+        }
+        // Test 09: Cascade delete removes all indexed data
+        let del = fresh.knowledge_delete_cascade(doc_id).unwrap();
+        assert!(del.deleted);
+        let after = fresh
+            .knowledge_search(&KnowledgeSearchOptions {
+                query: "Tail.08".into(),
+                collection: Some("kohaku_hr".into()),
+                top_k: 5,
+                use_rrf: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(after.is_empty());
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}

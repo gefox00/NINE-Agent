@@ -1,0 +1,349 @@
+{
+  "timestamp": "2026-12-22T08:49:15",
+  "port": 9193,
+  "k22": {
+    "load_s": 10.02,
+    "active_config": {
+      "profile": "BALANCED",
+      "model": "D:\\AI\\LLM\\lmstudio-community\\Muse-Glimmer-1.5-30B-GGUF\\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "model_name": "Muse-Glimmer-1.5-30B-INT4-Q4_K",
+      "model_source": "default_initial",
+      "engine_exe": "<REPO_ROOT>\\NINE-Core\\build-patched\\bin\\llama-server.exe",
+      "engine_variant": "nine-core-patched",
+      "pid": 43544,
+      "p_core_affinity_applied": true,
+      "p_core_mask_hex": "0xc03c03",
+      "threads": 8,
+      "parallel": 1,
+      "ctx": 8192,
+      "kv_global": "q4_1",
+      "kv_swa": "f16",
+      "batch": 2048,
+      "ubatch": 512,
+      "use_dflash": true,
+      "draft_model": "<REPO_ROOT>\\NINE-Core\\models\\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft_n_max": 8,
+      "draft_dev": "CUDA1",
+      "use_vision": false,
+      "mmproj": "",
+      "use_g256": false,
+      "mirror_lm_head": true,
+      "split_mode": "tensor",
+      "tensor_split": "65,35",
+      "tensor_overrides": [],
+      "env_flags": {
+        "NINE_CORE_G256": "0",
+        "NINE_CORE_MIRROR_LM_HEAD": "1"
+      },
+      "placement": {
+        "gpu0_free_mib_at_load": 14476.0,
+        "gpu1_free_mib_at_load": 12113.0,
+        "strategy": "explicit",
+        "split_mode": "tensor",
+        "tensor_split": "65,35",
+        "tensor_overrides": []
+      },
+      "adjustments": [],
+      "effective_fingerprint": "b4411b5bd8364619",
+      "cmd": [
+        "<REPO_ROOT>\\NINE-Core\\build-patched\\bin\\llama-server.exe",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "9194",
+        "-m",
+        "D:\\AI\\LLM\\lmstudio-community\\Muse-Glimmer-1.5-30B-GGUF\\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "-ngl",
+        "999",
+        "-c",
+        "8192",
+        "-fa",
+        "on",
+        "-ctk",
+        "q4_1",
+        "-ctv",
+        "q4_1",
+        "-b",
+        "2048",
+        "-ub",
+        "512",
+        "-t",
+        "8",
+        "--parallel",
+        "1",
+        "--jinja",
+        "-sm",
+        "tensor",
+        "-mg",
+        "0",
+        "--fit",
+        "off",
+        "-ts",
+        "65,35",
+        "--cache-type-k-swa",
+        "f16",
+        "--cache-type-v-swa",
+        "f16",
+        "--model-draft",
+        "<REPO_ROOT>\\NINE-Core\\models\\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--spec-type",
+        "draft-dflash",
+        "--spec-draft-n-max",
+        "8",
+        "-ngld",
+        "999",
+        "-devd",
+        "CUDA1"
+      ]
+    },
+    "gpus_after_load": [
+      {
+        "index": 0,
+        "vram_used_mib": 12228.0,
+        "vram_free_mib": 3834.0,
+        "util_pct": 2.0,
+        "power_w": 50.99
+      },
+      {
+        "index": 1,
+        "vram_used_mib": 8360.0,
+        "vram_free_mib": 3754.0,
+        "util_pct": 8.0,
+        "power_w": 38.07
+      }
+    ],
+    "main_only": {
+      "runs": [
+        {
+          "ttft_ms": 1293.0,
+          "visible_ttft_ms": null,
+          "total_s": 2.216,
+          "prompt_tokens": 795,
+          "completion_tokens": 160,
+          "prefill_tps": 661.45,
+          "decode_tps": 160.77,
+          "has_backend_timings": true
+        },
+        {
+          "ttft_ms": 1250.12,
+          "visible_ttft_ms": null,
+          "total_s": 2.168,
+          "prompt_tokens": 795,
+          "completion_tokens": 160,
+          "prefill_tps": 712.24,
+          "decode_tps": 161.82,
+          "has_backend_timings": true
+        }
+      ],
+      "avg_decode_tps": 161.3,
+      "avg_ttft_ms": 1271.56,
+      "avg_prefill_tps": 686.85,
+      "cpu_util_pct": 14.4,
+      "ram_used_gib": 37.8,
+      "gpus": [
+        {
+          "index": 0,
+          "vram_used_mib": 12363.0,
+          "vram_free_mib": 3699.0,
+          "util_pct": 59.0,
+          "power_w": 128.52
+        },
+        {
+          "index": 1,
+          "vram_used_mib": 8520.0,
+          "vram_free_mib": 3594.0,
+          "util_pct": 73.0,
+          "power_w": 116.68
+        }
+      ]
+    },
+    "main_plus_cpu_embed": {
+      "runs": [
+        {
+          "ttft_ms": 1296.63,
+          "visible_ttft_ms": null,
+          "total_s": 2.249,
+          "prompt_tokens": 796,
+          "completion_tokens": 160,
+          "prefill_tps": 689.17,
+          "decode_tps": 155.79,
+          "has_backend_timings": true
+        },
+        {
+          "ttft_ms": 1291.73,
+          "visible_ttft_ms": null,
+          "total_s": 2.24,
+          "prompt_tokens": 796,
+          "completion_tokens": 160,
+          "prefill_tps": 691.37,
+          "decode_tps": 156.66,
+          "has_backend_timings": true
+        }
+      ],
+      "avg_decode_tps": 156.22,
+      "avg_ttft_ms": 1294.18,
+      "avg_prefill_tps": 690.27,
+      "embed_burst": {
+        "backend_requested": "openvino-cpu",
+        "backend_reported": "openvino-cpu",
+        "device_reported": "CPU",
+        "fallback_reason": null,
+        "batches": 148,
+        "texts": 1184,
+        "errors": 0,
+        "texts_per_s": 263.78,
+        "duration_s": 4.49
+      },
+      "cpu_util_pct": 36.0,
+      "ram_used_gib": 38.29,
+      "gpus": [
+        {
+          "index": 0,
+          "vram_used_mib": 12343.0,
+          "vram_free_mib": 3719.0,
+          "util_pct": 58.0,
+          "power_w": 129.73
+        },
+        {
+          "index": 1,
+          "vram_used_mib": 8520.0,
+          "vram_free_mib": 3594.0,
+          "util_pct": 62.0,
+          "power_w": 117.08
+        }
+      ],
+      "decode_tps_delta_pct": -3.15
+    },
+    "main_plus_npu_embed": {
+      "runs": [
+        {
+          "ttft_ms": 1239.76,
+          "visible_ttft_ms": null,
+          "total_s": 2.167,
+          "prompt_tokens": 796,
+          "completion_tokens": 160,
+          "prefill_tps": 717.23,
+          "decode_tps": 159.92,
+          "has_backend_timings": true
+        },
+        {
+          "ttft_ms": 1259.64,
+          "visible_ttft_ms": null,
+          "total_s": 2.198,
+          "prompt_tokens": 796,
+          "completion_tokens": 160,
+          "prefill_tps": 706.14,
+          "decode_tps": 157.97,
+          "has_backend_timings": true
+        }
+      ],
+      "avg_decode_tps": 158.94,
+      "avg_ttft_ms": 1249.7,
+      "avg_prefill_tps": 711.68,
+      "embed_burst": {
+        "backend_requested": "openvino-npu",
+        "backend_reported": "openvino-npu",
+        "device_reported": "NPU",
+        "fallback_reason": null,
+        "batches": 154,
+        "texts": 1232,
+        "errors": 0,
+        "texts_per_s": 282.21,
+        "duration_s": 4.37
+      },
+      "cpu_util_pct": 18.4,
+      "ram_used_gib": 38.59,
+      "gpus": [
+        {
+          "index": 0,
+          "vram_used_mib": 12353.0,
+          "vram_free_mib": 3709.0,
+          "util_pct": 58.0,
+          "power_w": 127.62
+        },
+        {
+          "index": 1,
+          "vram_used_mib": 8520.0,
+          "vram_free_mib": 3594.0,
+          "util_pct": 73.0,
+          "power_w": 114.97
+        }
+      ],
+      "decode_tps_delta_pct": -1.46
+    }
+  },
+  "vision": {
+    "caps_before_vision_profile": {
+      "supported_active": false,
+      "mmproj_loaded": false,
+      "mmproj_available_on_disk": true,
+      "default_mmproj_path": "D:\\AI\\LLM\\lmstudio-community\\Muse-Glimmer-1.5-30B-GGUF\\mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+    },
+    "load_s": 11.91,
+    "caps_after_vision_profile": {
+      "supported_active": true,
+      "mmproj_loaded": true,
+      "mmproj_available_on_disk": true,
+      "default_mmproj_path": "D:\\AI\\LLM\\lmstudio-community\\Muse-Glimmer-1.5-30B-GGUF\\mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+    },
+    "gpus_after_vision_load": [
+      {
+        "index": 0,
+        "vram_used_mib": 15551.0,
+        "vram_free_mib": 511.0,
+        "util_pct": 2.0,
+        "power_w": 39.72
+      },
+      {
+        "index": 1,
+        "vram_used_mib": 4220.0,
+        "vram_free_mib": 7894.0,
+        "util_pct": 0.0,
+        "power_w": 26.15
+      }
+    ],
+    "truth": {
+      "image_size": [
+        640,
+        400
+      ],
+      "count": 3,
+      "items": [
+        {
+          "zone": "left",
+          "color": "blue",
+          "shape": "circle"
+        },
+        {
+          "zone": "center",
+          "color": "yellow",
+          "shape": "square"
+        },
+        {
+          "zone": "right",
+          "color": "green",
+          "shape": "square"
+        }
+      ]
+    },
+    "model_response": "{\"items\":[{\"zone\":\"left\",\"color\":\"blue\",\"shape\":\"circle\"},{\"zone\":\"center\",\"color\":\"yellow\",\"shape\":\"square\"},{\"zone\":\"right\",\"color\":\"green\",\"shape\":\"square\"}]}",
+    "latency_s": 13.29,
+    "usage": {
+      "completion_tokens": 372,
+      "prompt_tokens": 534,
+      "total_tokens": 906,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "score": {
+      "expected_count": 3,
+      "color_mention_hits": 3,
+      "shape_mention_hits": 3,
+      "strict_json_parsed": true,
+      "exact_zone_color_shape_matches": 3,
+      "exact_match_rate": 1.0,
+      "passed_strict": true
+    }
+  }
+}

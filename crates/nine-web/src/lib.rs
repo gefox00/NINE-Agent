@@ -2077,7 +2077,17 @@ async fn api_file_learn(
         Ok(t) => t,
         Err(resp) => return resp,
     };
-    let rep = analyze_file_bytes(&fname, &bytes, body.mime_type.as_deref());
+    let mut rep = analyze_file_bytes(&fname, &bytes, body.mime_type.as_deref());
+    let disk_path = nine_tools::file_intel::resolve_contained_disk_path(
+        &state.runtime.config.workspace,
+        body.path.as_deref(),
+        body.upload_name.as_deref(),
+    );
+    nine_tools::file_intel::enrich_report_with_specialized_analyzer(
+        &mut rep,
+        disk_path.as_deref(),
+        &bytes,
+    );
     if rep.text_extracted.trim().is_empty() {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,

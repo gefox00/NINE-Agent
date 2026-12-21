@@ -434,8 +434,8 @@
                 </div>
                 <div class="m-row">
                   <input id="mRagFileInput" type="file" multiple style="display:none;" onchange="mLearnRagUploadedFiles(this.files); this.value='';" />
-                  <button class="m-btn sm ok" type="button" onclick="document.getElementById('mRagFileInput').click()" style="flex:1;">📄 ファイル学習</button>
-                  <a class="m-btn sm sec" href="/api/rag/export" style="text-decoration:none;">📤 JSONL</a>
+                  <button class="m-btn sm ok" type="button" onclick="document.getElementById('mRagFileInput').click()" style="flex:1;" title="RAG知識ベースへ登録（モデル重みは更新しません）">📚 知識登録</button>
+                  <a class="m-btn sm sec" href="/api/rag/export" style="text-decoration:none;" title="外部LoRA学習用JSONL出力">📤 学習用JSONL</a>
                 </div>
               </div>
             </details>

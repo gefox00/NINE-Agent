@@ -11,11 +11,70 @@
 //! - Image metadata/color/EXIF/OCR honesty analyzer (never claims OCR/Vision saw an image when absent).
 
 use anyhow::{anyhow, Result};
+use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_SUBPROCESS_TIMEOUT_SECS: u64 = 90;
+
+/// Runs a subprocess with a strict wall-clock timeout and kills it if exceeded.
+pub fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<(Option<i32>, String, String)> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            #[cfg(windows)]
+            {
+                let pid = child.id();
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err(anyhow!(
+                "Subprocess timed out after {}s and was terminated",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok((status.code(), stdout, stderr))
+}
 
 pub const SAFE_ZIP_MAX_ENTRIES: usize = 200;
 pub const SAFE_ZIP_MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -72,6 +131,17 @@ pub trait FileAnalyzer: Send + Sync {
     ) -> Result<AnalyzerExtraction>;
     fn summarize(&self, inspection: &AnalyzerInspection, extraction: &AnalyzerExtraction)
         -> String;
+    /// Runs `inspect` and `extract` together (override to avoid launching expensive subprocesses twice).
+    fn inspect_and_extract(
+        &self,
+        filename: &str,
+        path: Option<&Path>,
+        bytes: &[u8],
+    ) -> Result<(AnalyzerInspection, AnalyzerExtraction)> {
+        let insp = self.inspect(filename, path, bytes)?;
+        let ex = self.extract(filename, path, bytes)?;
+        Ok((insp, ex))
+    }
     fn generate_preview(
         &self,
         _filename: &str,
@@ -181,6 +251,36 @@ pub fn detect_file_signature(bytes: &[u8]) -> FileSignature {
             is_archive: false,
         };
     }
+    if b.starts_with(&[0x1F, 0x8B]) {
+        // Bounded gzip peek to distinguish gzip-compressed .blend from generic .gz
+        let mut peek = [0u8; 16];
+        let mut dec = GzDecoder::new(b);
+        if let Ok(n) = dec.read(&mut peek) {
+            if n >= 7 && &peek[..7] == b"BLENDER" {
+                return FileSignature {
+                    label: "blend_gzip".into(),
+                    mime_hint: "application/x-blender".into(),
+                    is_executable: false,
+                    is_archive: false,
+                };
+            }
+        }
+        return FileSignature {
+            label: "gzip".into(),
+            mime_hint: "application/gzip".into(),
+            is_executable: false,
+            is_archive: true,
+        };
+    }
+    if b.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        // Zstandard frame magic (Blender 3.x–5.x default compressed .blend format)
+        return FileSignature {
+            label: "zstd_or_blend_zstd".into(),
+            mime_hint: "application/zstd".into(),
+            is_executable: false,
+            is_archive: true,
+        };
+    }
     if b.starts_with(b"GGUF") {
         return FileSignature {
             label: "gguf".into(),
@@ -266,26 +366,9 @@ pub fn detect_file_signature(bytes: &[u8]) -> FileSignature {
     }
 }
 
+/// Reuses `blender_tools::find_blender_binary()` so Blender discovery has a single source of truth (HR-02).
 pub fn discover_blender_exe() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("NINE_BLENDER_EXE") {
-        let pb = PathBuf::from(p);
-        if pb.exists() {
-            return Some(pb);
-        }
-    }
-    let candidates = [
-        r"C:\Program Files (x86)\Steam\steamapps\common\Blender\blender.exe",
-        r"C:\Program Files\Blender Foundation\Blender 5.3\blender.exe",
-        r"C:\Program Files\Blender Foundation\Blender 4.3\blender.exe",
-        r"C:\Program Files\Blender Foundation\Blender 4.2\blender.exe",
-    ];
-    for c in candidates {
-        let p = PathBuf::from(c);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    None
+    crate::blender_tools::find_blender_binary()
 }
 
 // ---------- 1. Source Code Symbol/AST-style Chunker ----------
@@ -550,57 +633,85 @@ impl FileAnalyzer for CodeSymbolAnalyzer {
 pub struct BlenderSceneAnalyzer;
 
 const BLENDER_READONLY_INSPECT_PY: &str = r#"
-import bpy, json, sys, os
+import bpy, bmesh, json, sys, os
 from mathutils import Vector
-
-argv = sys.argv
-out_idx = argv.index('--') + 1 if '--' in argv else len(argv)
-out_dir = argv[out_idx] if out_idx < len(argv) else ''
 
 scene = bpy.context.scene
 deps = bpy.context.evaluated_depsgraph_get()
 
-objects = []
+data_objects = []
 armatures = []
 materials = []
-total_verts = 0
-total_faces = 0
+total_base_verts = 0
+total_base_faces = 0
+total_eval_verts = 0
+total_eval_faces = 0
 min_v = [1e9, 1e9, 1e9]
 max_v = [-1e9, -1e9, -1e9]
 
-for obj in scene.objects:
+scene_obj_names = set(o.name for o in scene.objects)
+
+for obj in bpy.data.objects:
     entry = {
         'name': obj.name,
         'type': obj.type,
+        'in_active_scene': obj.name in scene_obj_names,
         'parent': obj.parent.name if obj.parent else None,
         'location': [round(float(x), 4) for x in obj.location],
         'dimensions': [round(float(x), 4) for x in obj.dimensions],
         'modifiers': [m.type for m in obj.modifiers],
         'materials': [slot.material.name for slot in obj.material_slots if slot.material],
+        'collections': [c.name for c in obj.users_collection],
     }
     if obj.type == 'MESH' and obj.data:
         me = obj.data
-        nv = len(me.vertices)
-        nf = len(me.polygons)
-        ne = len(me.edges)
+        nv, nf, ne = len(me.vertices), len(me.polygons), len(me.edges)
         tris = sum(1 for p in me.polygons if len(p.vertices) == 3)
         quads = sum(1 for p in me.polygons if len(p.vertices) == 4)
         ngons = nf - tris - quads
-        total_verts += nv
-        total_faces += nf
+        total_base_verts += nv
+        total_base_faces += nf
+        non_manifold = 0
+        boundary_edges = 0
+        area = 0.0
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(me)
+            for e in bm.edges:
+                if e.is_boundary:
+                    boundary_edges += 1
+                elif not e.is_manifold:
+                    non_manifold += 1
+            area = sum(f.calc_area() for f in bm.faces)
+        finally:
+            bm.free()
+        eval_nv, eval_nf = nv, nf
+        if obj.name in scene_obj_names:
+            try:
+                eo = obj.evaluated_get(deps)
+                eme = eo.to_mesh()
+                eval_nv, eval_nf = len(eme.vertices), len(eme.polygons)
+                eo.to_mesh_clear()
+            except Exception:
+                pass
+        total_eval_verts += eval_nv
+        total_eval_faces += eval_nf
         corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
         bmin = [min(c[i] for c in corners) for i in range(3)]
         bmax = [max(c[i] for c in corners) for i in range(3)]
-        for i in range(3):
-            min_v[i] = min(min_v[i], bmin[i])
-            max_v[i] = max(max_v[i], bmax[i])
+        if obj.name in scene_obj_names and max(obj.dimensions) < 50.0:
+            for i in range(3):
+                min_v[i] = min(min_v[i], bmin[i])
+                max_v[i] = max(max_v[i], bmax[i])
         entry.update({
-            'vertices': nv,
-            'edges': ne,
-            'faces': nf,
-            'tris': tris,
-            'quads': quads,
-            'ngons': ngons,
+            'data_name': me.name,
+            'base_vertices': nv, 'base_edges': ne, 'base_faces': nf,
+            'evaluated_vertices': eval_nv, 'evaluated_faces': eval_nf,
+            'tris': tris, 'quads': quads, 'ngons': ngons,
+            'quad_ratio': round(quads / max(1, nf), 4),
+            'boundary_edges': boundary_edges,
+            'non_manifold_edges': non_manifold,
+            'surface_area': round(float(area), 4),
             'world_bbox_min': [round(x, 4) for x in bmin],
             'world_bbox_max': [round(x, 4) for x in bmax],
             'uv_layers': [u.name for u in me.uv_layers],
@@ -608,75 +719,113 @@ for obj in scene.objects:
             'vertex_groups': len(obj.vertex_groups),
             'shape_keys': [k.name for k in me.shape_keys.key_blocks] if me.shape_keys else [],
         })
-        # Tail / part quick cross-section slice along longest axis if named tail/ear/body/head
-        low = obj.name.lower()
-        if any(k in low for k in ('tail', 'body', 'head', 'ear', 'torso')):
-            zs = [float((obj.matrix_world @ v.co)[2]) for v in me.vertices]
-            if zs:
-                z0, z1 = min(zs), max(zs)
-                entry['z_span'] = [round(z0, 4), round(z1, 4)]
     elif obj.type == 'ARMATURE' and obj.data:
         bones = []
+        ik_list = []
         for b in obj.data.bones:
-            ik = False
             pb = obj.pose.bones.get(b.name) if obj.pose else None
+            c_names = []
             if pb:
-                ik = any(c.type == 'IK' for c in pb.constraints)
+                for c in pb.constraints:
+                    c_names.append(c.type)
+                    if c.type == 'IK':
+                        ik_list.append({
+                            'bone': pb.name,
+                            'constraint': c.name,
+                            'subtarget': getattr(c, 'subtarget', ''),
+                            'pole_subtarget': getattr(c, 'pole_subtarget', ''),
+                            'chain_count': getattr(c, 'chain_count', 0),
+                        })
             bones.append({
                 'name': b.name,
                 'parent': b.parent.name if b.parent else None,
                 'length': round(float(b.length), 4),
-                'head': [round(float(x), 4) for x in b.head_local],
-                'tail': [round(float(x), 4) for x in b.tail_local],
-                'has_ik': ik,
+                'use_deform': bool(b.use_deform),
+                'constraints': c_names,
             })
         armatures.append({
-            'name': obj.name,
+            'object_name': obj.name,
+            'data_name': obj.data.name,
             'bone_count': len(bones),
+            'deform_bone_count': sum(1 for b in bones if b['use_deform']),
+            'ik_constraints': ik_list,
             'tail_bones': [b for b in bones if 'tail' in b['name'].lower() or '尻尾' in b['name']],
-            'bones': bones[:200],
+            'ear_bones': [b['name'] for b in bones if 'ear' in b['name'].lower()],
+            'bones': bones[:250],
         })
         entry['bone_count'] = len(bones)
-    objects.append(entry)
+        entry['data_name'] = obj.data.name
+    data_objects.append(entry)
 
 for m in bpy.data.materials:
+    rough, metal, alpha = None, None, None
+    node_count = 0
+    tex_nodes = 0
+    if m.use_nodes and m.node_tree:
+        node_count = len(m.node_tree.nodes)
+        for n in m.node_tree.nodes:
+            if n.type == 'TEX_IMAGE':
+                tex_nodes += 1
+            elif n.type == 'BSDF_PRINCIPLED':
+                try:
+                    rough = round(float(n.inputs['Roughness'].default_value), 3)
+                    metal = round(float(n.inputs['Metallic'].default_value), 3)
+                    alpha = round(float(n.inputs['Alpha'].default_value), 3)
+                except Exception:
+                    pass
     materials.append({
         'name': m.name,
         'use_nodes': bool(m.use_nodes),
+        'node_count': node_count,
+        'image_textures': tex_nodes,
+        'roughness': rough,
+        'metallic': metal,
+        'alpha': alpha,
     })
 
 actions = []
 for a in bpy.data.actions:
     fr = a.frame_range
+    # Safe Blender 4.x/5.x animation API compatibility
+    fcurve_count = len(a.fcurves) if hasattr(a, 'fcurves') else 0
+    slot_names = [s.name_display for s in a.slots] if hasattr(a, 'slots') else []
+    fps = float(scene.render.fps) / max(1.0, float(scene.render.fps_base))
     actions.append({
         'name': a.name,
         'frame_start': round(float(fr[0]), 2),
         'frame_end': round(float(fr[1]), 2),
+        'duration_s': round((float(fr[1]) - float(fr[0])) / max(1e-6, fps), 3),
+        'fcurve_count': fcurve_count,
+        'slots': slot_names,
     })
 
-scene_dims = [round(max_v[i] - min_v[i], 4) for i in range(3)] if total_verts > 0 else [0, 0, 0]
-height = max(scene_dims[2], 1e-6)
-proportions = {}
-for o in objects:
-    if o['type'] == 'MESH' and o.get('dimensions'):
-        proportions[o['name']] = {
-            'height_ratio': round(o['dimensions'][2] / height, 4),
-            'depth_ratio': round(o['dimensions'][1] / height, 4),
-            'width_ratio': round(o['dimensions'][0] / height, 4),
-        }
+shape_key_blocks = [{'name': sk.name, 'keys': [k.name for k in sk.key_blocks]} for sk in bpy.data.shape_keys]
+char_dims = [round(max_v[i] - min_v[i], 4) for i in range(3)] if max_v[2] > min_v[2] else [0, 0, 0]
 
 payload = {
     'blender_version': bpy.app.version_string,
     'scene_name': scene.name,
-    'object_count': len(objects),
-    'total_vertices': total_verts,
-    'total_faces': total_faces,
-    'scene_dimensions': scene_dims,
+    'fps': round(float(scene.render.fps) / max(1.0, float(scene.render.fps_base)), 2),
+    'unit_system': scene.unit_settings.system,
+    'unit_scale': round(float(scene.unit_settings.scale_length), 4),
+    'collections': [c.name for c in bpy.data.collections],
+    'data_object_count': len(bpy.data.objects),
+    'scene_object_count': len(scene.objects),
+    'mesh_data_block_count': len(bpy.data.meshes),
+    'material_data_block_count': len(bpy.data.materials),
+    'armature_data_block_count': len(bpy.data.armatures),
+    'action_data_block_count': len(bpy.data.actions),
+    'shape_key_data_block_count': len(bpy.data.shape_keys),
+    'total_base_vertices': total_base_verts,
+    'total_base_faces': total_base_faces,
+    'total_evaluated_vertices': total_eval_verts,
+    'total_evaluated_faces': total_eval_faces,
+    'character_dimensions_excl_backdrop': char_dims,
     'armatures': armatures,
     'materials': materials,
     'actions': actions,
-    'proportions_rel_height': proportions,
-    'objects': objects,
+    'shape_keys': shape_key_blocks,
+    'objects': data_objects,
 }
 print('NINE_BLENDER_JSON_BEGIN')
 print(json.dumps(payload, ensure_ascii=False))
@@ -684,23 +833,23 @@ print('NINE_BLENDER_JSON_END')
 "#;
 
 pub fn inspect_blender_file_isolated(path: &Path) -> Result<Value> {
-    let exe = discover_blender_exe()
-        .ok_or_else(|| anyhow!("Blender executable not found (set NINE_BLENDER_EXE)"))?;
+    let exe = discover_blender_exe().ok_or_else(|| {
+        anyhow!("Blender executable not found (set NINE_BLENDER_PATH or install Blender)")
+    })?;
     if !path.exists() {
         return Err(anyhow!("Blend file not found: {}", path.display()));
     }
-    let output = Command::new(&exe)
-        .args([
-            "-b",
-            "--factory-startup",
-            "--disable-autoexec",
-            path.to_str().ok_or_else(|| anyhow!("Invalid UTF-8 path"))?,
-            "--python-expr",
-            BLENDER_READONLY_INSPECT_PY,
-        ])
-        .output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut cmd = Command::new(&exe);
+    cmd.args([
+        "-b",
+        "--factory-startup",
+        "--disable-autoexec",
+        path.to_str().ok_or_else(|| anyhow!("Invalid UTF-8 path"))?,
+        "--python-expr",
+        BLENDER_READONLY_INSPECT_PY,
+    ]);
+    let (rc, stdout, stderr) =
+        run_command_with_timeout(cmd, Duration::from_secs(DEFAULT_SUBPROCESS_TIMEOUT_SECS))?;
     let start_marker = "NINE_BLENDER_JSON_BEGIN";
     let end_marker = "NINE_BLENDER_JSON_END";
     let s = stdout
@@ -708,8 +857,7 @@ pub fn inspect_blender_file_isolated(path: &Path) -> Result<Value> {
         .map(|i| i + start_marker.len())
         .ok_or_else(|| {
             anyhow!(
-                "Blender inspect failed (rc={:?}): {}",
-                output.status.code(),
+                "Blender inspect failed (rc={rc:?}): {}",
                 stderr.chars().take(400).collect::<String>()
             )
         })?;
@@ -721,6 +869,155 @@ pub fn inspect_blender_file_isolated(path: &Path) -> Result<Value> {
     Ok(parsed)
 }
 
+/// Writes structured Blender analysis artifacts (`analysis/{scene,geometry,materials,skeleton,animations}.json` + `summary.md`).
+pub fn save_blender_analysis_bundle(blend_path: &Path, out_dir: &Path) -> Result<PathBuf> {
+    let data = inspect_blender_file_isolated(blend_path)?;
+    std::fs::create_dir_all(out_dir)?;
+    let write_json = |name: &str, val: &Value| -> Result<()> {
+        std::fs::write(out_dir.join(name), serde_json::to_string_pretty(val)?)?;
+        Ok(())
+    };
+    write_json(
+        "scene.json",
+        &json!({
+            "blender_version": data["blender_version"],
+            "scene_name": data["scene_name"],
+            "unit_system": data["unit_system"],
+            "collections": data["collections"],
+            "data_object_count": data["data_object_count"],
+            "scene_object_count": data["scene_object_count"],
+            "mesh_data_block_count": data["mesh_data_block_count"],
+            "character_dimensions_excl_backdrop": data["character_dimensions_excl_backdrop"],
+        }),
+    )?;
+    write_json("geometry.json", &data["objects"])?;
+    write_json("materials.json", &data["materials"])?;
+    write_json("skeleton.json", &data["armatures"])?;
+    write_json(
+        "animations.json",
+        &json!({ "fps": data["fps"], "actions": data["actions"], "shape_keys": data["shape_keys"] }),
+    )?;
+    let summary = format!(
+        "# Blender Analysis Summary\n- Blender: {}\n- Data Objects: {} (Active Scene: {})\n- Mesh Data Blocks: {}\n- Materials: {}\n- Armatures: {}\n- Actions: {} (FPS: {})\n- Shape Key Blocks: {}\n- Base Verts/Faces: {} / {}\n- Evaluated Verts/Faces: {} / {}\n",
+        data["blender_version"],
+        data["data_object_count"],
+        data["scene_object_count"],
+        data["mesh_data_block_count"],
+        data["material_data_block_count"],
+        data["armature_data_block_count"],
+        data["action_data_block_count"],
+        data["fps"],
+        data["shape_key_data_block_count"],
+        data["total_base_vertices"],
+        data["total_base_faces"],
+        data["total_evaluated_vertices"],
+        data["total_evaluated_faces"],
+    );
+    std::fs::write(out_dir.join("summary.md"), summary)?;
+    Ok(out_dir.to_path_buf())
+}
+
+fn extract_from_blender_inspection(insp: &AnalyzerInspection) -> AnalyzerExtraction {
+    let mut lines = Vec::new();
+    let mut outline = Vec::new();
+    let mut entities = Vec::new();
+    let mut chunks = Vec::new();
+
+    if let Some(objs) = insp.measured.get("objects").and_then(|v| v.as_array()) {
+        for o in objs {
+            let name = o.get("name").and_then(|x| x.as_str()).unwrap_or("?");
+            let otype = o.get("type").and_then(|x| x.as_str()).unwrap_or("?");
+            let verts = o.get("base_vertices").and_then(|x| x.as_u64()).unwrap_or(0);
+            let faces = o.get("base_faces").and_then(|x| x.as_u64()).unwrap_or(0);
+            let eval_v = o
+                .get("evaluated_vertices")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(verts);
+            let dims = o
+                .get("dimensions")
+                .map(|d| d.to_string())
+                .unwrap_or_default();
+            let in_sc = o
+                .get("in_active_scene")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true);
+            let desc = format!(
+                "Object '{name}' (type={otype}, in_scene={in_sc}, base_verts={verts}, eval_verts={eval_v}, faces={faces}, dims={dims})"
+            );
+            lines.push(desc.clone());
+            outline.push(format!("{otype}: {name}"));
+            entities.push((
+                name.into(),
+                format!("blender_{otype}").to_lowercase(),
+                desc.clone(),
+            ));
+            chunks.push((
+                format!("Object:{name}"),
+                serde_json::to_string_pretty(o).unwrap_or(desc),
+            ));
+        }
+    }
+    if let Some(arms) = insp.measured.get("armatures").and_then(|v| v.as_array()) {
+        for a in arms {
+            let name = a
+                .get("object_name")
+                .or_else(|| a.get("name"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("Armature");
+            let data_name = a.get("data_name").and_then(|x| x.as_str()).unwrap_or(name);
+            let cnt = a.get("bone_count").and_then(|x| x.as_u64()).unwrap_or(0);
+            let tail_b = a
+                .get("tail_bones")
+                .and_then(|x| x.as_array())
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let ik_n = a
+                .get("ik_constraints")
+                .and_then(|x| x.as_array())
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let summary = format!(
+                "Armature '{name}' (data='{data_name}'): {cnt} bones, {tail_b} tail bones, {ik_n} IK constraints"
+            );
+            lines.push(summary.clone());
+            chunks.push((
+                format!("Armature:{name}"),
+                serde_json::to_string_pretty(a).unwrap_or(summary),
+            ));
+        }
+    }
+    if let Some(mats) = insp.measured.get("materials").and_then(|v| v.as_array()) {
+        for m in mats {
+            let name = m.get("name").and_then(|x| x.as_str()).unwrap_or("?");
+            let nodes = m.get("node_count").and_then(|x| x.as_u64()).unwrap_or(0);
+            lines.push(format!("Material '{name}' (nodes={nodes})"));
+            entities.push((
+                name.into(),
+                "blender_material".into(),
+                format!("Blender material {name} ({nodes} nodes)"),
+            ));
+        }
+    }
+    if let Some(acts) = insp.measured.get("actions").and_then(|v| v.as_array()) {
+        for act in acts {
+            let name = act.get("name").and_then(|x| x.as_str()).unwrap_or("?");
+            lines.push(format!("Action '{name}': {}", act));
+        }
+    }
+    if let Some(sks) = insp.measured.get("shape_keys").and_then(|v| v.as_array()) {
+        for sk in sks {
+            let name = sk.get("name").and_then(|x| x.as_str()).unwrap_or("?");
+            lines.push(format!("ShapeKeyBlock '{name}': {}", sk));
+        }
+    }
+    AnalyzerExtraction {
+        text: lines.join("\n"),
+        symbol_chunks: chunks,
+        entities,
+        outline,
+    }
+}
+
 impl FileAnalyzer for BlenderSceneAnalyzer {
     fn id(&self) -> &'static str {
         "blender_readonly_analyzer"
@@ -730,7 +1027,7 @@ impl FileAnalyzer for BlenderSceneAnalyzer {
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase());
-        sig.label == "blend" || ext.as_deref() == Some("blend")
+        matches!(sig.label.as_str(), "blend" | "blend_gzip") || (ext.as_deref() == Some("blend"))
     }
     fn inspect(
         &self,
@@ -783,66 +1080,17 @@ impl FileAnalyzer for BlenderSceneAnalyzer {
         bytes: &[u8],
     ) -> Result<AnalyzerExtraction> {
         let insp = self.inspect(filename, path, bytes)?;
-        let mut lines = Vec::new();
-        let mut outline = Vec::new();
-        let mut entities = Vec::new();
-        let mut chunks = Vec::new();
-
-        if let Some(objs) = insp.measured.get("objects").and_then(|v| v.as_array()) {
-            for o in objs {
-                let name = o.get("name").and_then(|x| x.as_str()).unwrap_or("?");
-                let otype = o.get("type").and_then(|x| x.as_str()).unwrap_or("?");
-                let verts = o.get("vertices").and_then(|x| x.as_u64()).unwrap_or(0);
-                let faces = o.get("faces").and_then(|x| x.as_u64()).unwrap_or(0);
-                let dims = o
-                    .get("dimensions")
-                    .map(|d| d.to_string())
-                    .unwrap_or_default();
-                let desc = format!(
-                    "Object '{name}' (type={otype}, verts={verts}, faces={faces}, dims={dims})"
-                );
-                lines.push(desc.clone());
-                outline.push(format!("{otype}: {name}"));
-                entities.push((
-                    name.into(),
-                    format!("blender_{otype}").to_lowercase(),
-                    desc.clone(),
-                ));
-                chunks.push((
-                    format!("Object:{name}"),
-                    serde_json::to_string_pretty(o).unwrap_or(desc),
-                ));
-            }
-        }
-        if let Some(arms) = insp.measured.get("armatures").and_then(|v| v.as_array()) {
-            for a in arms {
-                let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("Armature");
-                let cnt = a.get("bone_count").and_then(|x| x.as_u64()).unwrap_or(0);
-                let tail_b = a
-                    .get("tail_bones")
-                    .and_then(|x| x.as_array())
-                    .map(|v| v.len())
-                    .unwrap_or(0);
-                let summary = format!("Armature '{name}': {cnt} bones ({tail_b} tail bones)");
-                lines.push(summary.clone());
-                chunks.push((
-                    format!("Armature:{name}"),
-                    serde_json::to_string_pretty(a).unwrap_or(summary),
-                ));
-            }
-        }
-        if let Some(acts) = insp.measured.get("actions").and_then(|v| v.as_array()) {
-            for act in acts {
-                let name = act.get("name").and_then(|x| x.as_str()).unwrap_or("?");
-                lines.push(format!("Action '{name}': {}", act));
-            }
-        }
-        Ok(AnalyzerExtraction {
-            text: lines.join("\n"),
-            symbol_chunks: chunks,
-            entities,
-            outline,
-        })
+        Ok(extract_from_blender_inspection(&insp))
+    }
+    fn inspect_and_extract(
+        &self,
+        filename: &str,
+        path: Option<&Path>,
+        bytes: &[u8],
+    ) -> Result<(AnalyzerInspection, AnalyzerExtraction)> {
+        let insp = self.inspect(filename, path, bytes)?;
+        let ex = extract_from_blender_inspection(&insp);
+        Ok((insp, ex))
     }
     fn summarize(
         &self,
@@ -850,13 +1098,28 @@ impl FileAnalyzer for BlenderSceneAnalyzer {
         _extraction: &AnalyzerExtraction,
     ) -> String {
         let m = &inspection.measured;
-        let objs = m.get("object_count").and_then(|v| v.as_u64()).unwrap_or(0);
-        let verts = m
-            .get("total_vertices")
+        let data_objs = m
+            .get("data_object_count")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        let faces = m.get("total_faces").and_then(|v| v.as_u64()).unwrap_or(0);
-        format!("Blender scene: {objs} objects, {verts} verts, {faces} faces (read-only --disable-autoexec)")
+        let scene_objs = m
+            .get("scene_object_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let meshes = m
+            .get("mesh_data_block_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let verts = m
+            .get("total_base_vertices")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let faces = m
+            .get("total_base_faces")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let fps = m.get("fps").and_then(|v| v.as_f64()).unwrap_or(24.0);
+        format!("Blender scene: {data_objs} data objects ({scene_objs} active), {meshes} mesh blocks, {verts} base verts, {faces} base faces, {fps:.0} fps (read-only --disable-autoexec)")
     }
 }
 
@@ -958,23 +1221,22 @@ impl FileAnalyzer for CadMeshAnalyzer {
         }
         if let Some(p) = path {
             if matches!(ext.as_str(), "stl" | "obj" | "glb" | "gltf" | "ply" | "3mf") {
-                if let Ok(out) = Command::new("python")
-                    .args(["-c", TRIMESH_INSPECT_PY, p.to_str().unwrap_or("")])
-                    .output()
+                let mut py_cmd = Command::new("python");
+                py_cmd.args(["-c", TRIMESH_INSPECT_PY, p.to_str().unwrap_or("")]);
+                if let Ok((Some(0), stdout, _)) =
+                    run_command_with_timeout(py_cmd, Duration::from_secs(45))
                 {
-                    if out.status.success() {
-                        if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
-                            if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
-                                return Ok(AnalyzerInspection {
-                                    analyzer_id: self.id().into(),
-                                    supported: true,
-                                    unsupported_reason: None,
-                                    missing_dependencies: Vec::new(),
-                                    signature: sig,
-                                    measured: v.get("measured").cloned().unwrap_or(json!({})),
-                                    estimated: v.get("estimated").cloned().unwrap_or(json!({})),
-                                });
-                            }
+                    if let Ok(v) = serde_json::from_str::<Value>(stdout.trim()) {
+                        if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                            return Ok(AnalyzerInspection {
+                                analyzer_id: self.id().into(),
+                                supported: true,
+                                unsupported_reason: None,
+                                missing_dependencies: Vec::new(),
+                                signature: sig,
+                                measured: v.get("measured").cloned().unwrap_or(json!({})),
+                                estimated: v.get("estimated").cloned().unwrap_or(json!({})),
+                            });
                         }
                     }
                 }
@@ -1222,20 +1484,19 @@ impl FileAnalyzer for MediaProbeAnalyzer {
                 estimated: json!({}),
             });
         };
-        let out = Command::new("ffprobe")
-            .args([
-                "-v",
-                "quiet",
-                "-print_format",
-                "json",
-                "-show_format",
-                "-show_streams",
-                p.to_str().unwrap_or(""),
-            ])
-            .output();
-        match out {
-            Ok(res) if res.status.success() => {
-                let parsed: Value = serde_json::from_slice(&res.stdout).unwrap_or(json!({}));
+        let mut cmd = Command::new("ffprobe");
+        cmd.args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            p.to_str().unwrap_or(""),
+        ]);
+        match run_command_with_timeout(cmd, Duration::from_secs(30)) {
+            Ok((Some(0), stdout, _)) => {
+                let parsed: Value = serde_json::from_str(&stdout).unwrap_or(json!({}));
                 Ok(AnalyzerInspection {
                     analyzer_id: self.id().into(),
                     supported: true,
@@ -1246,10 +1507,22 @@ impl FileAnalyzer for MediaProbeAnalyzer {
                     estimated: json!({}),
                 })
             }
-            _ => Ok(AnalyzerInspection {
+            Ok((rc, _, stderr)) => Ok(AnalyzerInspection {
                 analyzer_id: self.id().into(),
                 supported: false,
-                unsupported_reason: Some("ffprobe failed or is not installed".into()),
+                unsupported_reason: Some(format!(
+                    "ffprobe failed (rc={rc:?}): {}",
+                    stderr.chars().take(200).collect::<String>()
+                )),
+                missing_dependencies: vec!["ffprobe (FFmpeg)".into()],
+                signature: sig,
+                measured: json!({ "bytes": bytes.len() }),
+                estimated: json!({}),
+            }),
+            Err(e) => Ok(AnalyzerInspection {
+                analyzer_id: self.id().into(),
+                supported: false,
+                unsupported_reason: Some(format!("ffprobe unavailable or timed out: {e}")),
                 missing_dependencies: vec!["ffprobe (FFmpeg)".into()],
                 signature: sig,
                 measured: json!({ "bytes": bytes.len() }),

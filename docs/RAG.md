@@ -5,8 +5,8 @@ Implemented in [knowledge.rs](../crates/nine-memory/src/knowledge.rs) and [rag.r
 ## Retrieval Channels
 
 1. **SQLite FTS5 BM25** (`rag_chunks_fts`): strong on identifiers, paths, and English terms.
-2. **Local 256-dim CJK Bigram/Trigram + ASCII Vector** (`local-hybrid-cjk-v1`): zero-dependency Japanese & English recall.
-3. **External 384-dim Neural Vector** (`rag_chunk_embeddings`, e.g., OpenVINO NPU `all-MiniLM-L6-v2` via `NINE-Core /nine/embeddings`).
+2. **Local 256-dim CJK Bigram/Trigram + ASCII Vector** (`local-hybrid-cjk-v1`): lightweight offline fallback only — 100-query eval ([KNOWLEDGE_RESULTS.md](benchmarks/KNOWLEDGE_RESULTS.md)) proved it gives **0.08 Recall@5** on JP→EN cross-lingual queries (same as FTS5+LIKE).
+3. **External 384-dim Neural Vector** (`rag_chunk_embeddings`, e.g., OpenVINO NPU `all-MiniLM-L6-v2` via `NINE-Core /nine/embeddings`): **0.68** JP→EN R@5 (`0.80` with adaptive lexical reranker, **0.88** overall R@5, **0 MiB CUDA VRAM**).
 4. **Exact Phrase / Title Boost**.
 5. **Entity / Symbol Lookup** (`rag_entities`).
 

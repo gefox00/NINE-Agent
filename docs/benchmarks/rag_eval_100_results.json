@@ -1,0 +1,163 @@
+{
+  "queries_total": 100,
+  "corpus_docs": 28,
+  "dev_count": 29,
+  "eval_count": 71,
+  "npu_meta": {
+    "device": "NPU",
+    "model": "openvino_model.xml",
+    "load_ms": 975.84
+  },
+  "A_fts5_like": {
+    "all": {
+      "n": 100,
+      "recall_at_5": 0.56,
+      "recall_at_10": 0.56,
+      "mrr": 0.555,
+      "ndcg_at_10": 0.5563,
+      "p50_ms": 0.061,
+      "p95_ms": 0.102
+    },
+    "eval_only": {
+      "n": 71,
+      "recall_at_5": 0.5634,
+      "recall_at_10": 0.5634,
+      "mrr": 0.5634,
+      "ndcg_at_10": 0.5634,
+      "p50_ms": 0.065,
+      "p95_ms": 0.098
+    },
+    "cross_lingual": {
+      "n": 25,
+      "recall_at_5": 0.08,
+      "recall_at_10": 0.08,
+      "mrr": 0.08,
+      "ndcg_at_10": 0.08,
+      "p50_ms": 0.044,
+      "p95_ms": 0.098
+    },
+    "synonym": {
+      "n": 25,
+      "recall_at_5": 0.8,
+      "recall_at_10": 0.8,
+      "mrr": 0.8,
+      "ndcg_at_10": 0.8,
+      "p50_ms": 0.07,
+      "p95_ms": 0.087
+    }
+  },
+  "B_feature_hash_hybrid": {
+    "all": {
+      "n": 100,
+      "recall_at_5": 0.54,
+      "recall_at_10": 0.54,
+      "mrr": 0.53,
+      "ndcg_at_10": 0.5326,
+      "p50_ms": 0.991,
+      "p95_ms": 1.044
+    },
+    "eval_only": {
+      "n": 71,
+      "recall_at_5": 0.5775,
+      "recall_at_10": 0.5775,
+      "mrr": 0.5634,
+      "ndcg_at_10": 0.5671,
+      "p50_ms": 0.996,
+      "p95_ms": 1.035
+    },
+    "cross_lingual": {
+      "n": 25,
+      "recall_at_5": 0.08,
+      "recall_at_10": 0.08,
+      "mrr": 0.08,
+      "ndcg_at_10": 0.08,
+      "p50_ms": 0.972,
+      "p95_ms": 1.07
+    },
+    "synonym": {
+      "n": 25,
+      "recall_at_5": 0.8,
+      "recall_at_10": 0.8,
+      "mrr": 0.76,
+      "ndcg_at_10": 0.7705,
+      "p50_ms": 1.002,
+      "p95_ms": 1.044
+    }
+  },
+  "C_openvino_npu_minilm": {
+    "all": {
+      "n": 100,
+      "recall_at_5": 0.82,
+      "recall_at_10": 0.88,
+      "mrr": 0.742,
+      "ndcg_at_10": 0.7749,
+      "p50_ms": 3.34,
+      "p95_ms": 3.563
+    },
+    "eval_only": {
+      "n": 71,
+      "recall_at_5": 0.831,
+      "recall_at_10": 0.8873,
+      "mrr": 0.7442,
+      "ndcg_at_10": 0.7784,
+      "p50_ms": 3.343,
+      "p95_ms": 3.563
+    },
+    "cross_lingual": {
+      "n": 25,
+      "recall_at_5": 0.68,
+      "recall_at_10": 0.8,
+      "mrr": 0.4595,
+      "ndcg_at_10": 0.5407,
+      "p50_ms": 3.368,
+      "p95_ms": 3.701
+    },
+    "synonym": {
+      "n": 25,
+      "recall_at_5": 0.96,
+      "recall_at_10": 1.0,
+      "mrr": 0.924,
+      "ndcg_at_10": 0.942,
+      "p50_ms": 3.34,
+      "p95_ms": 3.452
+    }
+  },
+  "D_npu_minilm_plus_reranker": {
+    "all": {
+      "n": 100,
+      "recall_at_5": 0.88,
+      "recall_at_10": 0.92,
+      "mrr": 0.8474,
+      "ndcg_at_10": 0.8644,
+      "p50_ms": 3.406,
+      "p95_ms": 3.616
+    },
+    "eval_only": {
+      "n": 71,
+      "recall_at_5": 0.8873,
+      "recall_at_10": 0.9155,
+      "mrr": 0.848,
+      "ndcg_at_10": 0.8642,
+      "p50_ms": 3.406,
+      "p95_ms": 3.616
+    },
+    "cross_lingual": {
+      "n": 25,
+      "recall_at_5": 0.8,
+      "recall_at_10": 0.88,
+      "mrr": 0.6584,
+      "ndcg_at_10": 0.7115,
+      "p50_ms": 3.433,
+      "p95_ms": 3.77
+    },
+    "synonym": {
+      "n": 25,
+      "recall_at_5": 1.0,
+      "recall_at_10": 1.0,
+      "mrr": 1.0,
+      "ndcg_at_10": 1.0,
+      "p50_ms": 3.397,
+      "p95_ms": 3.513
+    }
+  }
+}

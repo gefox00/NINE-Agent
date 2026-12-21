@@ -998,6 +998,43 @@ impl AgentRuntime {
         }
     }
 
+    /// Emergency kill-switch helper: cancels every active turn across all sessions and denies pending approvals.
+    pub async fn cancel_all_turns(&self) -> usize {
+        let entries: Vec<(String, String, CancellationToken)> = {
+            let guard = self.active_cancels.lock().await;
+            guard
+                .iter()
+                .map(|(sid, (tid, tok))| (sid.clone(), tid.clone(), tok.clone()))
+                .collect()
+        };
+        let count = entries.len();
+        for (sid, tid, tok) in entries {
+            self.set_turn_state(
+                &sid,
+                &tid,
+                TurnState::Cancelling,
+                false,
+                Some("Emergency stop requested".into()),
+            )
+            .await;
+            tok.cancel();
+            self.deny_all_approvals_for_session(&sid, "Emergency stop requested")
+                .await;
+        }
+        // Also deny any orphaned pending approvals whose session already exited the active map
+        let pending_sessions: Vec<String> = self
+            .pending_approvals_for(None)
+            .await
+            .into_iter()
+            .map(|p| p.session_id)
+            .collect();
+        for sid in pending_sessions {
+            self.deny_all_approvals_for_session(&sid, "Emergency stop requested")
+                .await;
+        }
+        count
+    }
+
     async fn check_approval(&self, req: ApprovalCheckRequest<'_>) -> ApprovalDecision {
         let ApprovalCheckRequest {
             sid,
@@ -1549,11 +1586,72 @@ impl AgentRuntime {
         self.set_turn_state(&sid, &turn_id, TurnState::Running, true, None)
             .await;
 
+        let effective_user_text = if req.attachments.is_empty() {
+            req.user_input.clone()
+        } else {
+            let mut parts = Vec::with_capacity(req.attachments.len() + 1);
+            for att in &req.attachments {
+                let mut block = format!("### 添付ファイル: {}", att.filename);
+                if let Some(s) = att.analysis_summary.as_deref().filter(|s| !s.is_empty()) {
+                    block.push_str(&format!("\n- 解析概要: {s}"));
+                }
+                if let Some(sn) = att.saved_name.as_deref().filter(|s| !s.is_empty()) {
+                    block.push_str(&format!(
+                        "\n- 保存先: `.nine-agent/uploads/{sn}` (`analyze_file` / `learn_file` で `upload_name=\"{sn}\"` を指定可能)"
+                    ));
+                }
+                if let Some(doc_id) = att.learned_doc_id {
+                    block.push_str(&format!("\n- RAG 学習済み doc_id: {doc_id}"));
+                }
+                if let Some(txt) = att
+                    .extracted_text
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let snippet: String = txt.chars().take(12_000).collect();
+                    let suffix = if txt.chars().count() > 12_000 {
+                        "\n...(長文のため省略。全件解析は analyze_file / RAG は learn_file を使用)"
+                    } else {
+                        ""
+                    };
+                    block.push_str(&format!("\n\n```\n{snippet}{suffix}\n```"));
+                }
+                parts.push(block);
+            }
+            let body = if req.user_input.trim().is_empty() {
+                "添付ファイルを解析して要点を報告してください。"
+            } else {
+                req.user_input.as_str()
+            };
+            format!("{}\n\n---\n\n{body}", parts.join("\n\n"))
+        };
+        let attached_images: Vec<String> = req
+            .attachments
+            .iter()
+            .filter_map(|a| a.image_data_url.clone())
+            .filter(|u| u.starts_with("data:image/") && u.len() <= 6 * 1024 * 1024)
+            .take(4)
+            .collect();
+
         self.with_session(&sid, |st| {
             if st.messages.is_empty() {
-                st.title = req.user_input.chars().take(48).collect();
+                let title_src = if !req.user_input.trim().is_empty() {
+                    req.user_input.as_str()
+                } else if let Some(first) = req.attachments.first() {
+                    first.filename.as_str()
+                } else {
+                    "New Session"
+                };
+                st.title = title_src.chars().take(48).collect();
             }
-            st.messages.push(ChatMessage::user(&req.user_input));
+            if attached_images.is_empty() {
+                st.messages.push(ChatMessage::user(effective_user_text));
+            } else {
+                st.messages.push(ChatMessage::user_with_images(
+                    effective_user_text,
+                    attached_images,
+                ));
+            }
         })
         .await;
 

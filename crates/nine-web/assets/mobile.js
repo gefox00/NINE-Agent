@@ -1414,10 +1414,156 @@ function handleEvent(ev) {
 
 // ---------- User Actions ----------
 
+let mPendingAttachments = [];
+
+function mFmtBytes(n) {
+  if (!n || n < 1024) return `${n || 0} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function mFileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => {
+      const s = String(r.result || "");
+      const idx = s.indexOf(",");
+      resolve(idx >= 0 ? s.slice(idx + 1) : s);
+    };
+    r.onerror = () => reject(r.error || new Error("File read error"));
+    r.readAsDataURL(file);
+  });
+}
+
+function mRenderAttachBar() {
+  const bar = document.getElementById("mAttachBar");
+  if (!bar) return;
+  if (!mPendingAttachments.length) {
+    bar.style.display = "none";
+    bar.innerHTML = "";
+    return;
+  }
+  bar.style.display = "flex";
+  bar.innerHTML = "";
+  mPendingAttachments.forEach((item, idx) => {
+    const att = item.attachment;
+    const chip = document.createElement("div");
+    chip.className = "m-attach-chip";
+    if (att.image_data_url) {
+      const im = document.createElement("img");
+      im.src = att.image_data_url;
+      im.alt = att.filename;
+      chip.appendChild(im);
+    } else {
+      const ico = document.createElement("span");
+      ico.textContent = att.kind === "pdf" ? "📕" : att.kind === "table" ? "📊" : att.kind === "model3d" ? "🧊" : "📄";
+      chip.appendChild(ico);
+    }
+    const label = document.createElement("span");
+    label.textContent = `${att.filename} (${mFmtBytes(att.size_bytes)})`;
+    chip.appendChild(label);
+
+    const bAna = document.createElement("button");
+    bAna.className = "m-btn xs sec";
+    bAna.type = "button";
+    bAna.textContent = "解析";
+    bAna.onclick = () => {
+      const clean = { ...(item.analysis || {}) };
+      delete clean.image_data_url;
+      appendMsg("info", `📎 ファイル解析: ${att.filename}\n${JSON.stringify(clean, null, 2).slice(0, 1500)}`);
+    };
+    chip.appendChild(bAna);
+
+    const bLearn = document.createElement("button");
+    bLearn.className = "m-btn xs ok";
+    bLearn.type = "button";
+    bLearn.textContent = att.learned_doc_id ? "済" : "学習";
+    bLearn.disabled = Boolean(att.learned_doc_id);
+    bLearn.onclick = () => mLearnAttachedItem(idx);
+    chip.appendChild(bLearn);
+
+    const bRm = document.createElement("button");
+    bRm.className = "m-btn xs bad";
+    bRm.type = "button";
+    bRm.textContent = "✕";
+    bRm.onclick = () => { mPendingAttachments.splice(idx, 1); mRenderAttachBar(); };
+    chip.appendChild(bRm);
+    bar.appendChild(chip);
+  });
+}
+
+async function mHandleAttachFiles(fileList) {
+  const files = Array.from(fileList || []);
+  for (const f of files) {
+    try {
+      const b64 = await mFileToBase64(f);
+      const res = await mFetch("/api/files/upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: f.name, content_base64: b64, mime_type: f.type || undefined }),
+      }).then((r) => r.json());
+      if (!res.ok) {
+        showToast(`添付失敗: ${res.error || "error"}`, "bad");
+        continue;
+      }
+      mPendingAttachments.push({ attachment: res.attachment, analysis: res.analysis });
+      showToast(`📎 添付完了: ${f.name}`, "ok");
+    } catch (e) {
+      showToast(`添付エラー: ${e.message || e}`, "bad");
+    }
+  }
+  mRenderAttachBar();
+}
+
+async function mLearnAttachedItem(idx) {
+  const item = mPendingAttachments[idx];
+  if (!item?.attachment?.saved_name) return;
+  const collection = document.getElementById("mRagCol")?.value.trim() || "default";
+  const res = await mFetch("/api/files/learn", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ upload_name: item.attachment.saved_name, collection }),
+  }).then((r) => r.json());
+  if (!res.ok) {
+    showToast(`学習失敗: ${res.error || "error"}`, "bad");
+    return;
+  }
+  item.attachment.learned_doc_id = res.learned.doc_id;
+  mRenderAttachBar();
+  showToast(`🧠 学習完了: ${res.learned.chunk_count} chunks`, "ok");
+  mLoadRag();
+}
+
+async function mLearnRagUploadedFiles(fileList) {
+  const files = Array.from(fileList || []);
+  const collection = document.getElementById("mRagCol")?.value.trim() || "default";
+  for (const f of files) {
+    try {
+      const b64 = await mFileToBase64(f);
+      const res = await mFetch("/api/files/upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: f.name, content_base64: b64, mime_type: f.type || undefined, learn: true, collection }),
+      }).then((r) => r.json());
+      if (!res.ok) {
+        showToast(`学習失敗 (${f.name}): ${res.error || "error"}`, "bad");
+      } else if (res.learned) {
+        showToast(`🧠 学習完了 (${f.name}): ${res.learned.chunk_count} chunks`, "ok");
+      } else {
+        showToast(`📎 解析完了 (${f.name})`, "ok");
+      }
+    } catch (e) {
+      showToast(`エラー (${f.name}): ${e.message || e}`, "bad");
+    }
+  }
+  mLoadRag();
+}
+
 function mSend() {
   const inp = document.getElementById("mPrompt");
   const text = inp.value.trim();
-  if (!text) return;
+  const atts = mPendingAttachments.map((p) => p.attachment);
+  if (!text && !atts.length) return;
   if (!ws || ws.readyState !== 1) {
     appendMsg("err", "WebSocket 再接続中です。数秒後にもう一度お試しください。");
     connectWs();
@@ -1427,13 +1573,16 @@ function mSend() {
   const execSel = document.getElementById("mExecModeSel");
   ws.send(JSON.stringify({
     action: "send",
-    text,
+    text: text || "添付ファイルを解析して要点を報告してください。",
     session_id: activeSessionId,
     client_id: clientId,
     execution_mode: execSel ? execSel.value : undefined,
+    attachments: atts,
   }));
   inp.value = "";
   inp.style.height = "auto";
+  mPendingAttachments = [];
+  mRenderAttachBar();
 }
 
 async function mCancel() {
@@ -1447,6 +1596,48 @@ async function mCancel() {
     }));
   } else {
     await mFetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/cancel`, { method: "POST" }).catch(() => {});
+  }
+}
+
+function mOpenKillModal() {
+  const m = document.getElementById("mKillModal");
+  if (m) m.style.display = "flex";
+}
+
+function mCloseKillModal() {
+  const m = document.getElementById("mKillModal");
+  if (m) m.style.display = "none";
+}
+
+async function mEmergencyCancelAll() {
+  mCloseKillModal();
+  try {
+    const res = await mFetch("/api/system/cancel-all", { method: "POST" }).then((r) => r.json());
+    showToast(`⏹ 全中断完了（${res.cancelled_turns ?? 0} 件）`, "ok");
+  } catch (e) {
+    showToast(`全中断失敗: ${e.message || e}`, "bad");
+  }
+}
+
+async function mTriggerKill(mode) {
+  mCloseKillModal();
+  try {
+    const res = await mFetch("/api/system/shutdown", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    }).then((r) => r.json());
+    if (ws) { try { ws.close(); } catch {} }
+    const ov = document.getElementById("mKilledOverlay");
+    const msg = document.getElementById("mKilledMsg");
+    if (msg) {
+      msg.textContent = mode === "all"
+        ? `Agent と NINE-Core へ停止要求を送信しました（Core送信=${res.core_shutdown_sent ? "OK" : "未接続"}）。`
+        : "NINE-Agent を停止しました。再開するには PC で Start-NINE-All.bat を実行してください。";
+    }
+    if (ov) ov.style.display = "flex";
+  } catch (e) {
+    showToast(`停止失敗: ${e.message || e}`, "bad");
   }
 }
 

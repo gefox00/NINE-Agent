@@ -11,20 +11,25 @@
 
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use chrono::{Local, Utc};
 use futures_util::{SinkExt, StreamExt};
 use nine_agent_core::{AgentRuntime, ReplayResult};
 use nine_memory::rag::normalize_collection;
 use nine_memory::{MemoryCreate, RagDocInput};
 use nine_protocol::{
-    AgentEvent, ApprovalDecision, ApprovalMode, EventEnvelope, ExecutionMode, PendingApprovalInfo,
-    TurnRequest,
+    AgentEvent, ApprovalDecision, ApprovalMode, EventEnvelope, ExecutionMode, FileAttachment,
+    PendingApprovalInfo, TurnRequest,
+};
+use nine_tools::file_intel::{
+    analyze_file_bytes, delete_upload, list_uploads, read_upload_bytes, sanitize_filename,
+    save_upload_bytes, MAX_UPLOAD_BYTES,
 };
 use nine_tools::rag_tools::{
     ingest_local_path, ingest_web_urls, LocalIngestOptions, WebIngestOptions,
@@ -38,7 +43,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Notify};
 use tracing::{debug, warn};
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -97,6 +102,7 @@ pub struct AppState {
     pub web_token: Option<String>,
     pub mobile_default_root: bool,
     pub mobile_info: Option<MobileAccessInfo>,
+    pub shutdown: Arc<Notify>,
 }
 
 impl AppState {
@@ -106,6 +112,7 @@ impl AppState {
             web_token,
             mobile_default_root: false,
             mobile_info: None,
+            shutdown: Arc::new(Notify::new()),
         }
     }
 }
@@ -276,6 +283,8 @@ pub fn build_router_with_state(state: AppState) -> Router {
         .route("/api/mode", post(api_set_mode))
         .route("/api/mode/execution", post(api_set_exec_mode))
         .route("/api/profile", post(api_switch_profile))
+        .route("/api/system/cancel-all", post(api_system_cancel_all))
+        .route("/api/system/shutdown", post(api_system_shutdown))
         .route("/api/undo", post(api_undo))
         .route("/api/compact", post(api_compact))
         .route("/api/clear", post(api_clear))
@@ -284,11 +293,26 @@ pub fn build_router_with_state(state: AppState) -> Router {
         .route("/api/git/diff", get(api_git_diff))
         .route("/api/files", get(api_files))
         .route("/api/file", get(api_read_file))
+        .route(
+            "/api/files/upload",
+            post(api_file_upload).layer(DefaultBodyLimit::max(36 * 1024 * 1024)),
+        )
+        .route("/api/files/uploads", get(api_file_uploads_list))
+        .route("/api/files/uploads/{name}", delete(api_file_upload_delete))
+        .route(
+            "/api/files/analyze",
+            post(api_file_analyze).layer(DefaultBodyLimit::max(36 * 1024 * 1024)),
+        )
+        .route(
+            "/api/files/learn",
+            post(api_file_learn).layer(DefaultBodyLimit::max(36 * 1024 * 1024)),
+        )
         .route("/api/archive/{archive_id}", get(api_archive_get))
         .route("/api/memory", get(api_memory_list).post(api_memory_create))
         .route("/api/memory/{id}", delete(api_memory_delete))
         .route("/api/memory/{id}/pin", post(api_memory_pin))
         .route("/api/rag", get(api_rag_list))
+        .route("/api/rag/export", get(api_rag_export))
         .route("/api/rag/ingest/local", post(api_rag_ingest_local))
         .route("/api/rag/ingest/web", post(api_rag_ingest_web))
         .route("/api/rag/note", post(api_rag_note))
@@ -328,11 +352,14 @@ pub async fn run_web_server_with_token(
         print_mobile_banner(&info);
         state.mobile_info = Some(info);
     }
+    let shutdown = state.shutdown.clone();
     let app = build_router_with_state(state);
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     println!("[NINE-Agent Web IDE] Listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move { shutdown.notified().await })
+        .await?;
     Ok(())
 }
 
@@ -348,16 +375,20 @@ pub async fn run_mobile_server(
     let info = MobileAccessInfo::build(host, port, Some(effective_token.clone()));
     print_mobile_banner(&info);
 
+    let shutdown = Arc::new(Notify::new());
     let state = AppState {
         runtime,
         web_token: Some(effective_token),
         mobile_default_root: true,
         mobile_info: Some(info),
+        shutdown: shutdown.clone(),
     };
     let app = build_router_with_state(state);
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move { shutdown.notified().await })
+        .await?;
     Ok(())
 }
 
@@ -381,17 +412,20 @@ pub async fn run_dual_web_server(
     );
     print_mobile_banner(&info);
 
+    let shutdown = Arc::new(Notify::new());
     let desktop_state = AppState {
         runtime: runtime.clone(),
         web_token,
         mobile_default_root: false,
         mobile_info: Some(info.clone()),
+        shutdown: shutdown.clone(),
     };
     let mobile_state = AppState {
         runtime,
         web_token: Some(effective_mobile_token),
         mobile_default_root: true,
         mobile_info: Some(info),
+        shutdown: shutdown.clone(),
     };
 
     let desktop_addr: SocketAddr = format!("{host}:{port}").parse()?;
@@ -405,14 +439,18 @@ pub async fn run_dual_web_server(
     let desktop_app = build_router_with_state(desktop_state);
     let mobile_app = build_router_with_state(mobile_state);
 
+    let sd_desk = shutdown.clone();
+    let sd_mob = shutdown;
     tokio::try_join!(
         async {
             axum::serve(desktop_listener, desktop_app)
+                .with_graceful_shutdown(async move { sd_desk.notified().await })
                 .await
                 .map_err(anyhow::Error::from)
         },
         async {
             axum::serve(mobile_listener, mobile_app)
+                .with_graceful_shutdown(async move { sd_mob.notified().await })
                 .await
                 .map_err(anyhow::Error::from)
         }
@@ -602,6 +640,8 @@ enum ClientWsAction {
         client_id: Option<String>,
         #[serde(default)]
         execution_mode: Option<String>,
+        #[serde(default)]
+        attachments: Vec<FileAttachment>,
     },
     Cancel {
         #[serde(default)]
@@ -868,6 +908,7 @@ async fn handle_ws(
                     session_id,
                     client_id,
                     execution_mode,
+                    attachments,
                 }) => {
                     let r = rt.clone();
                     tokio::spawn(async move {
@@ -879,6 +920,7 @@ async fn handle_ws(
                         req.client_id = client_id;
                         req.execution_mode =
                             execution_mode.as_deref().and_then(ExecutionMode::parse);
+                        req.attachments = hydrate_attachments(&r.tool_ctx.workspace, attachments);
                         if let Err(e) = r.run_turn_request(req).await {
                             warn!(session_id = %target_sid, error = %e, "WS turn execution returned error");
                         }
@@ -1703,6 +1745,478 @@ async fn api_rag_delete_collection(
     }
 }
 
+#[derive(Deserialize)]
+struct RagExportQuery {
+    #[serde(default)]
+    collection: Option<String>,
+}
+
+async fn api_rag_export(
+    State(state): State<AppState>,
+    Query(q): Query<RagExportQuery>,
+) -> impl IntoResponse {
+    let col = q.collection.as_deref().filter(|s| !s.trim().is_empty());
+    match state.runtime.tool_ctx.store.rag_export_sft_jsonl(col) {
+        Ok(jsonl) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"nine_agent_rag_sft.jsonl\"",
+                ),
+            ],
+            jsonl,
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+fn decode_base64_payload(raw: &str) -> Result<Vec<u8>, (StatusCode, Json<Value>)> {
+    let cleaned = raw
+        .trim()
+        .strip_prefix("data:")
+        .and_then(|s| s.split_once(',').map(|(_, b)| b))
+        .unwrap_or(raw.trim());
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cleaned)
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("Invalid base64 payload: {e}") })),
+            )
+        })?;
+    if bytes.len() > MAX_UPLOAD_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(
+                json!({ "ok": false, "error": format!("File exceeds {MAX_UPLOAD_BYTES} bytes limit") }),
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn hydrate_attachments(
+    workspace: &std::path::Path,
+    items: Vec<FileAttachment>,
+) -> Vec<FileAttachment> {
+    items
+        .into_iter()
+        .take(8)
+        .map(|mut att| {
+            if let Some(saved) = att.saved_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                if att.extracted_text.is_none() || att.image_data_url.is_none() {
+                    if let Ok((display, bytes)) = read_upload_bytes(workspace, saved) {
+                        let rep = analyze_file_bytes(&display, &bytes, Some(&att.mime_type));
+                        att.analysis_summary = Some(rep.summary);
+                        if !rep.text_extracted.is_empty() {
+                            att.extracted_text = Some(rep.text_extracted);
+                        }
+                        if rep.image_data_url.is_some() {
+                            att.image_data_url = rep.image_data_url;
+                        }
+                        att.size_bytes = rep.size_bytes;
+                        att.kind = rep.kind;
+                    }
+                }
+            }
+            att
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct FileUploadBody {
+    filename: String,
+    content_base64: String,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    learn: bool,
+    #[serde(default)]
+    collection: Option<String>,
+    #[serde(default)]
+    pin_memory: bool,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+async fn api_file_upload(
+    State(state): State<AppState>,
+    Json(body): Json<FileUploadBody>,
+) -> impl IntoResponse {
+    let bytes = match decode_base64_payload(&body.content_base64) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let safe_name = sanitize_filename(&body.filename);
+    let stored = match save_upload_bytes(&state.runtime.tool_ctx.workspace, &safe_name, &bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            );
+        }
+    };
+    let mut report = analyze_file_bytes(&safe_name, &bytes, body.mime_type.as_deref());
+    let mut learned = None;
+    let mut learned_doc_id = None;
+    if body.learn && !report.text_extracted.trim().is_empty() {
+        let col = normalize_collection(body.collection.as_deref());
+        match state
+            .runtime
+            .tool_ctx
+            .store
+            .rag_upsert_document(RagDocInput {
+                collection: col,
+                source_type: "local_file".to_string(),
+                source_uri: format!("upload://{stored}"),
+                title: safe_name.clone(),
+                content: report.text_extracted.clone(),
+                tags: body.tags.clone(),
+                chunk_size: None,
+                chunk_overlap: None,
+            }) {
+            Ok(out) => {
+                learned_doc_id = Some(out.doc_id);
+                learned = Some(out);
+            }
+            Err(e) => {
+                warn!(error = %e, "auto-learn failed for uploaded file");
+            }
+        }
+        if body.pin_memory && learned_doc_id.is_some() {
+            let _ = state.runtime.tool_ctx.store.memory_store(MemoryCreate {
+                scope: state
+                    .runtime
+                    .tool_ctx
+                    .workspace
+                    .to_string_lossy()
+                    .to_string(),
+                category: "learned_file".to_string(),
+                title: format!("学習済み: {safe_name}"),
+                content: format!(
+                    "{}\n{}",
+                    report.summary,
+                    report.preview.chars().take(400).collect::<String>()
+                ),
+                tags: body.tags,
+                importance: 6,
+                confidence: 0.9,
+                source: "upload".to_string(),
+                pinned: true,
+                expires_at: None,
+            });
+        }
+    }
+    let att = FileAttachment {
+        id: uuid::Uuid::new_v4().to_string(),
+        filename: report.filename.clone(),
+        mime_type: report.mime_type.clone(),
+        size_bytes: report.size_bytes,
+        kind: report.kind.clone(),
+        saved_name: Some(stored),
+        analysis_summary: Some(report.summary.clone()),
+        extracted_text: None, // Hydrated server-side from saved_name to keep WS payloads lean
+        image_data_url: report.image_data_url.take(),
+        learned_doc_id,
+    };
+    report.text_extracted.clear();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "attachment": att,
+            "analysis": report,
+            "learned": learned,
+        })),
+    )
+}
+
+async fn api_file_uploads_list(State(state): State<AppState>) -> Json<Value> {
+    let files = list_uploads(&state.runtime.tool_ctx.workspace);
+    Json(json!({ "ok": true, "files": files }))
+}
+
+async fn api_file_upload_delete(
+    State(state): State<AppState>,
+    AxPath(name): AxPath<String>,
+) -> impl IntoResponse {
+    match delete_upload(&state.runtime.tool_ctx.workspace, &name) {
+        Ok(deleted) => (StatusCode::OK, Json(json!({ "ok": deleted }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct FileTargetBody {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    upload_name: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    content_base64: Option<String>,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    collection: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    pin_memory: bool,
+}
+
+type HttpJsonErr = (StatusCode, Json<Value>);
+type LoadedTargetBytes = (String, Vec<u8>, String);
+
+fn load_target_bytes(
+    state: &AppState,
+    body: &FileTargetBody,
+) -> Result<LoadedTargetBytes, HttpJsonErr> {
+    if let Some(b64) = body
+        .content_base64
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let bytes = decode_base64_payload(b64)?;
+        let fname = sanitize_filename(body.filename.as_deref().unwrap_or("attachment.bin"));
+        return Ok((fname.clone(), bytes, format!("inline://{fname}")));
+    }
+    if let Some(up) = body.upload_name.as_deref().filter(|s| !s.trim().is_empty()) {
+        let (disp, bytes) =
+            read_upload_bytes(&state.runtime.tool_ctx.workspace, up).map_err(|e| {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": e.to_string() })),
+                )
+            })?;
+        return Ok((disp, bytes, format!("upload://{up}")));
+    }
+    if let Some(rel) = body.path.as_deref().filter(|s| !s.trim().is_empty()) {
+        let abs = state
+            .runtime
+            .tool_ctx
+            .resolve_path(rel, false)
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e.to_string() })),
+                )
+            })?;
+        let bytes = std::fs::read(&abs).map_err(|e| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            )
+        })?;
+        if bytes.len() > MAX_UPLOAD_BYTES {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(
+                    json!({ "ok": false, "error": format!("File exceeds {MAX_UPLOAD_BYTES} bytes limit") }),
+                ),
+            ));
+        }
+        let disp = abs
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| rel.to_string());
+        let uri = abs
+            .strip_prefix(&state.runtime.tool_ctx.workspace)
+            .unwrap_or(&abs)
+            .to_string_lossy()
+            .replace('\\', "/");
+        return Ok((disp, bytes, format!("file://{uri}")));
+    }
+    Err((
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "ok": false, "error": "Provide path, upload_name, or content_base64" })),
+    ))
+}
+
+async fn api_file_analyze(
+    State(state): State<AppState>,
+    Json(body): Json<FileTargetBody>,
+) -> impl IntoResponse {
+    let (fname, bytes, uri) = match load_target_bytes(&state, &body) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let mut rep = analyze_file_bytes(&fname, &bytes, body.mime_type.as_deref());
+    rep.text_extracted.clear();
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "uri": uri, "analysis": rep })),
+    )
+}
+
+async fn api_file_learn(
+    State(state): State<AppState>,
+    Json(body): Json<FileTargetBody>,
+) -> impl IntoResponse {
+    let (fname, bytes, uri) = match load_target_bytes(&state, &body) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let rep = analyze_file_bytes(&fname, &bytes, body.mime_type.as_deref());
+    if rep.text_extracted.trim().is_empty() {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "ok": false,
+                "error": format!("No extractable text found in {} ({})", rep.filename, rep.extraction_status),
+                "analysis_summary": rep.summary,
+                "extraction_note": rep.extraction_note,
+            })),
+        );
+    }
+    let col = normalize_collection(body.collection.as_deref());
+    let title = body
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&rep.filename)
+        .to_string();
+    let outcome = match state
+        .runtime
+        .tool_ctx
+        .store
+        .rag_upsert_document(RagDocInput {
+            collection: col,
+            source_type: "local_file".to_string(),
+            source_uri: uri,
+            title: title.clone(),
+            content: rep.text_extracted,
+            tags: body.tags.clone(),
+            chunk_size: None,
+            chunk_overlap: None,
+        }) {
+        Ok(o) => o,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            );
+        }
+    };
+    let mut pinned_memory_id = None;
+    if body.pin_memory {
+        if let Ok(mem) = state.runtime.tool_ctx.store.memory_store(MemoryCreate {
+            scope: state
+                .runtime
+                .tool_ctx
+                .workspace
+                .to_string_lossy()
+                .to_string(),
+            category: "learned_file".to_string(),
+            title: format!("学習済み: {title}"),
+            content: format!(
+                "{}\n{}",
+                rep.summary,
+                rep.preview.chars().take(400).collect::<String>()
+            ),
+            tags: body.tags,
+            importance: 6,
+            confidence: 0.9,
+            source: "api_file_learn".to_string(),
+            pinned: true,
+            expires_at: None,
+        }) {
+            pinned_memory_id = Some(mem.id);
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "learned": outcome,
+            "analysis_summary": rep.summary,
+            "pinned_memory_id": pinned_memory_id,
+            "stats": state.runtime.tool_ctx.store.rag_stats().ok(),
+        })),
+    )
+}
+
+async fn api_system_cancel_all(State(state): State<AppState>) -> Json<Value> {
+    let cancelled = state.runtime.cancel_all_turns().await;
+    Json(json!({ "ok": true, "cancelled_turns": cancelled }))
+}
+
+#[derive(Deserialize, Default)]
+struct ShutdownBody {
+    /// `"agent_only"` (default) | `"all"` (also calls configured local NINE-Core `/nine/shutdown`)
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+async fn api_system_shutdown(
+    State(state): State<AppState>,
+    body: Option<Json<ShutdownBody>>,
+) -> Json<Value> {
+    let mode = body
+        .and_then(|Json(b)| b.mode)
+        .unwrap_or_else(|| "agent_only".to_string());
+    let stop_core = mode.eq_ignore_ascii_case("all");
+    let cancelled = state.runtime.cancel_all_turns().await;
+
+    let mut core_shutdown_sent = false;
+    if stop_core {
+        let base = state
+            .runtime
+            .config
+            .client
+            .nine_core_base
+            .trim_end_matches('/')
+            .to_string();
+        if !base.is_empty() {
+            let url = format!("{base}/nine/shutdown");
+            if let Ok(cli) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()
+            {
+                if cli
+                    .post(&url)
+                    .json(&json!({ "kill_engine": true }))
+                    .send()
+                    .await
+                    .is_ok()
+                {
+                    core_shutdown_sent = true;
+                }
+            }
+        }
+    }
+
+    let notify = state.shutdown.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        notify.notify_waiters();
+    });
+
+    Json(json!({
+        "ok": true,
+        "status": "shutting_down",
+        "mode": if stop_core { "all" } else { "agent_only" },
+        "cancelled_turns": cancelled,
+        "core_shutdown_sent": core_shutdown_sent,
+    }))
+}
+
 async fn api_sessions(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime;
     Json(json!({
@@ -2070,6 +2584,7 @@ mod tests {
             web_token: Some("secret-token".into()),
             mobile_default_root: true,
             mobile_info: Some(info),
+            shutdown: Arc::new(Notify::new()),
         };
         let app = build_router_with_state(state);
 
@@ -2292,6 +2807,7 @@ mod tests {
             web_token: Some("mob-secret".into()),
             mobile_default_root: true,
             mobile_info: Some(info),
+            shutdown: Arc::new(Notify::new()),
         };
         let app = build_router_with_state(state);
 
@@ -2436,6 +2952,138 @@ mod tests {
         assert!(!revoke_resp.contains("\"write_file\""));
 
         let _ = ws_pc.close(None).await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_file_upload_analyze_learn_and_rag_export_api() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nine_web_upload_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = AgentConfig::for_workspace(tmp.clone());
+        let rt = AgentRuntime::new(cfg).unwrap();
+        let app = build_router(rt);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Malformed base64 -> 400
+        let bad = http_req(
+            addr,
+            "POST",
+            "/api/files/upload",
+            "",
+            r#"{"filename":"x.txt","content_base64":"!!!not-base64!!!"}"#,
+        )
+        .await;
+        assert!(bad.starts_with("HTTP/1.1 400"));
+
+        // Valid Japanese markdown upload with learn=true
+        let b64 = base64::engine::general_purpose::STANDARD
+            .encode("日本語ドキュメント: Q4_G256 は M=1 で有効です。".as_bytes());
+        let payload = serde_json::json!({
+            "filename": "../../spec.md",
+            "content_base64": b64,
+            "learn": true,
+            "collection": "files-test"
+        })
+        .to_string();
+        let up = http_req(addr, "POST", "/api/files/upload", "", &payload).await;
+        assert!(up.starts_with("HTTP/1.1 200 OK"), "unexpected: {up}");
+        assert!(up.contains("\"filename\":\"spec.md\""));
+        assert!(up.contains("\"status\":\"created\""));
+
+        let body_json: Value = serde_json::from_str(up.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let saved_name = body_json["attachment"]["saved_name"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Analyze uploaded file
+        let ana = http_req(
+            addr,
+            "POST",
+            "/api/files/analyze",
+            "",
+            &serde_json::json!({ "upload_name": saved_name }).to_string(),
+        )
+        .await;
+        assert!(ana.starts_with("HTTP/1.1 200 OK"));
+        assert!(ana.contains("spec.md"));
+
+        // List uploads & export SFT JSONL
+        let list_r = http_get(addr, "/api/files/uploads").await;
+        assert!(list_r.starts_with("HTTP/1.1 200 OK") && list_r.contains("spec.md"));
+
+        let exp = http_get(addr, "/api/rag/export?collection=files-test").await;
+        assert!(exp.starts_with("HTTP/1.1 200 OK") && exp.contains("Q4_G256"));
+
+        // Delete uploaded file
+        let del = http_req(
+            addr,
+            "DELETE",
+            &format!("/api/files/uploads/{saved_name}"),
+            "",
+            "",
+        )
+        .await;
+        assert!(del.starts_with("HTTP/1.1 200 OK") && del.contains("\"ok\":true"));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_system_kill_switch_requires_auth_and_triggers_shutdown() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nine_web_kill_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = AgentConfig::for_workspace(tmp.clone());
+        let rt = AgentRuntime::new(cfg).unwrap();
+        let state = AppState::new(rt, Some("kill-tok".to_string()));
+        let shutdown = state.shutdown.clone();
+        let app = build_router_with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let unauth = http_req(addr, "POST", "/api/system/shutdown", "", "{}").await;
+        assert!(unauth.starts_with("HTTP/1.1 401"));
+
+        let cancel_r = http_req(
+            addr,
+            "POST",
+            "/api/system/cancel-all",
+            "Authorization: Bearer kill-tok\r\n",
+            "{}",
+        )
+        .await;
+        assert!(cancel_r.starts_with("HTTP/1.1 200 OK") && cancel_r.contains("\"ok\":true"));
+
+        let ok = http_req(
+            addr,
+            "POST",
+            "/api/system/shutdown",
+            "Authorization: Bearer kill-tok\r\n",
+            r#"{"mode":"agent_only"}"#,
+        )
+        .await;
+        assert!(ok.starts_with("HTTP/1.1 200 OK") && ok.contains("\"shutting_down\""));
+
+        tokio::time::timeout(Duration::from_secs(2), shutdown.notified())
+            .await
+            .expect("shutdown notify should fire");
+
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }

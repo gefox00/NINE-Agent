@@ -4,10 +4,10 @@ This document records backend capabilities that do **not** yet exist in `NINE-Co
 
 ---
 
-## R1. Model-Preserving Profile Switch Endpoint (`POST /nine/profile` or Optional `keep_model`)
+## R1. Model-Preserving Profile Switch Endpoint (`POST /nine/load`) — **Partially Resolved in NINE-Core v1.1**
 
-- **Current Gap**: `POST /nine/load` reverts to `DEFAULT_MODEL` whenever the `model` field is omitted. NINE-Agent v0.2.0 works around this by querying `GET /nine/status` for `model_path` first and forwarding it explicitly.
-- **Requested Enhancement**: Allow `POST /nine/load` with `{ "profile": "CODING" }` (or a dedicated `POST /nine/profile`) to preserve the currently loaded model path atomically on the server side, and return an async job ID / progress SSE stream so clients do not wait synchronously up to 240s.
+- **Status Update (2026-12-22)**: Verified against `NINE-Core/src/server/nine_server.py` (v1.1). `POST /nine/load` now preserves the currently loaded model when only `profile` is supplied (using `DEFAULT_MODEL` only on cold start), validates inputs before stopping the active engine (4xx with zero stop), performs no-op return (`restarted: false`) for identical effective configs, runs asynchronously via `load_async` with exclusive job reservation, and rolls back on failure.
+- **Remaining Client Work**: NINE-Agent still explicitly forwards `model_path` for compatibility with pre-v1.1 servers; a progress SSE stream for load phases remains optional future polish.
 
 ## R2. Server-Side In-Flight Generation Cancellation (`POST /nine/cancel` or Slot Abort)
 

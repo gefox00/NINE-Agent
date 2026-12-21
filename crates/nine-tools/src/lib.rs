@@ -11,6 +11,7 @@
 
 pub mod blender_tools;
 pub mod browser_tools;
+pub mod file_intel;
 pub mod fs_tools;
 pub mod git_tools;
 pub mod mcp_client;
@@ -206,7 +207,7 @@ pub fn default_category_for_tool(name: &str) -> ToolCategory {
     match name {
         "tool_search" | "tool_enable_category" | "context_retrieve" => ToolCategory::Core,
         "read_file" | "write_file" | "edit_file" | "apply_patch" | "list_dir" | "find_files"
-        | "grep_search" => ToolCategory::Filesystem,
+        | "grep_search" | "analyze_file" => ToolCategory::Filesystem,
         "git_status" | "git_diff" | "git_log" => ToolCategory::Git,
         "run_command" => ToolCategory::Shell,
         "pc_screenshot" | "pc_list_windows" | "pc_focus_window" | "pc_mouse" | "pc_keyboard"
@@ -216,7 +217,7 @@ pub fn default_category_for_tool(name: &str) -> ToolCategory {
             ToolCategory::Browser
         }
         "web_fetch" | "web_search" | "rag_ingest_local" | "rag_ingest_web" | "rag_research"
-        | "rag_search" | "rag_manage" => ToolCategory::Research,
+        | "rag_search" | "rag_manage" | "learn_file" => ToolCategory::Research,
         "memory_store" | "memory_search" | "memory_list" | "memory_delete" => ToolCategory::Memory,
         "nine_core_status" | "nine_core_switch_profile" => ToolCategory::NineCore,
         "mcp_list_tools" | "mcp_call_tool" => ToolCategory::Mcp,
@@ -240,7 +241,7 @@ pub fn default_side_effect_for_tool(name: &str) -> SideEffectClass {
         | "blender_export"
         | "blender_scene_reset" => SideEffectClass::WorkspaceFile,
         "memory_store" | "memory_delete" | "rag_ingest_local" | "rag_ingest_web"
-        | "rag_research" | "rag_manage" => SideEffectClass::MemoryWrite,
+        | "rag_research" | "rag_manage" | "learn_file" => SideEffectClass::MemoryWrite,
         "run_command" | "blender_execute" | "blender_render" => SideEffectClass::ProcessExec,
         "pc_focus_window" | "pc_mouse" | "pc_keyboard" | "pc_clipboard" => {
             SideEffectClass::DesktopInput
@@ -464,6 +465,7 @@ impl ToolRegistry {
         reg.register(Arc::new(fs_tools::ListDirTool));
         reg.register(Arc::new(fs_tools::FindFilesTool));
         reg.register(Arc::new(fs_tools::GrepSearchTool));
+        reg.register(Arc::new(file_intel::AnalyzeFileTool));
         // Git tools
         reg.register(Arc::new(git_tools::GitStatusTool));
         reg.register(Arc::new(git_tools::GitDiffTool));
@@ -495,6 +497,7 @@ impl ToolRegistry {
         reg.register(Arc::new(rag_tools::RagResearchTool));
         reg.register(Arc::new(rag_tools::RagSearchTool));
         reg.register(Arc::new(rag_tools::RagManageTool));
+        reg.register(Arc::new(file_intel::LearnFileTool));
         // Memory tools
         reg.register(Arc::new(memory_tools::MemoryStoreTool));
         reg.register(Arc::new(memory_tools::MemorySearchTool));
@@ -945,7 +948,7 @@ mod tests {
     async fn test_fs_patch_undo_and_workspace_boundary() {
         let (root, ctx) = make_test_ctx();
         let reg = ToolRegistry::with_default_tools();
-        assert_eq!(reg.names().len(), 51);
+        assert_eq!(reg.names().len(), 53);
 
         let out = reg
             .get("write_file")
@@ -1091,7 +1094,7 @@ mod tests {
         assert!(greet_cats.is_empty());
         assert_eq!(reg.definitions_for_categories(&greet_cats).len(), 0);
 
-        // Coding prompt selects Filesystem + Shell + Core (much smaller than all 38!)
+        // Coding prompt selects Filesystem + Shell + Core (much smaller than all 53!)
         let code_cats = ToolRegistry::select_categories(
             ExecutionMode::Auto,
             "Cargo.toml を読んで cargo test を実行して",
@@ -1620,6 +1623,116 @@ mod tests {
             .await
             .unwrap();
         assert!(stats_out.ok && stats_out.content.contains("\"document_count\": 4"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_file_intel_analyze_learn_and_upload_safety() {
+        let (root, ctx) = make_test_ctx();
+        let reg = ToolRegistry::with_default_tools();
+        assert_eq!(reg.definitions().len(), 53);
+
+        // 1. Filename sanitization blocks traversal
+        assert_eq!(
+            file_intel::sanitize_filename("../../evil/secret.txt"),
+            "secret.txt"
+        );
+
+        // 2. Code / CSV / JSON / Image / Binary STL / GGUF analysis
+        let py = file_intel::analyze_file_bytes(
+            "demo.py",
+            b"class Core:\n    pass\n\ndef infer():\n    return 1\n",
+            None,
+        );
+        assert_eq!(py.kind, "code");
+        assert!(py.outline.iter().any(|s| s.contains("class Core")));
+
+        let csv_r = file_intel::analyze_file_bytes(
+            "scores.csv",
+            b"name,tps,ok\nGlimmer,68.5,true\nQwen,95.2,true\n",
+            None,
+        );
+        assert_eq!(csv_r.kind, "table");
+        assert_eq!(csv_r.stats["table"]["rows"], 2);
+        assert_eq!(csv_r.stats["table"]["schema"][1]["type"], "float");
+
+        let mut png = vec![0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&32u32.to_be_bytes());
+        png.extend_from_slice(&24u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let img = file_intel::analyze_file_bytes("pic.png", &png, Some("image/png"));
+        assert_eq!(img.kind, "image");
+        assert_eq!(img.stats["width"], 32);
+        assert_eq!(img.stats["height"], 24);
+        assert!(img
+            .image_data_url
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("data:image/png;base64,"));
+
+        // 3. FlateDecode PDF extraction & scanned-PDF detection
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, b"BT /F1 12 Tf (Hello Rust PDF) Tj ET").unwrap();
+        let comp = enc.finish().unwrap();
+        let mut pdf = format!(
+            "%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Length {} /Filter /FlateDecode >>\nstream\n",
+            comp.len()
+        )
+        .into_bytes();
+        pdf.extend_from_slice(&comp);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+        let pdf_rep = file_intel::analyze_file_bytes("spec.pdf", &pdf, None);
+        assert_eq!(pdf_rep.extraction_status, "ok");
+        assert!(pdf_rep.text_extracted.contains("Hello Rust PDF"));
+
+        let scanned = file_intel::analyze_file_bytes(
+            "scan.pdf",
+            b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n%%EOF",
+            None,
+        );
+        assert_eq!(scanned.extraction_status, "scanned_or_encoded");
+
+        // 4. Upload save + analyze_file + learn_file (RAG + pinned memory) + delete
+        let stored = file_intel::save_upload_bytes(
+            &root,
+            "../../guide.md",
+            "## 設計メモ\n非対称テンソル分割は 65:35 を基準とします。".as_bytes(),
+        )
+        .unwrap();
+        assert!(stored.ends_with("_guide.md"));
+
+        let ana_out = reg
+            .get("analyze_file")
+            .unwrap()
+            .execute(json!({ "upload_name": stored }), &ctx)
+            .await
+            .unwrap();
+        assert!(ana_out.ok && ana_out.content.contains("guide.md"));
+
+        let lrn_out = reg
+            .get("learn_file")
+            .unwrap()
+            .execute(
+                json!({
+                    "upload_name": stored,
+                    "collection": "uploads-col",
+                    "pin_memory": true
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(lrn_out.ok && lrn_out.content.contains("\"status\": \"created\""));
+        assert!(!ctx
+            .store
+            .rag_search("非対称テンソル", Some("uploads-col"), None, 5)
+            .unwrap()
+            .is_empty());
+        assert!(ctx.store.memory_count().unwrap() >= 1);
+        assert!(file_intel::delete_upload(&root, &stored).unwrap());
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -68,6 +68,33 @@
     </div>
   </div>
 
+  <!-- Kill Switch Bottom Sheet -->
+  <div id="mKillModal" class="m-sheet-backdrop" style="display:none;" onclick="if(event.target===this)mCloseKillModal()">
+    <div class="m-sheet" role="dialog" aria-modal="true">
+      <div class="m-sheet-handle" onclick="mCloseKillModal()"></div>
+      <div class="m-sheet-hdr">
+        <div class="m-sheet-title-wrap">
+          <span class="m-sheet-pulse">⏻</span>
+          <div>
+            <div class="m-sheet-title">キルスイッチ（緊急停止）</div>
+            <div class="m-sheet-sub">実行中の全操作やサーバーを停止します</div>
+          </div>
+        </div>
+        <button class="m-btn xs sec" type="button" onclick="mCloseKillModal()">閉じる</button>
+      </div>
+      <div class="m-sheet-body" style="display:grid;gap:10px;">
+        <button class="m-btn lg warn-btn" type="button" onclick="mEmergencyCancelAll()">⏹ 全ターンを即中断（サーバー維持）</button>
+        <button class="m-btn lg bad" type="button" onclick="mTriggerKill('agent_only')">⏻ NINE-Agent のみ停止</button>
+        <button class="m-btn lg kill" type="button" onclick="mTriggerKill('all')">🛑 Core + Agent 全停止（VRAM解放）</button>
+      </div>
+    </div>
+  </div>
+  <div id="mKilledOverlay" class="m-gate" style="display:none;">
+    <div class="m-login-card">
+      <h1 style="color:#fecdd3;">🛑 停止しました</h1>
+      <p id="mKilledMsg" class="m-muted">再開するには PC 側で Start-NINE-All.bat を実行してください。</p>
+    </div>
+  </div>
   <!-- Floating Toast Feedback -->
   <div id="mToast" class="m-toast" aria-live="polite"></div>
 
@@ -85,6 +112,7 @@
         <button id="mApprHdrBtn" class="m-appr-pill" type="button" onclick="mHeaderApprovalTap()" title="承認待ち / 承認ポリシー">
           🛡 <span id="mApprHdrText">0</span>
         </button>
+        <button class="m-kill-hdr-btn" type="button" onclick="mOpenKillModal()" title="キルスイッチ（緊急停止）">⏻</button>
         <span id="mCorePill" class="m-pill">確認中</span>
         <span id="mWsDot" class="m-dot off" title="WebSocket 接続状態"></span>
       </div>
@@ -134,7 +162,10 @@
         </div>
 
         <!-- Composer -->
+        <div id="mAttachBar" class="m-attach-bar" style="display:none;"></div>
         <div class="m-composer">
+          <input id="mAttachInput" type="file" multiple style="display:none;" onchange="mHandleAttachFiles(this.files); this.value='';" />
+          <button class="m-icon-btn" type="button" onclick="document.getElementById('mAttachInput').click()" title="ファイル添付">📎</button>
           <button id="mMicBtn" class="m-icon-btn" type="button" onclick="toggleVoice()" title="音声入力">🎙</button>
           <textarea id="mPrompt" rows="1" placeholder="エージェントに指示を入力..."></textarea>
           <button id="mCancelBtn" class="m-btn bad" type="button" onclick="mCancel()" style="display:none;height:42px;">⏹</button>
@@ -401,6 +432,11 @@
                   <input id="mRagWebUrl" type="url" placeholder="Web URL (https://...)" style="flex:1;" />
                   <button class="m-btn sm primary" type="button" onclick="mIngestRagWeb()">🌐 取込</button>
                 </div>
+                <div class="m-row">
+                  <input id="mRagFileInput" type="file" multiple style="display:none;" onchange="mLearnRagUploadedFiles(this.files); this.value='';" />
+                  <button class="m-btn sm ok" type="button" onclick="document.getElementById('mRagFileInput').click()" style="flex:1;">📄 ファイル学習</button>
+                  <a class="m-btn sm sec" href="/api/rag/export" style="text-decoration:none;">📤 JSONL</a>
+                </div>
               </div>
             </details>
             <div id="mRagList" class="m-list"></div>
@@ -416,6 +452,20 @@
               </div>
             </div>
             <div id="mSessList" class="m-list"></div>
+          </div>
+
+          <!-- Kill Switch Card -->
+          <div class="m-card" style="border-color:rgba(248,113,113,.45);">
+            <div class="m-card-head">
+              <span style="color:#fecdd3;">⏻ キルスイッチ（緊急停止・終了）</span>
+            </div>
+            <div class="m-stack" style="gap:8px;">
+              <button class="m-btn warn-btn" type="button" onclick="mEmergencyCancelAll()">⏹ 実行中ターンをすべて即中断</button>
+              <div class="m-grid-2">
+                <button class="m-btn bad" type="button" onclick="mTriggerKill('agent_only')">⏻ Agent 停止</button>
+                <button class="m-btn kill" type="button" onclick="mOpenKillModal()">🛑 全停止...</button>
+              </div>
+            </div>
           </div>
 
           <!-- Mobile Access Info / QR / Logout -->

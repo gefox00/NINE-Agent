@@ -237,7 +237,23 @@ impl LlmClient {
             .map(|m| {
                 let mut obj = serde_json::Map::new();
                 obj.insert("role".into(), json!(m.role));
-                if let Some(c) = &m.content {
+                if let Some(imgs) = &m.image_urls {
+                    if !imgs.is_empty() {
+                        let mut parts = vec![json!({
+                            "type": "text",
+                            "text": m.content.as_deref().unwrap_or("")
+                        })];
+                        for url in imgs {
+                            parts.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": url }
+                            }));
+                        }
+                        obj.insert("content".into(), Value::Array(parts));
+                    } else {
+                        obj.insert("content".into(), json!(m.content.as_deref().unwrap_or("")));
+                    }
+                } else if let Some(c) = &m.content {
                     obj.insert("content".into(), json!(c));
                 } else {
                     obj.insert("content".into(), json!(""));

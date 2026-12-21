@@ -2,6 +2,40 @@
 
 All notable changes to Project NINE-Agent are documented in this file.
 
+## [Unreleased] — `feat/v0.3.0-integration`
+
+### Added
+- **Cross-Device Smartphone Approval UI & HTTP API (`8157eab`)**:
+  - Added `GET /api/approvals`, `POST /api/approvals/{request_id}`, `DELETE /api/approvals/always/{tool_name}`, and `interactive_approvals` toggle in `nine-web` / `nine-agent-core`.
+  - Rebuilt Smartphone PWA approval flow with bottom-sheet prompt, global alert strip, dedicated `🛡 承認` tab, and Desktop sync (including Blender `bpy` script preview).
+- **Offline Zero-Dependency GFM Markdown Renderer (`5e95c00`)**:
+  - Added XSS-safe `crates/nine-web/assets/markdown.js` supporting streaming unclosed fences, GFM tables, diff coloring, Japanese bold/punctuation preservation, and 1-click Copy with non-HTTPS LAN fallback.
+  - Whitelisted `/markdown.js` in `auth_middleware` and integrated across Desktop & Mobile UIs.
+- **Collapsible Tool Execution Logs (`5e95c00`)**:
+  - Unified Desktop & Mobile tool cards into `<details>` collapsible cards with 1-line arg preview, chevron animation, auto-collapse on success / auto-open on error or artifact, paired history cards, and bulk expand/collapse controls.
+- **Clean-Room Rust Blender 3D Maker Tools (`5e95c00`)**:
+  - Added 7 `ToolCategory::Maker` tools in `crates/nine-tools/src/blender_tools.rs` (`blender_info`, `blender_execute`, `blender_validate_geometry`, `blender_repair_geometry`, `blender_render`, `blender_export`, `blender_scene_reset`) driving a separately installed Blender CLI executable via `blender -b` (zero GPL-3.0 code copied; see `THIRD_PARTY_NOTICES.md`).
+  - Upgraded `/api/artifacts/{filename}` with multi-format MIME types (`.png`, `.jpg`, `.webp`, `.mp4`, `.glb`, `.gltf`, `.stl`, `.ply`, `.obj`, `.blend`) and `?download=1`, plus inline `<video>` and download previews.
+- **Local-First SQLite v3 Hybrid RAG (`5e95c00`)**:
+  - Added `crates/nine-memory/src/rag.rs` and migrated SQLite schema `v2 -> v3` (with automatic `.bak_v2_*` backup) adding `rag_documents`, `rag_chunks`, and `rag_chunks_fts` with structure-aware chunking, content-hash dedup, and 256-dim L2-normalized CJK bigram/trigram + ASCII hybrid vector + FTS5 BM25 retrieval.
+  - Added 6 `ToolCategory::Research` tools in `crates/nine-tools/src/rag_tools.rs` (`web_search`, `rag_ingest_local`, `rag_ingest_web`, `rag_research`, `rag_search`, `rag_manage`; total tools: 51).
+  - Wired budget-capped automatic RAG context injection (`max 1,000` tokens, `min_score = 0.25`), `/rag [status|search|clear]` slash command, `/api/rag*` REST endpoints, and PC/Mobile `📚 RAG ナレッジベース` UI panels.
+
+### Changed / Cleaned
+- Removed redundant `.clone()` calls and dead JS `resumeSession` helper (`8157eab`).
+- Cleaned up `clippy::manual_let_else` in `crates/nine-tools/src/rag_tools.rs`, stale tool-count comment in `crates/nine-tools/src/lib.rs`, and aligned `scripts/check.ps1` with `cargo fmt --all -- --check`.
+- Synchronized `README.md`, `AGENTS.md`, `CHANGELOG.md`, and `docs/*.md` with the current implementation.
+- **File Attachment, Analysis & Knowledge Learning (`file_intel.rs`, Web/Mobile UI, Multimodal `image_urls`)**:
+  - Added `FileAttachment` on `TurnRequest` and optional `image_urls` on `ChatMessage` (OpenAI multimodal `image_url` content array serialization in `nine-core-client`).
+  - Added `crates/nine-tools/src/file_intel.rs` supporting code/text/Markdown/CSV/TSV/JSON/HTML, Office OOXML (`.docx`/`.xlsx`/`.pptx` via pure-Rust ZIP + `flate2`), PDF (pure-Rust `FlateDecode` + scanned detection), image dimensions + Vision data URL, and 3D/GGUF header parsing, plus `analyze_file` & `learn_file` tools (total tools: **53**).
+  - Upgraded `rag_ingest_local` to parse `.pdf`/`.docx`/`.xlsx`/`.pptx` and added `rag_export_sft_jsonl` (`GET /api/rag/export`).
+  - Added `/api/files/{upload,uploads,uploads/{name},analyze,learn}` (36 MiB JSON cap on upload/analyze/learn), WS `attachments` hydration from `.nine-agent/uploads/`, and Desktop/Mobile `📎` attach, D&D, `Ctrl+V` paste, chip bar (`解析`/`学習`/`✕`), and `📄 ファイル学習` / `📤 JSONL` controls.
+- **Kill Switch & Fluid Stretch Responsive UIs**:
+  - Added `AgentRuntime::cancel_all_turns()`, auth-protected `POST /api/system/cancel-all` and `POST /api/system/shutdown` (`agent_only` | `all`), and `Notify` + `with_graceful_shutdown` across single/mobile/dual Axum servers.
+  - Added Desktop header `⏻ 停止` confirmation modal and Mobile header `⏻` button + Control-tab kill card + bottom-sheet modal with post-shutdown overlay.
+  - Converted Desktop IDE (`styles.css`) and Mobile PWA (`mobile.css`) to fluid `clamp(...)` / `100dvh` responsive layouts with drawer/multi-column breakpoints.
+  - Verified **39/39** workspace tests, `clippy -D warnings` (0 warnings), and release rebuild (`target/release/nine-agent.exe`).
+
 ## [0.2.0] - 2026-12-21 — Reliability Release
 
 ### Added

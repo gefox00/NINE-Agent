@@ -90,3 +90,19 @@ This file records phase-by-phase execution, modified files, test results, and re
   - Live `.\target\release\nine-agent.exe doctor`: **OK** (existing workspace SQLite migrated cleanly to `schema=v2` with `backups=1`, 38 tools, live NINE-Core `max_ctx=131072`, 0 recent errors)
   - Reproducible B01–B10 benchmarks: **21/21 PASS** (13 Mock + 8 Live NINE-Core)
 - **Git**: Local modifications only — **no `git push` or release publication performed** per safety rules.
+
+---
+
+## Post-v0.2.0 Integration (`feat/v0.3.0-integration`) [DONE]
+
+- **`8157eab` — Cross-Device Smartphone Approval UI & Cleanup**: Added `GET /api/approvals`, `POST /api/approvals/{request_id}`, `DELETE /api/approvals/always/{tool_name}`, `interactive_approvals` toggle, rebuilt Smartphone bottom-sheet / global alert strip / `🛡 承認` tab, removed 35 redundant `.clone()` calls and dead JS `resumeSession`.
+- **`5e95c00` — Markdown, Collapsible Tool Logs, Blender 3D Maker & SQLite Hybrid RAG**:
+  - Offline XSS-safe GFM renderer (`crates/nine-web/assets/markdown.js`) + `<details>` collapsible tool logs across Desktop & Mobile.
+  - 7 MIT clean-room Blender 3D Maker tools (`crates/nine-tools/src/blender_tools.rs`) + multi-format `/api/artifacts/{filename}` (`?download=1`, inline `<video>`).
+  - SQLite v3 Hybrid RAG (`crates/nine-memory/src/rag.rs`, `crates/nine-tools/src/rag_tools.rs`, 6 `Research` tools -> **51 tools total**), `/rag` slash command, `/api/rag*` REST endpoints, PC/Mobile RAG panels, and budget-capped automatic context injection.
+  - Verified: `cargo fmt --all -- --check`, strict `clippy -D warnings`, `cargo test --workspace` (**36/36 PASS**), `cargo build --workspace --release`, and Node.js Markdown/XSS checks.
+- **Source Cleanup & Doc Optimization (2026-12-22)**: Fixed `clippy::manual_let_else` in `rag_tools.rs`, updated stale tool-count comment in `nine-tools/src/lib.rs`, aligned `scripts/check.ps1` with `cargo fmt --all -- --check`, and synchronized `README.md`, `AGENTS.md`, `CHANGELOG.md`, and `docs/*.md`.
+- **File Attachment/Analysis/Learning, Kill Switch & Fluid Stretch UI (2026-12-22)**:
+  - Added `FileAttachment` / `ChatMessage.image_urls` multimodal support, `crates/nine-tools/src/file_intel.rs` (`analyze_file` / `learn_file` -> **53 tools**), OOXML/PDF support in `rag_ingest_local`, `GET /api/rag/export` SFT JSONL export, and `/api/files/*`.
+  - Added `cancel_all_turns()`, auth-protected `/api/system/{cancel-all,shutdown}`, `with_graceful_shutdown`, Desktop & Mobile Kill Switch modals, and fluid `clamp(...)` / `100dvh` responsive layouts.
+  - Verified: `cargo fmt --all -- --check`, strict `clippy -D warnings` (**0 warnings**), `cargo test --workspace` (**39/39 PASS**), and release build (`target/release/nine-agent.exe`).

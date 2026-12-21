@@ -665,39 +665,52 @@ pub fn ingest_local_path(
         if cancel.is_cancelled() {
             return Err(anyhow!("Local RAG ingestion cancelled"));
         }
-        let meta = match std::fs::metadata(&path) {
-            Ok(m) => m,
-            Err(_) => {
-                skipped += 1;
-                continue;
-            }
+        let Ok(meta) = std::fs::metadata(&path) else {
+            skipped += 1;
+            continue;
         };
         if meta.len() == 0 || meta.len() as usize > max_bytes {
             skipped += 1;
             continue;
         }
-        let bytes = match std::fs::read(&path) {
-            Ok(b) if is_probably_text(&b) => b,
-            _ => {
-                skipped += 1;
-                continue;
-            }
-        };
-        let raw_text = String::from_utf8_lossy(&bytes).into_owned();
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
-        let (title, body) = if ext == "html" || ext == "htm" {
-            let ex = extract_structured_html(&raw_text, &path.to_string_lossy(), 80_000);
-            (ex.title, ex.text)
+        let fname = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        let (title, body) = if matches!(
+            ext.as_str(),
+            ".pdf" | ".docx" | ".xlsx" | ".pptx" | "pdf" | "docx" | "xlsx" | "pptx"
+        ) {
+            let Ok(bytes) = std::fs::read(&path) else {
+                skipped += 1;
+                continue;
+            };
+            let rep = crate::file_intel::analyze_file_bytes(&fname, &bytes, None);
+            if rep.text_extracted.trim().is_empty() {
+                skipped += 1;
+                continue;
+            }
+            (fname, rep.text_extracted)
         } else {
-            let fname = path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| path.to_string_lossy().to_string());
-            (fname, raw_text)
+            let bytes = match std::fs::read(&path) {
+                Ok(b) if is_probably_text(&b) => b,
+                _ => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            let raw_text = String::from_utf8_lossy(&bytes).into_owned();
+            if ext == "html" || ext == "htm" {
+                let ex = extract_structured_html(&raw_text, &path.to_string_lossy(), 80_000);
+                (ex.title, ex.text)
+            } else {
+                (fname, raw_text)
+            }
         };
         if body.trim().is_empty() {
             skipped += 1;

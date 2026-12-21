@@ -6,9 +6,9 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;" + $env:PATH
 
 Push-Location $Root
 try {
-    Write-Host "[NINE-Agent] cargo fmt --check ..."
-    cargo fmt --check
-    if ($LASTEXITCODE -ne 0) { throw "cargo fmt --check failed" }
+    Write-Host "[NINE-Agent] cargo fmt --all -- --check ..."
+    cargo fmt --all -- --check
+    if ($LASTEXITCODE -ne 0) { throw "cargo fmt --all -- --check failed" }
 
     Write-Host "[NINE-Agent] cargo clippy --workspace --all-targets -- -D warnings ..."
     cargo clippy --workspace --all-targets -- -D warnings

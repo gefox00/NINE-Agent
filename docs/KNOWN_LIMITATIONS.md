@@ -1,4 +1,4 @@
-# Known Limitations (v0.2.0)
+# Known Limitations (v0.2.0 / `feat/v0.3.0-integration`)
 
 This document intentionally lists verified limitations and trade-offs rather than hiding them.
 
@@ -22,8 +22,12 @@ This document intentionally lists verified limitations and trade-offs rather tha
 6. **EventHub Replay Window Bounds**:
    - `EventHub` buffers the most recent 2,048 sequenced events in RAM. If a disconnected client falls more than 2,048 events behind, `nine-web` sends `AgentEvent::ResyncRequired`, prompting the Web/Mobile UI to reload the full authoritative snapshot from `GET /api/sessions/{id}`.
 
-7. **No Vector / Embedding Memory Search**:
-   - Persistent memory retrieval uses scoped SQLite FTS5 BM25 + Japanese-safe `LIKE` fallback + token-budgeted pinned injection. Semantic vector embeddings are intentionally deferred until an on-device embedding backend (e.g., Intel NPU / OpenVINO in NINE-Core) provides measurable recall gains without CPU/VRAM contention.
+7. **No Neural Embedding Backend (Local Hybrid RAG Available)**:
+   - Persistent `memories` retrieval uses scoped SQLite FTS5 BM25 + Japanese-safe `LIKE` fallback + token-budgeted pinned injection.
+   - Document collections (`rag_documents` / `rag_chunks`) add a zero-dependency 256-dim L2-normalized local hash-projected CJK bigram/trigram + ASCII vector combined with FTS5 BM25. Neural semantic embeddings remain deferred until an on-device embedding backend (e.g., Intel NPU / OpenVINO in NINE-Core) provides measurable recall gains without CPU/VRAM contention.
 
 8. **Dynamic Tool Classification Heuristic**:
-   - `ExecutionMode::Auto` uses a fast zero-LLM-cost Japanese/English keyword & length classifier to avoid adding extra LLM latency on small turns. Unusual prompts that do not mention tool domains can either call `tool_search` + `tool_enable_category` mid-turn or switch to an explicit mode (`coding`, `desktop`, `maker`, `all_tools`).
+   - `ExecutionMode::Auto` uses a fast zero-LLM-cost Japanese/English keyword & length classifier to avoid adding extra LLM latency on small turns. Unusual prompts that do not mention tool domains can either call `tool_search` + `tool_enable_category` mid-turn or switch to an explicit mode (`coding`, `research`, `desktop`, `maker`, `all_tools`).
+
+9. **External Blender CLI Prerequisite for 3D Maker Tools**:
+   - `blender_*` tools execute the user's separately installed Blender binary in headless mode (`blender -b`). They require a local Blender installation and intentionally bundle zero GPL-3.0 Blender code.

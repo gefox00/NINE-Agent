@@ -228,6 +228,29 @@ impl TurnState {
     }
 }
 
+/// Metadata for a user-attached file sent alongside a turn (backward-compatible optional list).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileAttachment {
+    pub id: String,
+    pub filename: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub size_bytes: usize,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_data_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learned_doc_id: Option<i64>,
+}
+
 /// Explicit, self-contained turn execution request eliminating global active-session coupling.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnRequest {
@@ -242,6 +265,8 @@ pub struct TurnRequest {
     pub execution_mode: Option<ExecutionMode>,
     #[serde(default)]
     pub max_steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<FileAttachment>,
 }
 
 impl TurnRequest {
@@ -254,6 +279,7 @@ impl TurnRequest {
             workspace_id: None,
             execution_mode: None,
             max_steps: None,
+            attachments: Vec::new(),
         }
     }
 }
@@ -380,6 +406,9 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Optional multimodal image data URLs (`data:image/...;base64,...`) for Vision backends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_urls: Option<Vec<String>>,
 }
 
 impl ChatMessage {
@@ -391,6 +420,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            image_urls: None,
         }
     }
 
@@ -402,6 +432,23 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            image_urls: None,
+        }
+    }
+
+    pub fn user_with_images(text: impl Into<String>, image_urls: Vec<String>) -> Self {
+        Self {
+            role: Role::User,
+            content: Some(text.into()),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            image_urls: if image_urls.is_empty() {
+                None
+            } else {
+                Some(image_urls)
+            },
         }
     }
 
@@ -417,6 +464,7 @@ impl ChatMessage {
             tool_calls,
             tool_call_id: None,
             name: None,
+            image_urls: None,
         }
     }
 
@@ -432,6 +480,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
             name: Some(name.into()),
+            image_urls: None,
         }
     }
 }

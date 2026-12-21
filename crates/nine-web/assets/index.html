@@ -65,6 +65,7 @@
         <button class="btn sm sec" onclick="switchNineProfile()">エンジン切替</button>
         <button class="btn sm sec" onclick="doUndo()">↩ Undo</button>
         <button class="btn sm sec" onclick="doCompact()">🗜 圧縮</button>
+        <button class="btn sm kill" type="button" onclick="openKillModal()" title="緊急停止・サーバー停止（キルスイッチ）">⏻ 停止</button>
       </div>
     </header>
 
@@ -135,8 +136,11 @@
         <button class="btn xs sec" onclick="sendQuick('rag_manage の stats で現在の RAG 蓄積状況を確認して')">📚 RAG確認</button>
         <button class="btn xs sec" onclick="sendQuick('nine_core_status で現在のGPU・推論エンジン状態を確認して')">⚡ GPU状態</button>
       </div>
+      <div id="attachBar" class="attach-bar" style="display:none;"></div>
       <div class="composer">
-        <textarea id="promptInput" placeholder="指示を入力（Enter で送信、Shift+Enter で改行、/help でスラッシュコマンド）..." rows="2"></textarea>
+        <input id="attachInput" type="file" multiple style="display:none;" onchange="handleAttachFiles(this.files); this.value='';" />
+        <button class="btn sm sec" type="button" onclick="document.getElementById('attachInput').click()" title="ファイルを添付（コード/文書/PDF/Office/画像/3D）">📎</button>
+        <textarea id="promptInput" placeholder="指示を入力（Enter で送信、Shift+Enter で改行、D&D / 画像貼付可、/help でコマンド）..." rows="2"></textarea>
         <button id="cancelBtn" class="btn bad" type="button" onclick="cancelTurn()" style="display:none;">⏹ 中断</button>
         <button id="sendBtn" class="btn" type="button" onclick="sendMessage()">送信</button>
       </div>
@@ -201,7 +205,12 @@
             <label class="muted"><input id="ragWebFollow" type="checkbox" /> 同一サイト内リンクも追跡 (最大5ページ)</label>
             <input id="ragNoteTitle" type="text" placeholder="メモタイトル" />
             <textarea id="ragNoteContent" rows="2" placeholder="RAG に蓄積する調査メモ・仕様書..."></textarea>
-            <button class="btn xs sec" type="button" onclick="addRagNote()">📝 メモをRAGへ登録</button>
+            <div class="row-sm">
+              <button class="btn xs sec" type="button" onclick="addRagNote()">📝 メモをRAGへ登録</button>
+              <input id="ragFileInput" type="file" multiple style="display:none;" onchange="learnRagUploadedFiles(this.files); this.value='';" />
+              <button class="btn xs ok" type="button" onclick="document.getElementById('ragFileInput').click()">📄 ファイル学習</button>
+              <a class="btn xs sec" href="/api/rag/export" style="text-decoration:none;">📤 JSONL</a>
+            </div>
           </div>
         </details>
         <div id="ragList" class="list" style="max-height:240px;overflow-y:auto;"></div>
@@ -226,6 +235,27 @@
         <button class="btn sm" type="button" onclick="copyMobileUrl()">📋 URLをコピー</button>
         <a class="btn sm sec" href="/m" target="_blank" style="text-decoration:none;">📱 モバイルUIを開く</a>
       </div>
+    </div>
+  </div>
+  <!-- Emergency Kill Switch Modal -->
+  <div id="killModal" class="login-gate" style="display:none;" onclick="if(event.target===this)closeKillModal()">
+    <div class="login-card" style="width:min(440px,100%);text-align:left;">
+      <div class="row-sm">
+        <h1 style="font-size:1.05rem;color:#fecdd3;">⏻ キルスイッチ（緊急停止・終了）</h1>
+        <button class="btn xs sec" type="button" onclick="closeKillModal()">閉じる</button>
+      </div>
+      <p class="muted" style="margin:0;">実行中の全ターン・ツール・承認待ちを即座に中断します。必要に応じて Agent / NINE-Core サーバーも完全停止できます。</p>
+      <div style="display:grid;gap:8px;margin-top:4px;">
+        <button class="btn sm warn-btn" type="button" onclick="triggerEmergencyCancelAll()">⏹ 実行中ターンをすべて即中断（サーバー維持）</button>
+        <button class="btn sm bad" type="button" onclick="triggerKillSwitch('agent_only')">⏻ NINE-Agent のみ停止</button>
+        <button class="btn sm kill" type="button" onclick="triggerKillSwitch('all')">🛑 NINE-Core + Agent を全停止（VRAM 解放）</button>
+      </div>
+    </div>
+  </div>
+  <div id="killedOverlay" class="login-gate" style="display:none;">
+    <div class="login-card" style="width:min(420px,100%);">
+      <h1 style="color:#fecdd3;">🛑 停止しました</h1>
+      <p id="killedOverlayMsg" class="muted" style="margin:0;">再開するには `Start-NINE-All.bat` を実行してください。</p>
     </div>
   </div>
   <script src="/markdown.js"></script>

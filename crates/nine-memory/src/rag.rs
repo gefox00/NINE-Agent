@@ -943,4 +943,64 @@ impl AgentStore {
             Ok(cnt.max(0) as usize)
         })
     }
+
+    /// Exports learned RAG chunks as chat-SFT JSONL compatible with external LoRA/QLoRA training.
+    pub fn rag_export_sft_jsonl(&self, collection: Option<&str>) -> MemoryResult<String> {
+        let col_filter = collection
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| normalize_collection(Some(s)));
+        let records: Vec<serde_json::Value> = self.with_retry("rag_export_sft_jsonl", |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT d.collection, d.title, d.source_uri, c.section, c.content
+                 FROM rag_chunks c
+                 JOIN rag_documents d ON d.id = c.doc_id
+                 WHERE (?1 IS NULL OR d.collection = ?1)
+                 ORDER BY d.id ASC, c.chunk_index ASC",
+            )?;
+            let rows = stmt.query_map(params![col_filter], |r| {
+                let col: String = r.get(0)?;
+                let title: String = r.get(1)?;
+                let uri: String = r.get(2)?;
+                let section: String = r.get(3)?;
+                let content: String = r.get(4)?;
+                Ok(serde_json::json!({
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "あなたは提供されたローカル知識ベースの内容に基づいて正確に回答するアシスタントです。"
+                        },
+                        {
+                            "role": "user",
+                            "content": format!("「{title}」（{section}）の内容を説明してください。")
+                        },
+                        {
+                            "role": "assistant",
+                            "content": content
+                        }
+                    ],
+                    "meta": {
+                        "collection": col,
+                        "source_uri": uri,
+                        "title": title,
+                        "section": section
+                    }
+                }))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })?;
+        let mut lines = Vec::with_capacity(records.len());
+        for rec in &records {
+            lines.push(serde_json::to_string(rec)?);
+        }
+        if lines.is_empty() {
+            Ok(String::new())
+        } else {
+            Ok(format!("{}\n", lines.join("\n")))
+        }
+    }
 }

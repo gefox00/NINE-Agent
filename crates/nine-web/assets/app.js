@@ -740,10 +740,155 @@ function handleEvent(ev) {
   }
 }
 
+let pendingAttachments = [];
+
+function fmtAttachSize(n) {
+  if (!n || n < 1024) return `${n || 0} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => {
+      const s = String(r.result || "");
+      const idx = s.indexOf(",");
+      resolve(idx >= 0 ? s.slice(idx + 1) : s);
+    };
+    r.onerror = () => reject(r.error || new Error("File read error"));
+    r.readAsDataURL(file);
+  });
+}
+
+function renderAttachBar() {
+  const bar = document.getElementById("attachBar");
+  if (!bar) return;
+  if (!pendingAttachments.length) {
+    bar.style.display = "none";
+    bar.innerHTML = "";
+    return;
+  }
+  bar.style.display = "flex";
+  bar.innerHTML = "";
+  pendingAttachments.forEach((item, idx) => {
+    const att = item.attachment;
+    const chip = document.createElement("div");
+    chip.className = "attach-chip";
+    if (att.image_data_url) {
+      const im = document.createElement("img");
+      im.src = att.image_data_url;
+      im.alt = att.filename;
+      chip.appendChild(im);
+    } else {
+      const ico = document.createElement("span");
+      ico.textContent = att.kind === "pdf" ? "📕" : att.kind === "table" ? "📊" : att.kind === "model3d" ? "🧊" : "📄";
+      chip.appendChild(ico);
+    }
+    const label = document.createElement("span");
+    label.textContent = `${att.filename} (${fmtAttachSize(att.size_bytes)})`;
+    chip.appendChild(label);
+
+    const bAna = document.createElement("button");
+    bAna.className = "btn xs sec";
+    bAna.type = "button";
+    bAna.textContent = "解析";
+    bAna.onclick = () => {
+      const clean = { ...(item.analysis || {}) };
+      delete clean.image_data_url;
+      appendMsg("info", `📎 ファイル解析: ${att.filename}\n${JSON.stringify(clean, null, 2).slice(0, 2000)}`);
+    };
+    chip.appendChild(bAna);
+
+    const bLearn = document.createElement("button");
+    bLearn.className = "btn xs ok";
+    bLearn.type = "button";
+    bLearn.textContent = att.learned_doc_id ? "学習済" : "学習";
+    bLearn.disabled = Boolean(att.learned_doc_id);
+    bLearn.onclick = () => learnAttachedItem(idx);
+    chip.appendChild(bLearn);
+
+    const bRm = document.createElement("button");
+    bRm.className = "btn xs bad";
+    bRm.type = "button";
+    bRm.textContent = "✕";
+    bRm.onclick = () => { pendingAttachments.splice(idx, 1); renderAttachBar(); };
+    chip.appendChild(bRm);
+    bar.appendChild(chip);
+  });
+}
+
+async function handleAttachFiles(fileList) {
+  const files = Array.from(fileList || []);
+  for (const f of files) {
+    try {
+      const b64 = await readFileAsBase64(f);
+      const res = await apiFetch("/api/files/upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: f.name, content_base64: b64, mime_type: f.type || undefined }),
+      }).then((r) => r.json());
+      if (!res.ok) {
+        appendMsg("err", `添付失敗 (${f.name}): ${res.error || "unknown"}`);
+        continue;
+      }
+      pendingAttachments.push({ attachment: res.attachment, analysis: res.analysis });
+    } catch (e) {
+      appendMsg("err", `添付失敗 (${f.name}): ${e.message || e}`);
+    }
+  }
+  renderAttachBar();
+}
+
+async function learnAttachedItem(idx) {
+  const item = pendingAttachments[idx];
+  if (!item?.attachment?.saved_name) return;
+  const collection = document.getElementById("ragIngestCol")?.value.trim() || "default";
+  const res = await apiFetch("/api/files/learn", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ upload_name: item.attachment.saved_name, collection }),
+  }).then((r) => r.json());
+  if (!res.ok) {
+    appendMsg("err", `学習エラー: ${res.error || "unknown"}`);
+    return;
+  }
+  item.attachment.learned_doc_id = res.learned.doc_id;
+  renderAttachBar();
+  appendMsg("info", `🧠 RAG 学習完了 (${res.learned.status}): ${item.attachment.filename} → ${res.learned.chunk_count} チャンク (col=${res.learned.collection})`);
+  loadRag();
+}
+
+async function learnRagUploadedFiles(fileList) {
+  const files = Array.from(fileList || []);
+  const collection = document.getElementById("ragIngestCol")?.value.trim() || "default";
+  for (const f of files) {
+    try {
+      const b64 = await readFileAsBase64(f);
+      const res = await apiFetch("/api/files/upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: f.name, content_base64: b64, mime_type: f.type || undefined, learn: true, collection }),
+      }).then((r) => r.json());
+      if (!res.ok) {
+        appendMsg("err", `ファイル学習エラー (${f.name}): ${res.error || "unknown"}`);
+      } else if (res.learned) {
+        appendMsg("info", `🧠 RAG 学習完了 (${res.learned.status}): ${f.name} → ${res.learned.chunk_count} chunks`);
+      } else {
+        appendMsg("info", `📎 保存・解析完了 (${f.name}): ${res.analysis?.summary || "テキスト抽出対象外"}`);
+      }
+    } catch (e) {
+      appendMsg("err", `ファイル学習エラー (${f.name}): ${e.message || e}`);
+    }
+  }
+  loadRag();
+}
+
 function sendMessage() {
   const inp = document.getElementById("promptInput");
   const text = inp.value.trim();
-  if (!text) return;
+  const atts = pendingAttachments.map((p) => p.attachment);
+  if (!text && !atts.length) return;
   if (!ws || ws.readyState !== 1) {
     appendMsg("err", "WebSocket 再接続中です。数秒後にもう一度お試しください。");
     connectWs();
@@ -752,12 +897,15 @@ function sendMessage() {
   const execSel = document.getElementById("execModeSel");
   ws.send(JSON.stringify({
     action: "send",
-    text,
+    text: text || "添付ファイルを解析して要点を報告してください。",
     session_id: activeSessionId,
     client_id: clientId,
     execution_mode: execSel ? execSel.value : undefined,
+    attachments: atts,
   }));
   inp.value = "";
+  pendingAttachments = [];
+  renderAttachBar();
 }
 
 async function cancelTurn() {
@@ -771,6 +919,48 @@ async function cancelTurn() {
     }));
   } else {
     await apiFetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/cancel`, { method: "POST" }).catch(() => {});
+  }
+}
+
+function openKillModal() {
+  const m = document.getElementById("killModal");
+  if (m) m.style.display = "flex";
+}
+
+function closeKillModal() {
+  const m = document.getElementById("killModal");
+  if (m) m.style.display = "none";
+}
+
+async function triggerEmergencyCancelAll() {
+  closeKillModal();
+  try {
+    const res = await apiFetch("/api/system/cancel-all", { method: "POST" }).then((r) => r.json());
+    appendMsg("info", `⏹ 緊急全中断を実行しました（中断対象ターン: ${res.cancelled_turns ?? 0} 件）`);
+  } catch (e) {
+    appendMsg("err", `全中断失敗: ${e.message || e}`);
+  }
+}
+
+async function triggerKillSwitch(mode) {
+  closeKillModal();
+  try {
+    const res = await apiFetch("/api/system/shutdown", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    }).then((r) => r.json());
+    if (ws) { try { ws.close(); } catch {} }
+    const ov = document.getElementById("killedOverlay");
+    const msg = document.getElementById("killedOverlayMsg");
+    if (msg) {
+      msg.textContent = mode === "all"
+        ? `NINE-Agent と NINE-Core へ停止シグナルを送信しました（Core送信=${res.core_shutdown_sent ? "OK" : "未接続"}）。再開するには Start-NINE-All.bat を実行してください。`
+        : "NINE-Agent を停止しました。再開するには Start-NINE-All.bat または NINE-Agent-Web.bat を実行してください。";
+    }
+    if (ov) ov.style.display = "flex";
+  } catch (e) {
+    appendMsg("err", `キルスイッチ失敗: ${e.message || e}`);
   }
 }
 
@@ -1244,6 +1434,21 @@ document.getElementById("promptInput").addEventListener("keydown", (e) => {
     sendMessage();
   }
 });
+document.getElementById("promptInput").addEventListener("paste", (e) => {
+  const items = Array.from(e.clipboardData?.items || []);
+  const files = items.filter((it) => it.kind === "file").map((it) => it.getAsFile()).filter(Boolean);
+  if (files.length) handleAttachFiles(files);
+});
+const centerPaneEl = document.querySelector(".center-pane");
+if (centerPaneEl) {
+  centerPaneEl.addEventListener("dragover", (e) => { e.preventDefault(); centerPaneEl.classList.add("drop-active"); });
+  centerPaneEl.addEventListener("dragleave", () => centerPaneEl.classList.remove("drop-active"));
+  centerPaneEl.addEventListener("drop", (e) => {
+    e.preventDefault();
+    centerPaneEl.classList.remove("drop-active");
+    if (e.dataTransfer?.files?.length) handleAttachFiles(e.dataTransfer.files);
+  });
+}
 
 async function bootDesktop() {
   await refreshState();

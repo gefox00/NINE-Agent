@@ -1,6 +1,6 @@
-# Persistent Memory Architecture (v0.2.0)
+# Persistent Memory & Hybrid RAG Architecture (v0.2.0 / `feat/v0.3.0-integration`)
 
-Implemented in `crates/nine-memory` and exposed via `memory_*` tools and `/api/memory`.
+Implemented in `crates/nine-memory` (`lib.rs`, `rag.rs`) and exposed via `memory_*` / `rag_*` tools, `/api/memory`, and `/api/rag*`.
 
 ## 1. Storage Engine & Reliability
 
@@ -8,10 +8,10 @@ Implemented in `crates/nine-memory` and exposed via `memory_*` tools and `/api/m
 - **Lock Contention Handling**: `PRAGMA busy_timeout = 5000` plus bounded exponential-backoff retries (up to 4 attempts) specifically for retryable `SQLITE_BUSY` / `SQLITE_LOCKED` errors.
 - **Zero Panic Locks**: All mutex acquisitions return `MemoryError::LockPoisoned` instead of calling `.unwrap()`.
 - **Typed Error Hierarchy (`MemoryError`)**: Explicitly distinguishes `DbOpen`, `LockPoisoned`, `Busy` (retryable), `ReadOnly`, `CorruptedData`, `MigrationFailed`, `Serialization`, `Sqlite`, and `Io`.
-- **Safe Schema Migrations (`v1 -> v2`)**:
-  - Tracks schema version via `PRAGMA user_version`.
-  - Before applying a migration to an existing database, automatically copies `<db>.bak_v{from}_{timestamp}` so user memories and sessions remain recoverable.
-  - Preserves 100% of existing v0.1.0 `memories` and `sessions` rows while adding v0.2.0 columns and tables (`archived_messages`, `turn_runs`, `checkpoints`).
+- **Safe Schema Migrations (`v1 -> v2 -> v3`)**:
+  - Tracks schema version via `PRAGMA user_version` (`CURRENT_SCHEMA_VERSION = 3`).
+  - Before applying a migration to an existing database, automatically copies `<db>.bak_v{from}_{timestamp}` (e.g., `.bak_v2_*`) so user memories, RAG knowledge, and sessions remain recoverable.
+  - Preserves 100% of existing rows while adding v2 tables (`archived_messages`, `turn_runs`, `checkpoints`) and v3 Hybrid RAG tables (`rag_documents`, `rag_chunks`, `rag_chunks_fts`).
 
 ## 2. Memory Scopes & Metadata
 
@@ -54,8 +54,16 @@ SQLite FTS5's default `unicode61` tokenizer splits ASCII words cleanly but does 
 2. **Japanese-safe `LIKE` fallback** across `title`, `content`, and `tags` when FTS5 returns insufficient matches or contains CJK substrings.
 3. Access tracking (`last_accessed` updated on retrieval).
 
-Vector embeddings are intentionally omitted in v0.2.0 to avoid unnecessary runtime dependencies and latency until real retrieval benchmarks demonstrate a concrete benefit over scoped FTS5 + LIKE.
+Neural embedding models are intentionally omitted from `memories` to avoid external runtime dependencies and GPU/CPU contention. See Section 6 for the local hybrid RAG index used for web/local document collections.
 
 ## 5. Token-Budgeted Pinned Memory Injection
 
 Rather than injecting all stored memories unconditionally into every prompt, `AgentRuntime::build_system_prompt` calls `memory_pinned_within_budget(scope, max_tokens)` (default `1,200` tokens), selecting highest-importance non-expired pinned memories for the active workspace scope + `global`/`user` scopes while capping token footprint strictly.
+
+## 6. Local-First Hybrid RAG Knowledge Base (Schema v3, `crates/nine-memory/src/rag.rs`)
+
+- **Tables**: `rag_documents` (URI/source/collection/content hash/metadata), `rag_chunks` (structure-aware chunks + 256-dim `f32` L2-normalized local hash-projected vector BLOB), and `rag_chunks_fts` (FTS5 BM25 index).
+- **Deduplication & Chunking**: Content-hash deduplication avoids re-indexing unchanged files/pages; chunking respects code/Markdown/paragraph boundaries.
+- **Japanese + English Hybrid Retrieval**: Combines FTS5 BM25 scores with cosine similarity over 256-dim L2-normalized CJK bigram+trigram and ASCII word features — requiring zero external embedding model downloads or GPU VRAM.
+- **Automatic Context Injection**: `build_system_prompt_for_query` injects matching chunks up to a strict budget cap (`max 1,000` tokens, `min_score = 0.25`).
+- **Interfaces**: 6 `ToolCategory::Research` tools (`web_search`, `rag_ingest_local`, `rag_ingest_web`, `rag_research`, `rag_search`, `rag_manage`), `/rag [status|search|clear]`, `/api/rag*`, and Desktop/Mobile `📚 RAG ナレッジベース` panels.

@@ -1,13 +1,14 @@
-# Project NINE-Agent (v0.2.0 Reliability Release)
+# Project NINE-Agent (v0.2.0 / `feat/v0.3.0-integration`)
 
 **Project NINE-Core**（Windows 11 + NVIDIA デュアル GPU 向けローカル推論エンジン）および任意の OpenAI 互換 API と連携する、**Windows ネイティブ Rust 製ローカル AI コーディングエージェント環境**です。
 
-単一ネイティブバイナリ `nine-agent.exe`（9 Crate Cargo Workspace）で、Desktop Web IDE・スマホ対応 PWA・Ratatui TUI・ヘッドレス CLI・永続記憶・構造化コンテキスト管理・38 種の組み込みツールを提供します。
+単一ネイティブバイナリ `nine-agent.exe`（9 Crate Cargo Workspace）で、Desktop Web IDE・スマホ対応 PWA・Ratatui TUI・ヘッドレス CLI・永続記憶・ハイブリッド RAG・ファイル添付/解析/学習・構造化コンテキスト管理・Blender 3D Maker 連携・53 種の組み込みツールを提供します。
 
 ---
 
-## v0.2.0 Reliability Release の主な強化点（実装・検証済み）
+## 主な機能（実装・検証済み）
 
+### v0.2.0 Reliability Release 基盤
 1. **セッション完全分離（P0 解消）**:
    - 共有 `active_session_id` に依存する実行モデルを廃止し、明示的な `TurnRequest { session_id, turn_id, user_input, client_id, execution_mode }` を導入。
    - セッション単位の実行ロックと、ワークスペースファイル / デスクトップ / ブラウザ用の独立した共有リソースロックを分離。PC とスマホの同時送信・推論中のセッション切替/削除でも混入や巻き戻りが発生しません。
@@ -16,7 +17,7 @@
    - `assistant(tool_calls)` と `tool` 応答を不可分グループとして保護し、圧縮・整理前にすべての原文を SQLite `archived_messages` に永続化（`context_retrieve` ツールおよび `GET /api/archive/{id}` で再取得可能）。
    - 60%（予防的ツール出力整理）/ 75%（履歴圧縮）/ 90%（強制予算調整）のトークン予算制御（保守的 CJK 対応推定、`is_estimated: true` を明示）。
 3. **永続化信頼性とエラー通知（P0 解消）**:
-   - SQLite WAL + `PRAGMA busy_timeout = 5000` + 一時的ロックへの指数バックオフ再試行、スキーママイグレーション（v1 → v2）前の自動バックアップ（`.bak_v*`）。
+   - SQLite WAL + `PRAGMA busy_timeout = 5000` + 一時的ロックへの指数バックオフ再試行、スキーママイグレーション（`v1 → v2 → v3`）前の自動バックアップ（`.bak_v*`）。
    - 型付き `MemoryError` と保存失敗時の `AgentEvent::PersistenceFailed` / `unsaved` フラグ通知を実装（サイレント握り潰しを撤廃）。
 4. **WebSocket 再同期・欠落復旧（P0 解消）**:
    - `EventHub` に単調増加 `seq` と 2,048 イベントのリプレイリングを導入。`RecvError::Lagged` 時に転送タスクを終了せずリプレイまたは `ResyncRequired` を配信。
@@ -32,32 +33,55 @@
    - 6 スコープ記憶（`global`/`user`/`workspace`/`project`/`session`/`temporary`）、重複抑止・旧仕様の自動 supersede・トークン予算付き pinned 注入。
    - シークレット自動マスク付きローテーション JSON ログ（`.nine-agent/logs/nine_agent.log`）と拡張 `nine-agent doctor`。
 
+### `feat/v0.3.0-integration` 追加機能（`Cargo.toml` バージョンは `0.2.0` 据え置き）
+8. **クロスデバイス承認 UI（PC ⇔ スマホ同期）**:
+   - HTTP 承認 API（`GET /api/approvals`, `POST /api/approvals/{request_id}`, `DELETE /api/approvals/always/{tool_name}`）および `interactive_approvals` 切替を追加。
+   - スマホ PWA にボトムシート承認 UI・グローバル通知ストリップ・`🛡 承認` タブを実装し、PC で発生した承認要求をスマホから承認/拒否可能（単回消費・TTL 付き・常時許可リスト取消対応）。
+9. **オフライン GFM Markdown レンダラー & 折りたたみツールログ**:
+   - 依存ゼロ・XSS 安全な [`markdown.js`](crates/nine-web/assets/markdown.js) を PC / スマホ双方に統合（GFM テーブル、diff 色分け、ストリーミング中の未閉鎖コードブロック対応、非 HTTPS LAN 対応 1 クリックコピー）。
+   - ツール実行ログを `<details>` 折りたたみカード化（1 行引数プレビュー、成功時自動閉じ・エラー/成果物時自動展開、一括展開/折りたたみ、画像・`<video>`・ダウンロードプレビュー）。
+10. **クリーンルーム Rust Blender 3D Maker 連携（7 ツール）**:
+    - 外部 Blender CLI (`blender -b`) をサブプロセス実行する MIT クリーンルーム実装（GPL-3.0 コード混入なし、詳細は [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
+    - `.blend` シーン維持、ジオメトリ検証・自動修復、レンダリング、`.glb`/`.gltf`/`.stl`/`.ply`/`.obj`/`.blend` 出力、マルチフォーマット `/api/artifacts/{filename}`（`?download=1` 対応）。
+11. **ローカルファースト SQLite v3 ハイブリッド RAG（6 ツール）**:
+    - `rag_documents` / `rag_chunks` / `rag_chunks_fts` をスキーマ v3 として追加（構造認識チャンキング、内容ハッシュ重複抑止、CJK bigram+trigram + ASCII 単語の 256 次元 L2 正規化ベクトル + FTS5 BM25 ハイブリッド検索）。
+    - `/rag [status|search|clear]` スラッシュコマンド、`/api/rag/*` API、PC / スマホ双方の `📚 RAG ナレッジベース` パネル、トークン予算上限付き自動コンテキスト注入（最大 1,000 トークン、`min_score = 0.25`）。
+12. **ファイル添付・解析・知識学習（`file_intel.rs`, `analyze_file` / `learn_file`）**:
+    - コード・文書・Markdown・CSV/TSV・JSON・HTML・Office (`.docx`/`.xlsx`/`.pptx`)・PDF（純 Rust `FlateDecode` 対応・スキャン PDF 明示検出）・画像 (Vision `image_url` マルチモーダル送信)・3D/GGUF (`.stl`/`.glb`/`.obj`/`.gguf`/`.blend`) に対応。
+    - PC Web IDE (`📎 添付` / D&D / `Ctrl+V` 画像貼付) とスマホ PWA (`📎` ファイル/カメラ選択) 双方から添付・解析・RAG 学習が可能。外部 LoRA/QLoRA 学習用 SFT JSONL 出力 (`GET /api/rag/export`) にも対応（読み取り専用 GGUF 重み自体の勾配更新は行いません）。
+13. **キルスイッチ & 流体ストレッチ UI**:
+    - `POST /api/system/cancel-all`（全セッション実行中ターン即中断＋承認待ち拒否）および `POST /api/system/shutdown`（`mode: "agent_only" | "all"`、認証保護・graceful shutdown）を PC / スマホ双方へ実装。
+    - Desktop IDE（`clamp(...)` 可変 3 ペイン・1220px 以下ドロワー化）およびスマホ PWA（狭幅〜タブレット自動マルチカラム）をウィンドウサイズ追従型レイアウトに最適化。
+
 ---
 
 ## 機能ステータス（実装済み vs 条件付き・未実装）
 
 | 機能 | ステータス | 補足 |
 |---|---|---|
-| Desktop Web IDE (`127.0.0.1:9195`) / Mobile PWA (`0.0.0.0:9196`) / Ratatui TUI / Headless `exec` | **実装・検証済み** | 4 インターフェースすべて v0.2.0 対応 |
-| セッション分離・構造化要約・SQLite 保護・WS 再同期・中断/復旧・動的ツール選択 | **実装・検証済み** | 32 自動テスト + B01–B10 ベンチマーク合格 |
-| 38 種のネイティブ Rust ツール（FS/Patch/Git/Shell/Win32 PC-Use/CDP Browser/Memory/Context/MCP/NINE-Core） | **実装・検証済み** | Win32 画面撮影はロック中/切断セッション (`WinDisc`) 時に明示的エラーを返却 |
+| Desktop Web IDE (`127.0.0.1:9195`) / Mobile PWA (`0.0.0.0:9196`) / Ratatui TUI / Headless `exec` | **実装・検証済み** | 4 インターフェースすべて最新機能対応 |
+| セッション分離・構造化要約・SQLite v3 保護・WS 再同期・中断/復旧・動的ツール選択 | **実装・検証済み** | 39 自動テスト合格（B01–B10 ベンチマークは v0.2.0 時点計測） |
+| クロスデバイス承認 UI・GFM Markdown・折りたたみログ | **実装・検証済み** | Node.js XSS/構文検証・HTTP 承認 API 統合テスト合格 |
+| 53 種のネイティブ Rust ツール（FS/Patch/Git/Shell/Win32 PC-Use/CDP Browser/Research・RAG・学習/Memory/Context/MCP/NINE-Core/Blender 3D） | **実装・検証済み** | Win32 画面撮影はロック中/切断セッション (`WinDisc`) 時に明示的エラーを返却。Blender ツールはローカル Blender インストール必須 |
+| ローカルファースト SQLite v3 ハイブリッド RAG | **実装・検証済み** | 外部埋め込みモデル不要のローカルハッシュ射影 256 次元＋FTS5 BM25。ニューラル埋め込みは保留 |
 | NINE-Core 動的プロファイル切替（`InferencePolicy`） | **実験的（デフォルト無効）** | モデル再読込を伴うため手動切替を推奨。オプトイン設定で利用可能 |
 | 正確な GGUF トークンカウント / サーバー側スロット強制キャンセル / 同時マルチスロット推論 | **NINE-Core 側未実装** | 要件を [`docs/NINE_CORE_REQUIREMENTS.md`](docs/NINE_CORE_REQUIREMENTS.md) に分離記録。現状は保守的推定＋クライアント側ストリーム切断で安全動作 |
-| ベクトル埋め込み記憶検索 | **計画外（保留）** | 現状はスコープ付き SQLite FTS5 BM25 + 日本語 `LIKE` フォールバックを採用 |
 
 ---
 
-## 38 種類のネイティブ Rust ツール
+## 53 種類のネイティブ Rust ツール
 
 - **Core メタツール (3)**: `tool_search`, `tool_enable_category`, `context_retrieve`（アーカイブ済み原文の再取得）
-- **ファイル操作・パッチ・Undo (7)**: `read_file`, `write_file`, `edit_file`, `apply_patch`, `list_dir`, `find_files`, `grep_search`（編集前に SQLite 永続チェックポイントを自動保存し `/undo` で復元可能。ワークスペース外書き込みは常に拒否）
+- **ファイル操作・パッチ・Undo・解析 (8)**: `read_file`, `write_file`, `edit_file`, `apply_patch`, `list_dir`, `find_files`, `grep_search`, `analyze_file`（編集前に SQLite 永続チェックポイントを自動保存し `/undo` で復元可能。ワークスペース外書き込みは常に拒否）
 - **Git (3)**: `git_status`, `git_diff`, `git_log`
 - **シェル (1)**: `run_command`（PowerShell、タイムアウト・キャンセル時 `.kill_on_drop(true)`・破壊的コマンド拒否リスト付き）
 - **Windows PC-Use (7)**: `pc_screenshot`, `pc_list_windows`, `pc_focus_window`, `pc_mouse`, `pc_keyboard`, `pc_clipboard`, `pc_ui_tree`
 - **Pure-Rust CDP ブラウザ & Web (9)**: `browser_launch`, `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_eval_js`, `browser_screenshot`, `browser_close`, `web_fetch`（ユーザーの通常 Chrome/Edge プロファイルに一切触れず隔離一時プロファイルを使用）
+- **Research / ハイブリッド RAG・Web 調査・学習 (7)**: `web_search`, `rag_ingest_local`, `rag_ingest_web`, `rag_research`, `rag_search`, `rag_manage`, `learn_file`
 - **永続記憶 (4)**: `memory_store`, `memory_search`, `memory_list`, `memory_delete`
 - **NINE-Core 制御 (2)**: `nine_core_status`, `nine_core_switch_profile`
 - **MCP クライアント (2)**: `mcp_list_tools`, `mcp_call_tool`（`.nine-agent/mcp.json` の外部 stdio MCP サーバーと連携）
+- **Maker / Blender 3D (7)**: `blender_info`, `blender_execute`, `blender_validate_geometry`, `blender_repair_geometry`, `blender_render`, `blender_export`, `blender_scene_reset`
 
 ---
 
@@ -68,16 +92,16 @@ NINE-Agent/
 ├── Cargo.toml                  # Workspace v0.2.0 (Rust 2021)
 ├── crates/
 │   ├── nine-protocol/          # TurnRequest, TurnState, ExecutionMode, EventEnvelope, NineError, MemoryScope
-│   ├── nine-memory/            # SQLite WAL+FTS5, v1->v2 マイグレーション+バックアップ, 記憶/セッション/アーカイブ/チェックポイント
+│   ├── nine-memory/            # SQLite WAL+FTS5, v1->v2->v3 マイグレーション+バックアップ, 記憶/RAG/セッション/アーカイブ/チェックポイント
 │   ├── nine-context/           # StructuredSummary, 60/75/90% トークン予算, ツール呼び出し不可分グループ, 原文アーカイブ
 │   ├── nine-core-client/       # InferenceBackend (NineCore / OpenAI / Mock), キャンセル対応 SSE, InferencePolicy
-│   ├── nine-tools/             # 38 ツール, 動的カテゴリ選択 & Arc スキーマキャッシュ, 永続チェックポイント
-│   ├── nine-agent-core/        # AgentRuntime, EventHub(seq+2048リング), セッション分離ロック, 承認TTL, 復旧
+│   ├── nine-tools/             # 53 ツール (Blender 3D / ハイブリッド RAG / file_intel 含む), 動的カテゴリ選択 & Arc スキーマキャッシュ, 永続チェックポイント
+│   ├── nine-agent-core/        # AgentRuntime, EventHub(seq+2048リング), セッション分離ロック, 承認TTL, RAG自動注入, 全中断・復旧
 │   ├── nine-tui/               # Ratatui TUI (RAII 端末復元, Lag 復旧, Ctrl+X 中断)
-│   ├── nine-web/               # Axum Desktop IDE & Mobile PWA (WS コアレッシング, 再同期, 認証)
+│   ├── nine-web/               # Axum Desktop IDE & Mobile PWA (markdown.js, 折りたたみログ, 承認/RAG/ファイル/キルスイッチ API, 流体レスポンシブ UI)
 │   └── nine-cli/               # 統一バイナリ `nine-agent.exe` + シークレットマスク付き JSON ログ + doctor
 ├── docs/                       # 設計書・監査・ベンチマーク・NINE-Core 要件
-├── scripts/                    # build.ps1, run_tests.ps1, run_benchmarks.ps1, launch_*.ps1, stop_agents.ps1
+├── scripts/                    # build.ps1, check.ps1, run_tests.ps1, run_benchmarks.ps1, launch_*.ps1, stop_agents.ps1
 └── .github/workflows/ci.yml    # Windows & Linux 自動品質ゲート
 ```
 

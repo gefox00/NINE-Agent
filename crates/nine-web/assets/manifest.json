@@ -1,0 +1,19 @@
+{
+  "name": "NINE-Agent Mobile",
+  "short_name": "NINE-Agent",
+  "description": "Project NINE-Core 駆動 Rust コーディングエージェント スマホ操作 UI",
+  "start_url": "/m",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#080c14",
+  "theme_color": "#0c1426",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

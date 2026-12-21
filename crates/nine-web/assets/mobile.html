@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0c1426" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="NINE-Agent" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <title>NINE-Agent Mobile</title>
+  <link rel="stylesheet" href="/mobile.css" />
+</head>
+<body>
+  <!-- Auth Gate -->
+  <div id="mLoginGate" class="m-gate" style="display:none;">
+    <form class="m-login-card" onsubmit="return mLogin(event);">
+      <div class="m-logo-lg">9A</div>
+      <h1>NINE-Agent Mobile</h1>
+      <p class="m-muted">PC 起動時に表示されたアクセストークンを入力するか、QR コードから接続してください。</p>
+      <input id="mTokenInput" type="password" placeholder="アクセストークン" autocomplete="current-password" />
+      <button class="m-btn primary" type="submit">接続する</button>
+      <div id="mLoginErr" class="m-err"></div>
+    </form>
+  </div>
+
+  <!-- Fullscreen Image Zoom Lightbox -->
+  <div id="imgModal" class="m-modal" style="display:none;" onclick="closeImgModal()">
+    <button class="m-modal-close" type="button" onclick="closeImgModal()">✕ 閉じる</button>
+    <img id="imgModalSrc" src="" alt="Screenshot" />
+  </div>
+
+  <div class="m-app">
+    <!-- Top Compact Status Header -->
+    <header class="m-hdr">
+      <div class="m-hdr-left">
+        <span class="m-logo">9A</span>
+        <div class="m-hdr-titles">
+          <div class="m-brand">NINE-Agent</div>
+          <div id="mWsSub" class="m-sub">接続中...</div>
+        </div>
+      </div>
+      <div class="m-hdr-right">
+        <span id="mCorePill" class="m-pill">確認中</span>
+        <span id="mWsDot" class="m-dot off" title="WebSocket 接続状態"></span>
+      </div>
+    </header>
+
+    <!-- Main Tab Views -->
+    <main class="m-views">
+      <!-- TAB 1: CHAT -->
+      <section id="view-chat" class="m-view active">
+        <div class="m-session-bar"><span class="m-muted">セッション</span><b id="mActiveSessionTitle">-</b><span id="mActiveSessionId" class="m-mono m-muted">-</span></div>
+        <div id="mChatLog" class="m-chat-log">
+          <div class="m-sys">NINE-Agent モバイル UI 準備完了。PC のコード編集・コマンド・画面確認・ブラウザ操作・記憶管理をスマホから実行できます。</div>
+        </div>
+
+        <!-- Touch Approval Sheet -->
+        <div id="mApprovalSheet" class="m-appr-sheet" style="display:none;">
+          <div class="m-appr-title">⚠ ツール実行承認</div>
+          <div id="mApprovalText" class="m-appr-body"></div>
+          <div class="m-appr-actions">
+            <button class="m-btn ok" type="button" onclick="mApprove('approve_once')">✔ 1回許可</button>
+            <button class="m-btn primary" type="button" onclick="mApprove('approve_always_for_tool')">★ 常時許可</button>
+            <button class="m-btn bad" type="button" onclick="mApprove('deny')">✖ 拒否</button>
+          </div>
+        </div>
+
+        <!-- Quick Chips -->
+        <div class="m-chips">
+          <button class="m-chip" type="button" onclick="mQuick('このワークスペースの構成と git_status を簡潔に教えて')">🔍 構成確認</button>
+          <button class="m-chip" type="button" onclick="mQuick('pc_screenshot と pc_list_windows で今のPC画面状況を教えて')">📷 PC状況</button>
+          <button class="m-chip" type="button" onclick="mQuick('nine_core_status で今のGPU・モデル状態を教えて')">⚡ GPU状態</button>
+          <button class="m-chip" type="button" onclick="mQuick('memory_list で保存済みの記憶を見せて')">🧠 記憶</button>
+          <button class="m-chip" type="button" onclick="mUndo()">↩ Undo</button>
+          <button class="m-chip" type="button" onclick="mCompact()">🗜 圧縮</button>
+        </div>
+
+        <!-- Composer -->
+        <div class="m-composer">
+          <button id="mMicBtn" class="m-icon-btn" type="button" onclick="toggleVoice()" title="音声入力">🎙</button>
+          <textarea id="mPrompt" rows="1" placeholder="エージェントに指示を入力..."></textarea>
+          <button id="mSendBtn" class="m-send-btn" type="button" onclick="mSend()">送信</button>
+        </div>
+      </section>
+
+      <!-- TAB 2: PC REMOTE SCREEN -->
+      <section id="view-pc" class="m-view">
+        <div class="m-scroll">
+          <div class="m-card">
+            <div class="m-card-head">
+              <span>🖥 PC ライブ画面キャプチャ</span>
+              <button id="mShotBtn" class="m-btn sm primary" type="button" onclick="mCapturePc()">📷 今すぐ撮影</button>
+            </div>
+            <div id="mShotMeta" class="m-muted">タップすると LLM を消費せずに現在の PC 画面を PNG 撮影します。</div>
+            <div id="mShotWrap" class="m-shot-wrap" style="display:none;">
+              <img id="mShotImg" src="" alt="PC Screen" onclick="openImgModal(this.src)" />
+              <div class="m-muted" style="text-align:center;margin-top:4px;">画像をタップして全画面拡大</div>
+            </div>
+          </div>
+
+          <div class="m-card">
+            <div class="m-card-head">
+              <span>🪟 開いているウィンドウ</span>
+              <button class="m-btn sm sec" type="button" onclick="mLoadWindows()">更新</button>
+            </div>
+            <pre id="mWinList" class="m-code">「更新」を押すとウィンドウ一覧を取得します。</pre>
+          </div>
+
+          <div class="m-card">
+            <div class="m-card-head"><span>⚡ クイック操作（チャットへ送信）</span></div>
+            <div class="m-grid-2">
+              <button class="m-btn sec" type="button" onclick="mQuickSwitch('pc_screenshot を撮って開いている画面の内容を要約して')">🖼 画面を解析</button>
+              <button class="m-btn sec" type="button" onclick="mQuickSwitch('pc_clipboard でクリップボードの中身を確認して')">📋 クリップボード</button>
+              <button class="m-btn sec" type="button" onclick="mQuickSwitch('git_status と git_diff を確認して変更点を要約して')">🔀 Git 変更確認</button>
+              <button class="m-btn sec" type="button" onclick="mQuickSwitch('run_command でテストを実行して結果を報告して')">🧪 テスト実行</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: FILES & GIT -->
+      <section id="view-files" class="m-view">
+        <div class="m-subtabs">
+          <button class="m-stab active" type="button" onclick="mShowCodeSub('files', this)">📁 ファイル</button>
+          <button class="m-stab" type="button" onclick="mShowCodeSub('diff', this)">± Git Diff</button>
+          <button class="m-stab" type="button" onclick="mShowCodeSub('undo', this)">↩ Undo</button>
+        </div>
+
+        <div id="sub-files" class="m-subpane active">
+          <div class="m-dir-bar">
+            <span id="mCurDir" class="m-mono">.</span>
+            <div class="m-row">
+              <button class="m-btn xs sec" type="button" onclick="mUpDir()">⬆ 上へ</button>
+              <button class="m-btn xs sec" type="button" onclick="mLoadFiles('.')">ルート</button>
+            </div>
+          </div>
+          <div id="mFileList" class="m-list"></div>
+          <div id="mFileViewerCard" class="m-card" style="display:none;margin-top:8px;">
+            <div class="m-card-head">
+              <span id="mFileViewerName" class="m-mono"></span>
+              <button class="m-btn xs sec" type="button" onclick="document.getElementById('mFileViewerCard').style.display='none'">閉じる</button>
+            </div>
+            <pre id="mFileContent" class="m-code"></pre>
+          </div>
+        </div>
+
+        <div id="sub-diff" class="m-subpane">
+          <div class="m-card">
+            <div class="m-card-head">
+              <span>Git Diff</span>
+              <button class="m-btn xs sec" type="button" onclick="mLoadGitDiff()">再読込</button>
+            </div>
+            <div id="mGitDiffBox" class="m-diff">読込中...</div>
+          </div>
+        </div>
+
+        <div id="sub-undo" class="m-subpane">
+          <div class="m-card">
+            <div class="m-card-head">
+              <span>編集チェックポイント</span>
+              <button class="m-btn xs ok" type="button" onclick="mUndo()">↩ 直前を元に戻す</button>
+            </div>
+            <div id="mCpList" class="m-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: CONTROL & MEMORY -->
+      <section id="view-control" class="m-view">
+        <div class="m-scroll">
+          <!-- NINE-Core Live Card -->
+          <div class="m-card">
+            <div class="m-card-head">
+              <span>⚡ NINE-Core 推論エンジン</span>
+              <button class="m-btn xs sec" type="button" onclick="mRefreshState()">更新</button>
+            </div>
+            <div id="mTelBody" class="m-mono m-muted">接続確認中...</div>
+            <div class="m-bars" id="mGpuBars"></div>
+            <div class="m-row" style="margin-top:10px;">
+              <select id="mProfileSel" style="flex:1;">
+                <option value="CODING">CODING (高速)</option>
+                <option value="BALANCED">BALANCED (標準)</option>
+                <option value="AGENTIC">AGENTIC (32K)</option>
+                <option value="LONG_CONTEXT">LONG_CONTEXT (128K)</option>
+                <option value="VISION">VISION</option>
+              </select>
+              <button class="m-btn sm primary" type="button" onclick="mSwitchProfile()">切替</button>
+            </div>
+            <div class="m-row" style="margin-top:8px;">
+              <span class="m-muted">承認モード</span>
+              <select id="mModeSel" onchange="mChangeMode(this.value)" style="flex:1;">
+                <option value="suggest">suggest (都度確認)</option>
+                <option value="auto-edit">auto-edit (編集自動)</option>
+                <option value="full-auto">full-auto (自律実行)</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Memory Bank -->
+          <div class="m-card">
+            <div class="m-card-head"><span>🧠 永続記憶 (SQLite FTS5)</span></div>
+            <input id="mMemSearch" type="search" placeholder="記憶を検索..." oninput="mLoadMemories()" style="width:100%;margin-bottom:8px;" />
+            <details style="margin-bottom:8px;">
+              <summary class="m-muted" style="cursor:pointer;">＋ 新しい記憶を追加</summary>
+              <div class="m-stack" style="margin-top:8px;">
+                <input id="mMemTitle" type="text" placeholder="タイトル" />
+                <textarea id="mMemContent" rows="2" placeholder="内容（設計ルール・設定・メモなど）"></textarea>
+                <div class="m-row">
+                  <select id="mMemCat" style="flex:1;">
+                    <option value="decision">decision</option>
+                    <option value="fact">fact</option>
+                    <option value="preference">preference</option>
+                    <option value="codebase">codebase</option>
+                    <option value="error_fix">error_fix</option>
+                  </select>
+                  <label class="m-muted"><input id="mMemPin" type="checkbox" checked /> 常時注入</label>
+                  <button class="m-btn sm ok" type="button" onclick="mAddMemory()">保存</button>
+                </div>
+              </div>
+            </details>
+            <div id="mMemList" class="m-list"></div>
+          </div>
+
+          <!-- Sessions -->
+          <div class="m-card">
+            <div class="m-card-head">
+              <span>🕘 セッション履歴</span>
+              <div class="m-row">
+                <button class="m-btn xs sec" type="button" onclick="mClearSession()">新規会話</button>
+                <button class="m-btn xs sec" type="button" onclick="mLoadSessions()">更新</button>
+              </div>
+            </div>
+            <div id="mSessList" class="m-list"></div>
+          </div>
+
+          <!-- Mobile Access Info / QR / Logout -->
+          <div class="m-card">
+            <div class="m-card-head">
+              <span>📱 スマホ接続・管理</span>
+              <a class="m-btn xs sec" href="/desktop" style="text-decoration:none;">PC版UI</a>
+            </div>
+            <div id="mMobileInfoBox" class="m-muted">読込中...</div>
+            <div id="mQrWrap" class="m-qr-wrap"></div>
+            <div class="m-row" style="margin-top:8px;">
+              <button class="m-btn sm bad" type="button" onclick="mLogout()" style="width:100%;">ログアウト</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Thumb Navigation Bar -->
+    <nav class="m-tabs">
+      <button class="m-tab active" type="button" onclick="mTab('chat', this)">
+        <span class="m-tab-ico">💬</span><span>チャット</span>
+      </button>
+      <button class="m-tab" type="button" onclick="mTab('pc', this)">
+        <span class="m-tab-ico">🖥</span><span>PC画面</span>
+      </button>
+      <button class="m-tab" type="button" onclick="mTab('files', this)">
+        <span class="m-tab-ico">📁</span><span>コード</span>
+      </button>
+      <button class="m-tab" type="button" onclick="mTab('control', this)">
+        <span class="m-tab-ico">⚙</span><span>制御・記憶</span>
+      </button>
+    </nav>
+  </div>
+
+  <script src="/mobile.js"></script>
+</body>
+</html>

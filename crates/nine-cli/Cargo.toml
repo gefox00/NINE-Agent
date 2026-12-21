@@ -1,0 +1,22 @@
+[package]
+name = "nine-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nine-agent"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+nine-agent-core.workspace = true
+nine-core-client.workspace = true
+nine-memory.workspace = true
+nine-protocol.workspace = true
+nine-tools.workspace = true
+nine-tui.workspace = true
+nine-web.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

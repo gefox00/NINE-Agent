@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NINE-Agent — Rust 汎用コーディングエージェント IDE</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="loginGate" class="login-gate" style="display:none;">
+    <form class="login-card" onsubmit="return doLogin(event);">
+      <div class="logo big">9A</div>
+      <h1>NINE-Agent</h1>
+      <p class="muted">スマホから接続するには、起動時に設定した Web トークンを入力してください。</p>
+      <input id="tokenInput" type="password" placeholder="Web トークン" autocomplete="current-password" />
+      <button class="btn" type="submit">接続する</button>
+      <div id="loginErr" class="login-err"></div>
+    </form>
+  </div>
+  <div class="ide">
+    <!-- Header -->
+    <header class="hdr">
+      <div class="hdr-left">
+        <span class="logo">9A</span>
+        <div>
+          <div class="title">NINE-Agent Rust Coding Agent IDE</div>
+          <div class="sub" id="wsPath">Workspace: -</div>
+        </div>
+      </div>
+      <div class="hdr-right">
+        <button class="btn sm sec side-toggle" onclick="toggleSide('left')">☰</button>
+        <button class="btn sm sec side-toggle" onclick="toggleSide('right')">🧠</button>
+        <button class="btn sm sec" onclick="newSession()" title="新しいセッション">＋ 新規</button>
+        <button class="btn sm sec" onclick="showLeft('sessions', document.querySelectorAll('.ptab')[1])" title="セッション一覧">🕘 セッション</button>
+        <button class="btn sm sec" onclick="openMobileModal()" title="スマホ接続 QR / URL">📱 スマホ接続</button>
+        <span id="ncPill" class="pill muted">NINE-Core: 確認中...</span>
+        <select id="modeSel" onchange="changeMode(this.value)" title="承認ポリシー">
+          <option value="suggest">suggest (都度確認)</option>
+          <option value="auto-edit" selected>auto-edit (編集自動)</option>
+          <option value="full-auto">full-auto (自律実行)</option>
+        </select>
+        <select id="profileSel" title="NINE-Core プロファイル切替">
+          <option value="CODING">CODING (110t/s)</option>
+          <option value="BALANCED" selected>BALANCED (68t/s)</option>
+          <option value="AGENTIC">AGENTIC (32K)</option>
+          <option value="LONG_CONTEXT">LONG_CONTEXT (128K)</option>
+          <option value="VISION">VISION</option>
+        </select>
+        <button class="btn sm sec" onclick="switchNineProfile()">エンジン切替</button>
+        <button class="btn sm sec" onclick="doUndo()">↩ Undo</button>
+        <button class="btn sm sec" onclick="doCompact()">🗜 圧縮</button>
+      </div>
+    </header>
+
+    <!-- Left Pane: Files & Sessions -->
+    <aside class="pane left-pane">
+      <div class="pane-tabs">
+        <button class="ptab active" onclick="showLeft('files', this)">📁 ファイル</button>
+        <button class="ptab" onclick="showLeft('sessions', this)">🕘 セッション</button>
+        <button class="ptab" onclick="showLeft('tools', this)">🛠 ツール</button>
+      </div>
+      <div id="left-files" class="pane-body active">
+        <div class="row-sm">
+          <span id="curDir" class="mono muted">.</span>
+          <button class="btn xs sec" onclick="loadFiles('.')">ルート</button>
+        </div>
+        <div id="fileList" class="list"></div>
+        <pre id="filePreview" class="code-box" style="display:none;"></pre>
+      </div>
+      <div id="left-sessions" class="pane-body">
+        <div class="row-sm"><span class="muted">セッション</span><span><button class="btn xs sec" onclick="newSession()">＋ 新規</button> <button class="btn xs sec" onclick="loadSessions()">更新</button></span></div>
+        <div id="sessionList" class="list"></div>
+      </div>
+      <div id="left-tools" class="pane-body">
+        <div class="muted" style="margin-bottom:6px;">組み込み Rust ツール一覧（File / Patch / Git / Shell / PC-Use / CDP Browser / Memory / MCP）</div>
+        <div id="toolList" class="list"></div>
+      </div>
+    </aside>
+
+    <!-- Center Pane: Streaming Chat & Tool Cards -->
+    <main class="center-pane">
+      <div class="session-bar">
+        <span class="muted">現在のセッション</span>
+        <b id="activeSessionTitle">-</b>
+        <span id="activeSessionId" class="mono muted">-</span>
+        <span id="activeSessionMeta" class="muted"></span>
+        <span style="flex:1"></span>
+        <button class="btn xs sec" onclick="doCompact()">🗜 圧縮</button>
+        <button class="btn xs sec" onclick="doUndo()">↩ Undo</button>
+      </div>
+      <div id="approvalBanner" class="appr-banner">
+        <div id="approvalText">ツール承認待ち</div>
+        <div class="row-sm">
+          <button class="btn sm ok" onclick="sendApproval('approve_once')">✔ 1回許可</button>
+          <button class="btn sm" onclick="sendApproval('approve_always_for_tool')">★ このツール常時許可</button>
+          <button class="btn sm bad" onclick="sendApproval('deny')">✖ 拒否</button>
+        </div>
+      </div>
+      <div id="chatLog" class="chat-log">
+        <div class="sys-msg">NINE-Agent 起動完了。コード編集・コマンド実行・Windows PC操作・CDP ブラウザ操作・永続記憶検索を自然言語で指示してください。（`/help` でコマンド一覧）</div>
+      </div>
+      <div class="quick-bar">
+        <button class="btn xs sec" onclick="sendQuick('このワークスペースの構成を list_dir と git_status で調べて日本語で要約して')">🔍 プロジェクト把握</button>
+        <button class="btn xs sec" onclick="sendQuick('pc_screenshot と pc_list_windows を使って現在のデスクトップ状況を報告して')">🖥 PC画面確認</button>
+        <button class="btn xs sec" onclick="sendQuick('memory_list で保存済みの永続記憶を確認して')">🧠 記憶確認</button>
+        <button class="btn xs sec" onclick="sendQuick('nine_core_status で現在のGPU・推論エンジン状態を確認して')">⚡ GPU状態</button>
+      </div>
+      <div class="composer">
+        <textarea id="promptInput" placeholder="指示を入力（Ctrl+Enter / Enter で送信、/help でスラッシュコマンド）..." rows="2"></textarea>
+        <button id="sendBtn" class="btn" onclick="sendMessage()">送信</button>
+      </div>
+    </main>
+
+    <!-- Right Pane: Memory Bank & Telemetry & Checkpoints -->
+    <aside class="pane right-pane">
+      <div class="card-sm">
+        <div class="card-h">⚡ NINE-Core 推論エンジン</div>
+        <div id="telBox" class="mono muted">接続確認中...</div>
+      </div>
+
+      <div class="card-sm">
+        <div class="card-h">🧠 永続記憶バンク (SQLite FTS5)</div>
+        <div class="row-sm" style="margin-bottom:6px;">
+          <input id="memSearch" type="text" placeholder="記憶を検索..." oninput="loadMemories()" style="flex:1;" />
+        </div>
+        <details style="margin-bottom:8px;">
+          <summary class="muted" style="cursor:pointer;">＋ 新しい記憶を登録</summary>
+          <div style="display:grid;gap:5px;margin-top:6px;">
+            <input id="memTitle" type="text" placeholder="タイトル" />
+            <textarea id="memContent" rows="2" placeholder="記憶内容（ルール・設計決定・解決策など）"></textarea>
+            <div class="row-sm">
+              <select id="memCat">
+                <option value="decision">decision</option>
+                <option value="fact">fact</option>
+                <option value="preference">preference</option>
+                <option value="codebase">codebase</option>
+                <option value="error_fix">error_fix</option>
+              </select>
+              <label class="muted"><input id="memPin" type="checkbox" checked /> 常時注入</label>
+              <button class="btn xs ok" onclick="addMemory()">保存</button>
+            </div>
+          </div>
+        </details>
+        <div id="memList" class="list" style="max-height:260px;overflow-y:auto;"></div>
+      </div>
+
+      <div class="card-sm">
+        <div class="card-h">↩ ファイル変更チェックポイント</div>
+        <div id="cpList" class="list" style="max-height:150px;overflow-y:auto;"></div>
+      </div>
+    </aside>
+  </div>
+  <!-- Smartphone Access Modal -->
+  <div id="mobileModal" class="login-gate" style="display:none;" onclick="if(event.target===this)closeMobileModal()">
+    <div class="login-card" style="width:min(440px,100%);">
+      <div class="row-sm">
+        <h1 style="font-size:1.05rem;">📱 スマホアクセス接続情報</h1>
+        <button class="btn xs sec" type="button" onclick="closeMobileModal()">閉じる</button>
+      </div>
+      <div id="mobileModalBody" class="muted">読込中...</div>
+      <div id="mobileModalQr" style="display:flex;justify-content:center;"></div>
+      <div class="row-sm" style="justify-content:center;gap:8px;margin-top:4px;">
+        <button class="btn sm" type="button" onclick="copyMobileUrl()">📋 URLをコピー</button>
+        <a class="btn sm sec" href="/m" target="_blank" style="text-decoration:none;">📱 モバイルUIを開く</a>
+      </div>
+    </div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

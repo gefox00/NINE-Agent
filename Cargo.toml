@@ -1,0 +1,58 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nine-protocol",
+    "crates/nine-memory",
+    "crates/nine-tools",
+    "crates/nine-core-client",
+    "crates/nine-agent-core",
+    "crates/nine-tui",
+    "crates/nine-web",
+    "crates/nine-cli",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "json"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = "0.28"
+futures-util = "0.3"
+ignore = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+ratatui = "0.29"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+similar = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.26"
+uuid = { version = "1", features = ["v4", "serde"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+nine-protocol = { path = "crates/nine-protocol" }
+nine-memory = { path = "crates/nine-memory" }
+nine-tools = { path = "crates/nine-tools" }
+nine-core-client = { path = "crates/nine-core-client" }
+nine-agent-core = { path = "crates/nine-agent-core" }
+nine-tui = { path = "crates/nine-tui" }
+nine-web = { path = "crates/nine-web" }

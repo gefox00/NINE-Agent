@@ -1,0 +1,19 @@
+[package]
+name = "nine-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+nine-agent-core.workspace = true
+nine-protocol.workspace = true
+qrcode.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+uuid.workspace = true

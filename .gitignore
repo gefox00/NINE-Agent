@@ -1,0 +1,8 @@
+/target/
+**/*.rs.bk
+*.pdb
+.nine-agent/
+logs/
+*.log
+*.db
+*.db-*

@@ -350,47 +350,45 @@ FOX_BAB_PROGRAM = {
         {"id": "paw_fr", "type": "ellipsoid", "op": "union", "semantic_role": "paw", "radii": [0.021, 0.031, 0.014], "blend": 0.014, "transform": {"location": [0.068, -0.175, 0.014]}},
         {"id": "paw_hl", "type": "ellipsoid", "op": "union", "semantic_role": "paw", "radii": [0.021, 0.031, 0.014], "blend": 0.014, "transform": {"location": [-0.072, 0.195, 0.014]}},
         {"id": "paw_hr", "type": "ellipsoid", "op": "union", "semantic_role": "paw", "radii": [0.021, 0.031, 0.014], "blend": 0.014, "transform": {"location": [0.072, 0.195, 0.014]}},
-        {"id": "tail", "type": "sweep", "op": "union", "semantic_role": "tail", "points": [[0.0, 0.27, 0.35], [0.0, 0.44, 0.38], [0.0, 0.64, 0.33], [0.0, 0.81, 0.25]], "radii": [0.044, 0.078, 0.068, 0.018], "blend": 0.045},
+        {"id": "tail", "type": "sweep", "op": "union", "semantic_role": "tail", "points": [[0.0, 0.25, 0.35], [0.0, 0.35, 0.37], [0.0, 0.46, 0.375], [0.0, 0.58, 0.35], [0.0, 0.70, 0.305], [0.0, 0.82, 0.245]], "radii": [0.044, 0.066, 0.080, 0.074, 0.048, 0.016], "blend": 0.045},
     ],
 }
 
 # Mode C: sand3d declarative parametric fox base mesh (all lengths in mm -> exported in m!)
 FOX_SAND3D_CODE = """
 def build(s3d):
-    chest = s3d.at(s3d.sphere("chest", 210), 0, -100, 235, scale=(0.88, 1.38, 0.98))
-    lumbar = s3d.at(s3d.sphere("lumbar", 190), 0, 155, 255, scale=(0.88, 1.45, 0.96))
-    neck = s3d.loft("neck", s3d.station(0, 130, 125), s3d.station(110, 106, 102, y=-45), s3d.station(200, 92, 88, y=-90), tip="round")
-    neck = s3d.at(s3d.transform(neck, rx=-34), 0, -165, 360)
-    cranium = s3d.at(s3d.sphere("cranium", 140), 0, -335, 435, scale=(0.98, 1.08, 0.88))
-    cl = s3d.at(s3d.sphere("cheek_l", 92), -44, -355, 442)
-    cr = s3d.at(s3d.sphere("cheek_r", 92), 44, -355, 442)
-    mz = s3d.loft("muzzle", s3d.station(0, 76, 64), s3d.station(65, 50, 42, y=-6), s3d.station(125, 26, 22, y=-10), tip="round")
-    mz = s3d.at(s3d.transform(mz, rx=-90), 0, -370, 492)
-    tail = s3d.loft("tail",
-        s3d.station(0, 88, 84, y=0),
-        s3d.station(170, 156, 148, y=32),
-        s3d.station(370, 132, 124, y=-18),
-        s3d.station(540, 34, 34, y=-90), tip="round")
-    tail = s3d.at(s3d.transform(tail, rx=90), 0, 265, 355)
-    body = s3d.blend(chest, lumbar, neck, cranium, cl, cr, mz, tail, r=24)
+    chest = s3d.at(s3d.sphere("chest", 206), 0, -100, 240, scale=(0.90, 1.38, 0.96))
+    lumbar = s3d.at(s3d.sphere("lumbar", 190), 0, 155, 258, scale=(0.88, 1.42, 0.92))
+    neck_path = s3d.spline([(0, -155, 365), (0, -235, 425), (0, -305, 482)])
+    neck = s3d.sweep("neck", s3d.circle(134), neck_path, scale=0.68)
+    cranium = s3d.at(s3d.sphere("cranium", 138), 0, -335, 442, scale=(0.96, 1.08, 0.86))
+    cl = s3d.at(s3d.sphere("cheek_l", 90), -44, -352, 445)
+    cr = s3d.at(s3d.sphere("cheek_r", 90), 44, -352, 445)
+    mz_path = s3d.spline([(0, -365, 492), (0, -435, 480), (0, -505, 472)])
+    mz = s3d.sweep("muzzle", s3d.circle(78), mz_path, scale=0.34)
+    tail_path = s3d.spline([(0, 255, 352), (0, 385, 378), (0, 540, 365), (0, 690, 315), (0, 825, 250)])
+    tail = s3d.sweep("tail", s3d.circle(110), tail_path, scale=0.32)
+    el = s3d.sweep("ear_l", s3d.ellipse(48, 34), s3d.spline([(-42, -315, 530), (-58, -312, 578), (-66, -308, 612)]), scale=0.30)
+    er = s3d.sweep("ear_r", s3d.ellipse(48, 34), s3d.spline([(42, -315, 530), (58, -312, 578), (66, -308, 612)]), scale=0.30)
+    body = s3d.blend(chest, lumbar, neck, cranium, cl, cr, mz, tail, el, er, r=24)
 
-    def make_leg(name, x, y0, knee_dy, hock_dy, paw_dy, r_top):
-        leg = s3d.loft(name,
-            s3d.station(0, 36, 52, y=paw_dy-12),
-            s3d.station(105, 40, 42, y=hock_dy),
-            s3d.station(215, 54, 58, y=knee_dy),
-            s3d.station(325, r_top*2, r_top*2.1, y=0), tip="round")
-        return s3d.at(leg, x, y0, 0)
+    def make_leg(name, x, y_pts, z_pts, d_top):
+        p = s3d.spline([(x, y, z) for y, z in zip(y_pts, z_pts)])
+        return s3d.sweep(name, s3d.circle(d_top), p, scale=0.40)
 
     legs = [
-        make_leg("fl", -68, -155, -28, 12, -8, 42),
-        make_leg("fr",  68, -155, -28, 12, -8, 42),
-        make_leg("hl", -72,  195, -45, 55, 12, 52),
-        make_leg("hr",  72,  195, -45, 55, 12, 52),
+        make_leg("fl", -68, [-150, -180, -140, -162], [305, 200, 100, 18], 78),
+        make_leg("fr",  68, [-150, -180, -140, -162], [305, 200, 100, 18], 78),
+        make_leg("hl", -72, [190, 150, 248, 210], [315, 210, 120, 18], 96),
+        make_leg("hr",  72, [190, 150, 248, 210], [315, 210, 120, 18], 96),
     ]
-    el = s3d.at(s3d.loft("ear_l", s3d.station(0, 50, 36), s3d.station(48, 38, 22), s3d.station(82, 14, 10), tip="round"), -44, -315, 535)
-    er = s3d.at(s3d.loft("ear_r", s3d.station(0, 50, 36), s3d.station(48, 38, 22), s3d.station(82, 14, 10), tip="round"),  44, -315, 535)
-    fox = s3d.blend(body, *legs, el, er, r=14)
+    paws = [
+        s3d.at(s3d.sphere("pfl", 42), -68, -172, 0, scale=(1.0, 1.4, 0.65)),
+        s3d.at(s3d.sphere("pfr", 42),  68, -172, 0, scale=(1.0, 1.4, 0.65)),
+        s3d.at(s3d.sphere("phl", 42), -72,  198, 0, scale=(1.0, 1.4, 0.65)),
+        s3d.at(s3d.sphere("phr", 42),  72,  198, 0, scale=(1.0, 1.4, 0.65)),
+    ]
+    fox = s3d.blend(body, *legs, *paws, r=14)
     s3d.smooth(fox)
     s3d.material(fox, "velvet", color="#c66931", roughness=0.88)
     return fox
@@ -481,15 +479,11 @@ def main() -> int:
         "bounds": {"min": [-0.20, -0.58, -0.04], "max": [0.20, 0.38, 0.64]},
         "nodes": [n for n in FOX_BAB_PROGRAM["nodes"] if n["id"] != "tail"],
     }
-    hy_core = run_bab_program(hybrid_core_prog, "fox_hybrid_core", BENCH_ROOT / "hybrid", meshing_mode="adaptive_dual")
+    hy_core = run_bab_program(hybrid_core_prog, "fox_hybrid_core", BENCH_ROOT / "hybrid", meshing_mode="uniform", resolution=56)
     hy_tail_code = """
 def build(s3d):
-    tail = s3d.loft("hybrid_tail",
-        s3d.station(0, 88, 84, y=0),
-        s3d.station(160, 165, 152, y=38),
-        s3d.station(360, 145, 130, y=-12),
-        s3d.station(550, 32, 32, y=-95), tip="round")
-    tail = s3d.at(s3d.transform(tail, rx=90), 0, 265, 355)
+    tail_path = s3d.spline([(0, 245, 348), (0, 380, 378), (0, 535, 368), (0, 690, 315), (0, 825, 248)])
+    tail = s3d.sweep("hybrid_tail", s3d.circle(130), tail_path, scale=0.28)
     s3d.smooth(tail)
     s3d.material(tail, "velvet", color="#c66931", roughness=0.88)
     return tail
@@ -501,16 +495,25 @@ bpy.ops.import_scene.gltf(filepath=r"{hy_core['glb_path']}")
 core_objs = [o for o in bpy.data.objects if o.type == "MESH"]
 bpy.ops.import_scene.gltf(filepath=r"{hy_tail['glb_path']}")
 tail_objs = [o for o in bpy.data.objects if o.type == "MESH" and o not in core_objs]
-# Apply distinct anatomical color-blocking polish in Blender Native
-mat_fur = bpy.data.materials.new("RedFoxCoat"); mat_fur.diffuse_color = (0.76, 0.36, 0.14, 1.0)
-mat_tip = bpy.data.materials.new("TailTipWhite"); mat_tip.diffuse_color = (0.94, 0.91, 0.87, 1.0)
+# Apply distinct anatomical color-blocking polish in Blender Native (including Principled BSDF Base Color!)
+def mk_mat(name, rgba):
+    m = bpy.data.materials.new(name)
+    m.diffuse_color = rgba
+    m.use_nodes = True
+    for n in m.node_tree.nodes:
+        if n.type == "BSDF_PRINCIPLED":
+            n.inputs["Base Color"].default_value = rgba
+            n.inputs["Roughness"].default_value = 0.85
+    return m
+mat_fur = mk_mat("RedFoxCoat", (0.74, 0.31, 0.11, 1.0))
+mat_tip = mk_mat("TailTipWhite", (0.94, 0.91, 0.87, 1.0))
 for o in core_objs:
     o.data.materials.clear(); o.data.materials.append(mat_fur)
 for o in tail_objs:
     o.data.materials.clear(); o.data.materials.append(mat_fur)
     o.data.materials.append(mat_tip)
     for poly in o.data.polygons:
-        if poly.center.y > 0.68:
+        if poly.center.y > 0.72:
             poly.material_index = 1
 """
         hy_asm = run_blender_native_code(assemble_code, BENCH_ROOT / "hybrid" / "fox_hybrid.blend", BENCH_ROOT / "hybrid" / "fox_hybrid.glb")

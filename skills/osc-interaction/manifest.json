@@ -1,0 +1,44 @@
+{
+  "id": "osc-interaction",
+  "name": "OSC Interaction",
+  "version": "1.0.0",
+  "description": "Send/receive VRChat OSC 1.0 state/ChatBox/allowlisted parameters strictly over loopback with rate limiting and kill switch.",
+  "tags": [
+    "vrchat",
+    "osc",
+    "chatbox"
+  ],
+  "triggers": [
+    "osc",
+    "chatbox",
+    "アバター状態"
+  ],
+  "required_tools": [
+    "osc_send_state",
+    "osc_listen_once"
+  ],
+  "required_permissions": [
+    "system_action"
+  ],
+  "dependencies": [
+    "Loopback UDP 127.0.0.1:9000/9001"
+  ],
+  "supported_platforms": [
+    "windows"
+  ],
+  "input_schema": {
+    "type": "object"
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "validation": "Manifest check + live Phase 16 hardware E2E verification required before activation.",
+  "confidence": 0.65,
+  "success_count": 0,
+  "failure_count": 0,
+  "last_verified": "2026-12-22T14:49:57Z",
+  "source": "Project SEPT Creative Engineering Toolchain Expansion",
+  "lifecycle": "validated",
+  "revision_number": 1,
+  "updated_at": "2026-12-22T14:49:57Z"
+}

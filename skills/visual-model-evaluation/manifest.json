@@ -1,0 +1,45 @@
+{
+  "id": "visual-model-evaluation",
+  "name": "Visual Model Evaluation",
+  "version": "1.0.0",
+  "description": "Evaluate 3D render PNGs with separated mechanical metrics (bbox, symmetry IoU, colors, edges) and honest VLM gating.",
+  "tags": [
+    "vision",
+    "blender",
+    "qa",
+    "evaluation"
+  ],
+  "triggers": [
+    "visual eval",
+    "シルエット",
+    "視覚評価"
+  ],
+  "required_tools": [
+    "vision_eval_image",
+    "blender_render"
+  ],
+  "required_permissions": [
+    "read_only"
+  ],
+  "dependencies": [
+    "image crate + optional NINE-Core VISION"
+  ],
+  "supported_platforms": [
+    "windows"
+  ],
+  "input_schema": {
+    "type": "object"
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "validation": "Manifest check + live Phase 16 hardware E2E verification required before activation.",
+  "confidence": 0.85,
+  "success_count": 1,
+  "failure_count": 0,
+  "last_verified": "2026-12-22T14:49:57Z",
+  "source": "Project SEPT Creative Engineering Toolchain Expansion",
+  "lifecycle": "active",
+  "revision_number": 1,
+  "updated_at": "2026-12-22T14:49:57Z"
+}

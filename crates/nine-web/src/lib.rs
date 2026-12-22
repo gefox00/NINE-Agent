@@ -9,6 +9,7 @@
 //! - Explicit `session_id` on `Send` & `Cancel` (eliminating global `active_session_id` races)
 //! - Strictly read-only `GET /api/sessions/{id}`
 
+pub mod hive_routes;
 pub mod sept_routes;
 
 use anyhow::Result;
@@ -350,8 +351,12 @@ pub fn build_router_with_state(state: AppState) -> Router {
             "/api/sessions/{id}/context/resend",
             post(api_session_context_resend),
         )
-        .route("/api/artifacts/{filename}", get(api_artifact));
+        .route("/api/artifacts/{filename}", get(api_artifact))
+        .route("/api/workspace-media", get(api_workspace_media))
+        .route("/api/search/status", get(api_search_status))
+        .route("/api/integrations/status", get(api_integrations_status));
     let router = sept_routes::attach_sept_routes(router);
+    let router = hive_routes::attach_hive_routes(router);
     router
         .layer(from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state)
@@ -2601,6 +2606,167 @@ async fn api_session_context_resend(
     }
 }
 
+async fn api_search_status() -> Json<Value> {
+    let snap = nine_tools::web_search::global_search_router().status_snapshot();
+    Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({ "providers": [] })))
+}
+
+async fn api_integrations_status(State(state): State<AppState>) -> Json<Value> {
+    let rt = state.runtime;
+    let mcp = rt.tool_ctx.mcp.status_snapshot().await;
+    let editors = nine_tools::creative_tools::discover_unity_editors();
+    let vcc_count = nine_tools::creative_tools::read_vcc_user_projects().len();
+    let caps = rt.tool_ctx.llm_client.fetch_core_capabilities().await;
+    let blender_exe =
+        nine_tools::blender_tools::find_blender_binary().map(|p| p.display().to_string());
+    let skills = nine_tools::skills::list_skills(&rt.config.workspace);
+    let active_skills = skills
+        .iter()
+        .filter(|s| s.lifecycle == nine_protocol::SkillLifecycleState::Active)
+        .count();
+    let osc_disabled = std::env::var("SEPT_OSC_DISABLED").as_deref() == Ok("1");
+    Json(json!({
+        "mcp": mcp,
+        "unity": {
+            "editors": editors,
+            "vcc_project_count": vcc_count,
+            "vcc_read_only_protected": true,
+        },
+        "blender": {
+            "available": blender_exe.is_some(),
+            "path": blender_exe,
+        },
+        "vision": {
+            "vlm_active": caps.vision_active,
+            "mmproj_on_disk": caps.vision_mmproj_on_disk,
+            "mechanical_eval_available": true,
+        },
+        "osc": {
+            "mode": "loopback_udp_only",
+            "default_target": "127.0.0.1:9000",
+            "disabled": osc_disabled,
+        },
+        "skills_total": skills.len(),
+        "skills_active": active_skills,
+        "tool_count": rt.registry.names().len(),
+    }))
+}
+
+async fn api_workspace_media(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let rt = state.runtime;
+    let raw = q.get("path").map(|s| s.trim()).unwrap_or("");
+    if raw.is_empty() || raw.contains('\0') {
+        return (StatusCode::BAD_REQUEST, "Missing path").into_response();
+    }
+    let lower_raw = raw.to_ascii_lowercase();
+    if lower_raw.starts_with("http://")
+        || lower_raw.starts_with("https://")
+        || lower_raw.starts_with("javascript:")
+        || lower_raw.starts_with("data:")
+        || lower_raw.starts_with("file:")
+    {
+        return (StatusCode::BAD_REQUEST, "Unsupported path scheme").into_response();
+    }
+    // Strip leading ./ or /api/artifacts/ prefix if accidentally passed
+    let normalized = raw.replace('\\', "/");
+    let rel = normalized
+        .strip_prefix("./")
+        .unwrap_or(&normalized)
+        .trim_start_matches('/');
+    if rel
+        .split('/')
+        .any(|seg| seg == ".." || seg.eq_ignore_ascii_case(".git"))
+    {
+        return (StatusCode::FORBIDDEN, "Invalid path segment").into_response();
+    }
+
+    let ws_canon = match std::fs::canonicalize(&rt.config.workspace) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "Workspace unavailable").into_response(),
+    };
+    let art_canon = std::fs::canonicalize(&rt.config.artifacts_dir).ok();
+
+    let candidate_path = {
+        let p_raw = std::path::Path::new(raw);
+        if p_raw.is_absolute() {
+            Some(p_raw.to_path_buf())
+        } else {
+            let in_art = rt.config.artifacts_dir.join(rel);
+            let in_ws = rt.config.workspace.join(rel);
+            if in_art.is_file() {
+                Some(in_art)
+            } else if in_ws.is_file() {
+                Some(in_ws)
+            } else {
+                None
+            }
+        }
+    };
+
+    let Some(cand) = candidate_path else {
+        return (StatusCode::NOT_FOUND, "Media not found").into_response();
+    };
+    let Ok(target_canon) = std::fs::canonicalize(&cand) else {
+        return (StatusCode::NOT_FOUND, "Media not found").into_response();
+    };
+    let allowed_root = target_canon.starts_with(&ws_canon)
+        || art_canon
+            .as_ref()
+            .map(|a| target_canon.starts_with(a))
+            .unwrap_or(false);
+    if !allowed_root || !target_canon.is_file() {
+        return (StatusCode::FORBIDDEN, "Path outside workspace").into_response();
+    }
+
+    let ext = target_canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let content_type = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "mp4" => "video/mp4",
+        _ => return (StatusCode::FORBIDDEN, "Unsupported media type").into_response(),
+    };
+
+    let force_download = q
+        .get("download")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
+    match std::fs::read(&target_canon) {
+        Ok(bytes) => {
+            let mut resp = (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::CACHE_CONTROL, "private, max-age=30"),
+                ],
+                bytes,
+            )
+                .into_response();
+            if force_download {
+                let fname = target_canon
+                    .file_name()
+                    .map(|s| s.to_string_lossy().replace('"', "_"))
+                    .unwrap_or_else(|| format!("media.{ext}"));
+                if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{fname}\""))
+                {
+                    resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+                }
+            }
+            resp
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "Media unreadable").into_response(),
+    }
+}
+
 async fn api_artifact(
     State(state): State<AppState>,
     AxPath(filename): AxPath<String>,
@@ -2752,6 +2918,13 @@ mod tests {
 
         let mem_resp = http_get(addr, "/api/memory").await;
         assert!(mem_resp.starts_with("HTTP/1.1 200 OK"));
+
+        let search_st = http_get(addr, "/api/search/status").await;
+        assert!(
+            search_st.starts_with("HTTP/1.1 200 OK")
+                && search_st.contains("wikimedia_commons")
+                && search_st.contains("duckduckgo_html")
+        );
 
         // Verify RAG REST API: add note -> hybrid search -> delete
         let rag_note = http_req(
@@ -3390,6 +3563,91 @@ mod tests {
         assert_eq!(final_msgs.len(), 2);
         assert_eq!(final_msgs[0].content.as_deref(), Some("hello again"));
         assert_eq!(final_msgs[1].content.as_deref(), Some("resent reply"));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_workspace_media_nested_and_traversal_blocked() {
+        let tmp = std::env::temp_dir().join(format!("nine_web_media_{}", uuid::Uuid::new_v4()));
+        let nested_art = tmp.join("artifacts").join("sub").join("renders");
+        let ws_img_dir = tmp.join("renders");
+        std::fs::create_dir_all(&nested_art).unwrap();
+        std::fs::create_dir_all(&ws_img_dir).unwrap();
+        // Minimal 1x1 PNG bytes
+        let png_bytes: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+        std::fs::write(nested_art.join("front.png"), png_bytes).unwrap();
+        std::fs::write(ws_img_dir.join("out.jpg"), [0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+        std::fs::write(tmp.join("evil.svg"), "<svg><script>alert(1)</script></svg>").unwrap();
+        std::fs::write(tmp.join("secret.txt"), "nope").unwrap();
+
+        let cfg = AgentConfig::for_workspace(tmp.clone());
+        let rt = AgentRuntime::new(cfg).unwrap();
+        let state = AppState::new(rt, Some("m-tok".to_string()));
+        let app = build_router_with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let auth = "Authorization: Bearer m-tok\r\n";
+        let unauth = http_req(
+            addr,
+            "GET",
+            "/api/workspace-media?path=artifacts/sub/renders/front.png",
+            "",
+            "",
+        )
+        .await;
+        assert!(unauth.starts_with("HTTP/1.1 401"));
+
+        let ok_art = http_req(
+            addr,
+            "GET",
+            "/api/workspace-media?path=artifacts/sub/renders/front.png",
+            auth,
+            "",
+        )
+        .await;
+        assert!(
+            ok_art.starts_with("HTTP/1.1 200 OK") && ok_art.contains("image/png"),
+            "nested artifact png failed: {ok_art}"
+        );
+
+        let ok_ws = http_req(
+            addr,
+            "GET",
+            "/api/workspace-media?path=renders/out.jpg",
+            auth,
+            "",
+        )
+        .await;
+        assert!(ok_ws.starts_with("HTTP/1.1 200 OK") && ok_ws.contains("image/jpeg"));
+
+        let bad_trav = http_req(
+            addr,
+            "GET",
+            "/api/workspace-media?path=../secret.png",
+            auth,
+            "",
+        )
+        .await;
+        assert!(bad_trav.starts_with("HTTP/1.1 403"));
+
+        let bad_svg = http_req(addr, "GET", "/api/workspace-media?path=evil.svg", auth, "").await;
+        assert!(bad_svg.starts_with("HTTP/1.1 403"));
+
+        let bad_txt = http_req(
+            addr,
+            "GET",
+            "/api/workspace-media?path=secret.txt",
+            auth,
+            "",
+        )
+        .await;
+        assert!(bad_txt.starts_with("HTTP/1.1 403"));
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);

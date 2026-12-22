@@ -1,0 +1,46 @@
+{
+  "id": "reference-image-collection",
+  "name": "Reference Image Collection",
+  "version": "1.0.0",
+  "description": "Collect and store validated raster reference images into artifacts/research_refs/ using free public APIs.",
+  "tags": [
+    "research",
+    "images",
+    "reference",
+    "3d"
+  ],
+  "triggers": [
+    "reference image",
+    "参考画像",
+    "資料集め"
+  ],
+  "required_tools": [
+    "web_image_search",
+    "web_search",
+    "rag_research"
+  ],
+  "required_permissions": [
+    "read_only"
+  ],
+  "dependencies": [
+    "SearXNG / Wikipedia Page Images"
+  ],
+  "supported_platforms": [
+    "windows"
+  ],
+  "input_schema": {
+    "type": "object"
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "validation": "Manifest check + live Phase 16 hardware E2E verification required before activation.",
+  "confidence": 0.85,
+  "success_count": 1,
+  "failure_count": 0,
+  "last_verified": "2026-12-22T14:49:57Z",
+  "source": "Project SEPT Creative Engineering Toolchain Expansion",
+  "lifecycle": "active",
+  "revision_number": 1,
+  "updated_at": "2026-12-22T14:49:57Z"
+}

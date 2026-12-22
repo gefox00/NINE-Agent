@@ -1,0 +1,46 @@
+{
+  "id": "vrchat-avatar-authoring",
+  "name": "VRChat Avatar Authoring",
+  "version": "1.0.0",
+  "description": "Author and verify VRChat avatar structures (Descriptor, Humanoid, Expression Params/Menu, PhysBone, MA/NDMF) without uploading.",
+  "tags": [
+    "vrchat",
+    "avatar",
+    "ndmf",
+    "ma"
+  ],
+  "triggers": [
+    "avatar",
+    "アバター改変",
+    "expression menu"
+  ],
+  "required_tools": [
+    "vcc_list_projects",
+    "vrc_avatar_audit",
+    "vrc_upload_guard"
+  ],
+  "required_permissions": [
+    "read_only"
+  ],
+  "dependencies": [
+    "VRChat SDK Avatars 3.x"
+  ],
+  "supported_platforms": [
+    "windows"
+  ],
+  "input_schema": {
+    "type": "object"
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "validation": "Manifest check + live Phase 16 hardware E2E verification required before activation.",
+  "confidence": 0.65,
+  "success_count": 0,
+  "failure_count": 0,
+  "last_verified": "2026-12-22T14:49:57Z",
+  "source": "Project SEPT Creative Engineering Toolchain Expansion",
+  "lifecycle": "validated",
+  "revision_number": 1,
+  "updated_at": "2026-12-22T14:49:57Z"
+}

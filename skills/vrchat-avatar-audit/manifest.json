@@ -1,0 +1,45 @@
+{
+  "id": "vrchat-avatar-audit",
+  "name": "VRChat Avatar Audit",
+  "version": "1.0.0",
+  "description": "Audit VRChat avatar descriptors, 256-bit parameter budgets, 8-control menus, PhysBones, and Quest/PC rank heuristics.",
+  "tags": [
+    "vrchat",
+    "avatar",
+    "audit",
+    "quest"
+  ],
+  "triggers": [
+    "avatar audit",
+    "アバター監査",
+    "perf rank"
+  ],
+  "required_tools": [
+    "vrc_avatar_audit",
+    "vcc_list_projects"
+  ],
+  "required_permissions": [
+    "read_only"
+  ],
+  "dependencies": [
+    "VRChat SDK Avatars 3.x"
+  ],
+  "supported_platforms": [
+    "windows"
+  ],
+  "input_schema": {
+    "type": "object"
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "validation": "Manifest check + live Phase 16 hardware E2E verification required before activation.",
+  "confidence": 0.85,
+  "success_count": 1,
+  "failure_count": 0,
+  "last_verified": "2026-12-22T14:49:57Z",
+  "source": "Project SEPT Creative Engineering Toolchain Expansion",
+  "lifecycle": "active",
+  "revision_number": 1,
+  "updated_at": "2026-12-22T14:49:57Z"
+}

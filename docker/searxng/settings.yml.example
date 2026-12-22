@@ -1,0 +1,16 @@
+# Copy to settings.yml and replace secret_key with a random 64-hex string
+# (scripts/start_searxng.ps1 generates settings.yml automatically).
+use_default_settings: true
+
+server:
+  bind_address: "0.0.0.0"
+  secret_key: "REPLACE_WITH_RANDOM_HEX_SECRET"
+  limiter: false
+  image_proxy: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  formats:
+    - html
+    - json

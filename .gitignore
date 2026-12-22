@@ -6,3 +6,11 @@ logs/
 *.log
 *.db
 *.db-*
+docker/searxng/settings.yml
+docker/searxng/.env
+/artifacts/
+*.blend
+*.glb
+/research/
+/imoduru/
+/imozuru/

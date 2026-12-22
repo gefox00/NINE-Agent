@@ -1,0 +1,60 @@
+{
+  "entities": {
+    "operation.nine_agent_core::run_turn_request": {
+      "signatures": {
+        "crates::nine-agent-core::src::lib::AgentRuntime::run_turn_request": {
+          "file": "crates/nine-agent-core/src/lib.rs",
+          "signature_hash": "473a6e65b398c54af21d46fcef51d3728001caf9e200660f84513121752de2f5"
+        }
+      }
+    },
+    "operation.nine_context::compact_messages": {
+      "signatures": {
+        "crates::nine-context::src::lib::ContextManager::compact_messages": {
+          "file": "crates/nine-context/src/lib.rs",
+          "signature_hash": "99355dddbd7017ef16762a700be342b43c2d4033a79e0c5e464ecfd7b336b4cd"
+        }
+      }
+    },
+    "operation.nine_core_client::chat_stream_cancellable": {
+      "signatures": {
+        "crates::nine-core-client::src::lib::LlmClient::chat_stream_cancellable": {
+          "file": "crates/nine-core-client/src/lib.rs",
+          "signature_hash": "3e7bb251169156381ceca696ba5f11fb9a98f7f4a5118ef495114d84ccf0f9af"
+        }
+      }
+    },
+    "operation.nine_memory::open": {
+      "signatures": {
+        "crates::nine-memory::src::lib::AgentStore::open": {
+          "file": "crates/nine-memory/src/lib.rs",
+          "signature_hash": "c30c18f3b315e94a45745eb635536f5ec4b6615c1705bc61f77b1a53bdf4a7f4"
+        }
+      }
+    },
+    "operation.nine_protocol::turn_request": {
+      "signatures": {
+        "crates::nine-protocol::src::lib::TurnRequest::new": {
+          "file": "crates/nine-protocol/src/lib.rs",
+          "signature_hash": "99c4b6f3dea1aa5f3b60efbd4e48a82cdd47ce42cccdae4278712138adf4c778"
+        }
+      }
+    },
+    "operation.nine_tools::register": {
+      "signatures": {
+        "crates::nine-tools::src::lib::ToolRegistry::register": {
+          "file": "crates/nine-tools/src/lib.rs",
+          "signature_hash": "2997aa4ff27fb89634ff96a376e2d81a7b6f32f56c3337e1879aafeb1e798c7c"
+        }
+      }
+    },
+    "operation.nine_tui::run_tui": {
+      "signatures": {
+        "crates::nine-tui::src::lib::run_tui": {
+          "file": "crates/nine-tui/src/lib.rs",
+          "signature_hash": "005b6931bd6eb81881c75a11d9333dcd5fada955594583a0bdedaa6f700eda7a"
+        }
+      }
+    }
+  }
+}

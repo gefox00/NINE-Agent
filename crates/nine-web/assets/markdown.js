@@ -41,6 +41,85 @@
     return null;
   }
 
+  function isImagePath(raw) {
+    return /\.(?:png|jpe?g|webp|gif)(?:[?#].*)?$/i.test(String(raw || "").trim());
+  }
+
+  function mediaUrlForPath(raw) {
+    const t = String(raw || "").trim();
+    if (!t) return null;
+    if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(t)) {
+      return t;
+    }
+    const lower = t.toLowerCase();
+    if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("/")) {
+      return t;
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(t) && !/^[a-z]:[\\/]/i.test(t)) {
+      return null;
+    }
+    const norm = t.replace(/\\/g, "/");
+    if (norm.split("/").some((seg) => seg === "..")) {
+      return null;
+    }
+    if (!isImagePath(norm)) {
+      return null;
+    }
+    return `/api/workspace-media?path=${encodeURIComponent(t)}`;
+  }
+
+  function sanitizeImageUrl(raw) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) return null;
+    const compact = trimmed.replace(/[\u0000-\u001f\u007f\s]+/g, "");
+    const lower = compact.toLowerCase();
+    if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=]+$/i.test(compact)) {
+      return trimmed;
+    }
+    if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("/")) {
+      return trimmed;
+    }
+    return mediaUrlForPath(trimmed);
+  }
+
+  function extractImageRefs(text, maxCount = 12) {
+    const src = String(text || "");
+    if (!src) return [];
+    const seen = new Set();
+    const out = [];
+    const pushRef = (rawPath, labelRaw) => {
+      if (out.length >= maxCount) return;
+      const cleaned = String(rawPath || "").trim().replace(/[),.;:!?。、」』）\]】]+$/, "");
+      if (!cleaned) return;
+      const url = sanitizeImageUrl(cleaned);
+      if (!url) return;
+      if (seen.has(url)) return;
+      seen.add(url);
+      const label = labelRaw || cleaned.split(/[\\/]/).pop() || "image";
+      out.push({ url, label, raw: cleaned });
+    };
+
+    // 1. Explicit Markdown images ![alt](url)
+    for (const m of src.matchAll(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)/g)) {
+      pushRef(m[2], m[1]);
+    }
+    // 2. Explicit API media/artifact URLs
+    for (const m of src.matchAll(/\/api\/(?:artifacts\/[^\s"'`<>()]+|workspace-media\?[^\s"'`<>()]+)/gi)) {
+      pushRef(m[0], null);
+    }
+    // 3. Inline code / quoted / whitespace-bounded paths ending in raster image extensions
+    for (const m of src.matchAll(/`([^`\r\n]+?\.(?:png|jpe?g|webp|gif))`/gi)) {
+      pushRef(m[1], null);
+    }
+    for (const m of src.matchAll(/(?:[A-Za-z]:\\(?:[^\s"'`<>|*?\r\n]+\\)*[^\s"'`<>|*?\r\n]+\.(?:png|jpe?g|webp|gif))/gi)) {
+      pushRef(m[0], null);
+    }
+    for (const m of src.matchAll(/(?:^|[\s"'(\[「（])((?:artifacts|renders|screenshots|images|outputs?|captures?)[\\/][^\s"'`<>()\[\]「」『』（）]+\.(?:png|jpe?g|webp|gif))/gim)) {
+      pushRef(m[1], null);
+    }
+    return out;
+  }
+
   function renderDiffLines(code) {
     return String(code || "")
       .split("\n")
@@ -118,7 +197,8 @@
     // 2. Escape remaining raw HTML (blocks all raw HTML/XSS injection)
     work = escHtml(work);
 
-    // 3. Markdown links [label](url) supporting balanced parentheses in URLs
+    // 3. Markdown images ![alt](url) and links [label](url) supporting balanced parens
+    work = replaceImages(work, stash);
     work = replaceLinks(work, stash);
 
     // 4. Bare http/https autolinks (stashed so punctuation/underscores in URLs aren't italicized!)
@@ -155,6 +235,45 @@
     // 6. Restore stashed inline code & links
     work = work.replace(/\u0000MDPH(\d+)\u0000/g, (_, idx) => placeholders[Number(idx)] || "");
     return work;
+  }
+
+  function replaceImages(escapedText, stash) {
+    let out = "";
+    let i = 0;
+    while (i < escapedText.length) {
+      if (escapedText[i] === "!" && escapedText[i + 1] === "[") {
+        const closeBracket = escapedText.indexOf("]", i + 2);
+        if (closeBracket !== -1 && escapedText[closeBracket + 1] === "(") {
+          let depth = 1;
+          let j = closeBracket + 2;
+          while (j < escapedText.length && depth > 0) {
+            if (escapedText[j] === "(") depth++;
+            else if (escapedText[j] === ")") depth--;
+            if (depth > 0) j++;
+          }
+          if (depth === 0) {
+            const altRaw = escapedText.slice(i + 2, closeBracket);
+            let rawSrc = escapedText.slice(closeBracket + 2, j).trim();
+            const titleSplit = rawSrc.match(/^(\S+)\s+(?:&quot;.*&quot;|&#39;.*&#39;)$/);
+            if (titleSplit) rawSrc = titleSplit[1];
+            const decodedSrc = rawSrc.replace(/&amp;/g, "&");
+            const safe = sanitizeImageUrl(decodedSrc);
+            if (safe) {
+              const altEsc = altRaw;
+              const cap = altEsc ? `<figcaption class="md-img-cap">${altEsc}</figcaption>` : "";
+              out += stash(
+                `<figure class="md-img-wrap"><img class="md-img" src="${escHtml(safe)}" alt="${altEsc}" loading="lazy" onclick="window.NineMedia&&NineMedia.open(this.src,this.alt)" onerror="const f=this.closest('.md-img-wrap');if(f)f.classList.add('md-img-broken');" />${cap}</figure>`
+              );
+              i = j + 1;
+              continue;
+            }
+          }
+        }
+      }
+      out += escapedText[i];
+      i++;
+    }
+    return out;
   }
 
   function replaceLinks(escapedText, stash) {
@@ -556,6 +675,8 @@
   return {
     render: renderBlocks,
     renderInline: parseInline,
+    extractImageRefs,
+    mediaUrlForPath,
     copyCode,
   };
 });

@@ -247,6 +247,41 @@
         <div id="septCapBox" class="muted" style="font-size:0.78rem;">確認中...</div>
         <div id="memConflictBox" class="list" style="max-height:140px;overflow-y:auto;margin-top:6px;"></div>
       </div>
+
+      <div class="card-sm">
+        <div class="row-sm" style="margin-bottom:6px;">
+          <div class="card-h" style="margin-bottom:0;">🌐 Web 検索プロバイダ</div>
+          <button class="btn xs sec" type="button" onclick="loadSearchStatus()">更新</button>
+        </div>
+        <div id="searchStatusSummary" class="muted" style="font-size:0.76rem;margin-bottom:4px;">確認中...</div>
+        <div id="searchStatusList" class="list" style="max-height:220px;overflow-y:auto;"></div>
+      </div>
+
+      <div class="card-sm">
+        <div class="row-sm" style="margin-bottom:6px;">
+          <div class="card-h" style="margin-bottom:0;">🎛 Creative / MCP 統合</div>
+          <button class="btn xs sec" type="button" onclick="loadIntegrationsStatus()">更新</button>
+        </div>
+        <div id="integrationsBox" class="muted" style="font-size:0.76rem;">確認中...</div>
+      </div>
+      <div class="card">
+        <div class="row-sm" style="margin-bottom:6px;">
+          <div class="card-h" style="margin-bottom:0;">🐝 HIVE 協調エージェント</div>
+          <button class="btn xs sec" type="button" onclick="loadHiveStatus()">更新</button>
+        </div>
+        <div class="row-sm" style="margin-bottom:6px;gap:4px;">
+          <select id="hiveModeSelect" style="flex:1;font-size:0.75rem;" onchange="setHiveMode(this.value)">
+            <option value="single">single (既定)</option>
+            <option value="assisted">assisted</option>
+            <option value="research">research</option>
+            <option value="review">review</option>
+            <option value="team">team</option>
+          </select>
+          <button class="btn xs" type="button" onclick="runHiveGoal()">実行</button>
+        </div>
+        <input id="hiveGoalInput" type="text" placeholder="HIVEゴールを入力..." style="width:100%;font-size:0.74rem;margin-bottom:6px;" />
+        <div id="hiveStatusBox" class="muted" style="font-size:0.74rem;">確認中...</div>
+      </div>
     </aside>
   </div>
   <!-- Smartphone Access Modal -->
@@ -337,6 +372,13 @@
         </div>
         <textarea id="ctxRawArea" class="ctx-textarea" rows="16"></textarea>
       </div>
+    </div>
+  </div>
+  <div id="imgModal" class="img-modal" style="display:none;" onclick="closeImgModal()">
+    <button class="img-modal-close" type="button" onclick="closeImgModal()">✕ 閉じる</button>
+    <div class="img-modal-inner" onclick="event.stopPropagation()">
+      <img id="imgModalSrc" src="" alt="Preview" />
+      <div id="imgModalCap" class="img-modal-cap"></div>
     </div>
   </div>
   <script src="/markdown.js"></script>

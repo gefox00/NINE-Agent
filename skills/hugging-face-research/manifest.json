@@ -1,0 +1,47 @@
+{
+  "id": "hugging-face-research",
+  "name": "Hugging Face Research",
+  "version": "1.0.0",
+  "description": "Search models, datasets, Spaces, papers, and docs via the official anonymous Streamable HTTP Hugging Face MCP.",
+  "tags": [
+    "huggingface",
+    "mcp",
+    "research"
+  ],
+  "triggers": [
+    "huggingface",
+    "hf",
+    "論文",
+    "モデル探索"
+  ],
+  "required_tools": [
+    "mcp_list_tools",
+    "mcp_discover",
+    "mcp_call_tool",
+    "web_search"
+  ],
+  "required_permissions": [
+    "read_only"
+  ],
+  "dependencies": [
+    "Official https://huggingface.co/mcp"
+  ],
+  "supported_platforms": [
+    "windows"
+  ],
+  "input_schema": {
+    "type": "object"
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "validation": "Manifest check + live Phase 16 hardware E2E verification required before activation.",
+  "confidence": 0.85,
+  "success_count": 1,
+  "failure_count": 0,
+  "last_verified": "2026-12-22T14:49:57Z",
+  "source": "Project SEPT Creative Engineering Toolchain Expansion",
+  "lifecycle": "active",
+  "revision_number": 1,
+  "updated_at": "2026-12-22T14:49:57Z"
+}

@@ -223,10 +223,12 @@ function toolDescriptionJa(toolName) {
     blender_render: "Blender シーンを PNG 静止画または MP4 動画へレンダリングします",
     blender_export: "Blender シーンを GLB / STL / PLY / OBJ / BLEND 形式で書き出します",
     blender_scene_reset: "Blender シーンを直前バックアップへ戻すか初期化します",
-    web_search: "インターネットを検索して関連 URL と要約を取得します",
+    web_search: "複数プロバイダ（SearXNG/Brave/Tavily/GitHub/arXiv/OpenAlex/Wikipedia等）で検索します",
+    web_image_search: "Wikimedia Commons 等から参照画像を検索・保存します",
+    search_status: "Web 検索プロバイダの稼働・遮断状態とレイテンシを確認します",
     rag_ingest_local: "ローカルファイル／フォルダを解析し SQLite RAG に蓄積します",
     rag_ingest_web: "Web ページを取得・構造化して SQLite RAG に蓄積します",
-    rag_research: "指示されたトピックをネット・ローカル横断で調査し RAG に蓄積・検索します",
+    rag_research: "指示されたトピックを複数クエリ・プロバイダ横断で調査し RAG に蓄積・検索します",
     rag_search: "蓄積された SQLite RAG ナレッジをハイブリッド検索します",
     rag_manage: "RAG コレクション・ドキュメント・調査メモの参照／追加／削除を行います",
   };
@@ -1110,14 +1112,15 @@ function populateMobileToolCard(card, opts) {
   if (artifactPath) {
     const fname = artifactPath.split(/[\\/]/).pop();
     const ext = (fname.split(".").pop() || "").toLowerCase();
-    const url = `/api/artifacts/${encodeURIComponent(fname)}?t=${Date.now()}`;
-    const dlUrl = `/api/artifacts/${encodeURIComponent(fname)}?download=1`;
-    if (["png", "jpg", "jpeg", "webp"].includes(ext)) {
-      bodyHtml += `<div class="m-tool-label">キャプチャ / レンダリング</div><img class="m-shot-img" src="${url}" alt="${escHtml(fname)}" onclick="openImgModal(this.src)" />`;
+    const baseUrl = mMediaUrlForPath(artifactPath);
+    const url = `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}t=${Date.now()}`;
+    const dlUrl = `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}download=1`;
+    if (["png", "jpg", "jpeg", "webp", "gif"].includes(ext)) {
+      bodyHtml += `<div class="m-tool-label">キャプチャ / レンダリング</div><img class="m-shot-img" src="${escHtml(url)}" alt="${escHtml(fname)}" onclick="openImgModal(this.src)" />`;
     } else if (ext === "mp4") {
-      bodyHtml += `<div class="m-tool-label">動画出力</div><video class="m-shot-img" controls playsinline preload="metadata" src="${url}"></video><div style="margin-top:4px;"><a class="m-btn xs sec" href="${dlUrl}" style="text-decoration:none;display:inline-block;">⬇ ${escHtml(fname)}</a></div>`;
+      bodyHtml += `<div class="m-tool-label">動画出力</div><video class="m-shot-img" controls playsinline preload="metadata" src="${escHtml(url)}"></video><div style="margin-top:4px;"><a class="m-btn xs sec" href="${escHtml(dlUrl)}" style="text-decoration:none;display:inline-block;">⬇ ${escHtml(fname)}</a></div>`;
     } else {
-      bodyHtml += `<div class="m-tool-label">3D モデル / 出力ファイル</div><div class="m-row" style="justify-content:space-between;"><span class="m-mono">🧊 ${escHtml(fname)}</span><a class="m-btn xs primary" href="${dlUrl}" style="text-decoration:none;">⬇ ダウンロード</a></div>`;
+      bodyHtml += `<div class="m-tool-label">3D モデル / 出力ファイル</div><div class="m-row" style="justify-content:space-between;"><span class="m-mono">🧊 ${escHtml(fname)}</span><a class="m-btn xs primary" href="${escHtml(dlUrl)}" style="text-decoration:none;">⬇ ダウンロード</a></div>`;
     }
   }
   if (!bodyHtml) {
@@ -1500,6 +1503,81 @@ async function mSaveCtxRawJson() {
   showToast("JSONを保存しました", "ok");
 }
 
+function mMediaUrlForPath(raw) {
+  if (window.NineMarkdown && typeof window.NineMarkdown.mediaUrlForPath === "function") {
+    const u = window.NineMarkdown.mediaUrlForPath(raw);
+    if (u) return u;
+  }
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.startsWith("/") || s.startsWith("data:image/") || /^https?:\/\//i.test(s)) return s;
+  return `/api/workspace-media?path=${encodeURIComponent(s)}`;
+}
+
+function mBuildMediaGallery(refs, standalone) {
+  if (!Array.isArray(refs) || refs.length === 0) return null;
+  const wrap = document.createElement("div");
+  wrap.className = standalone ? "chat-media-gallery standalone" : "chat-media-gallery";
+  refs.forEach((ref) => {
+    const url = ref && ref.url;
+    if (!url) return;
+    const label = (ref && ref.label) || "image";
+    const card = document.createElement("div");
+    card.className = "chat-media-card";
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = label;
+    img.loading = "lazy";
+    img.onclick = () => openImgModal(img.src);
+    img.onerror = () => {
+      card.remove();
+      if (!wrap.children.length) wrap.remove();
+    };
+    card.appendChild(img);
+    if (!url.startsWith("data:")) {
+      const cap = document.createElement("div");
+      cap.className = "chat-media-cap";
+      const dl = `${url}${url.includes("?") ? "&" : "?"}download=1`;
+      cap.innerHTML = `<span title="${escHtml(label)}">${escHtml(label)}</span><a href="${escHtml(dl)}">⬇</a>`;
+      card.appendChild(cap);
+    }
+    wrap.appendChild(card);
+  });
+  return wrap.children.length ? wrap : null;
+}
+
+function mExtractImageRefs(text, extraPaths, existingContainer) {
+  const seen = new Set();
+  if (existingContainer) {
+    existingContainer.querySelectorAll("img").forEach((img) => {
+      const s = img.getAttribute("src");
+      if (s) seen.add(s);
+    });
+  }
+  const refs = [];
+  const addRef = (url, label, raw) => {
+    if (!url || seen.has(url)) return;
+    seen.add(url);
+    refs.push({ url, label: label || "image", raw: raw || "" });
+  };
+  (extraPaths || []).forEach((p) => {
+    if (!p) return;
+    const url = mMediaUrlForPath(p);
+    const label = String(p).startsWith("data:") ? "添付画像" : String(p).split(/[\\/]/).pop();
+    if (url && (url.startsWith("data:") || /\.(?:png|jpe?g|webp|gif)(?:[?#&]|$)/i.test(url) || /\.(?:png|jpe?g|webp|gif)(?:[?#&]|$)/i.test(String(p)))) {
+      addRef(url, label, String(p));
+    }
+  });
+  if (text && window.NineMarkdown && typeof window.NineMarkdown.extractImageRefs === "function") {
+    for (const r of window.NineMarkdown.extractImageRefs(text, 12)) {
+      addRef(r.url, r.label, r.raw);
+    }
+  }
+  return refs;
+}
+
+window.NineMedia = { open: (src) => openImgModal(src) };
+
 function renderMobileHistory(messages) {
   const log = document.getElementById("mChatLog");
   log.innerHTML = "";
@@ -1514,9 +1592,12 @@ function renderMobileHistory(messages) {
   }
   const toolCardsById = new Map();
   mCachedMessages.forEach((m, idx) => {
-    if (m.role === "user" && m.content) {
-      const div = appendMsg("user", m.content);
+    if (m.role === "user" && (m.content || (Array.isArray(m.image_urls) && m.image_urls.length > 0))) {
+      const div = appendMsg("user", m.content || "");
       div.dataset.msgIndex = String(idx);
+      const uRefs = mExtractImageRefs("", m.image_urls || [], div);
+      const uGal = mBuildMediaGallery(uRefs, false);
+      if (uGal) div.appendChild(uGal);
       div.appendChild(mMakeMsgActionBar(idx, "user", mCachedMessages));
     } else if (m.role === "assistant") {
       if (m.reasoning_content || m.content) {
@@ -1533,6 +1614,9 @@ function renderMobileHistory(messages) {
           body.className = "md-body";
           renderMarkdownInto(body, m.content);
           div.appendChild(body);
+          const aRefs = mExtractImageRefs(m.content, [], body);
+          const aGal = mBuildMediaGallery(aRefs, false);
+          if (aGal) div.appendChild(aGal);
         }
         div.appendChild(mMakeMsgActionBar(idx, "assistant", mCachedMessages));
         log.appendChild(div);
@@ -1555,6 +1639,9 @@ function renderMobileHistory(messages) {
       }
     } else if (m.role === "tool" && m.content) {
       const paired = m.tool_call_id ? toolCardsById.get(m.tool_call_id) : null;
+      const tRefs = mExtractImageRefs(m.content, [], null);
+      const firstImg = tRefs.length > 0 ? tRefs[0].raw || tRefs[0].label : "";
+      let targetCard;
       if (paired) {
         populateMobileToolCard(paired.card, {
           badge: "📦",
@@ -1562,9 +1649,11 @@ function renderMobileHistory(messages) {
           meta: "結果",
           args: paired.args,
           outputText: m.content,
+          artifactPath: firstImg,
           statusClass: "is-ok",
           open: false,
         });
+        targetCard = paired.card;
       } else {
         const card = document.createElement("details");
         populateMobileToolCard(card, {
@@ -1572,10 +1661,16 @@ function renderMobileHistory(messages) {
           name: m.name || "tool",
           meta: "結果",
           outputText: m.content,
+          artifactPath: firstImg,
           statusClass: "is-ok",
           open: false,
         });
         log.appendChild(card);
+        targetCard = card;
+      }
+      const tGal = mBuildMediaGallery(tRefs, true);
+      if (tGal && targetCard && targetCard.parentElement) {
+        targetCard.insertAdjacentElement("afterend", tGal);
       }
     } else if (m.role === "system" && m.content) {
       appendMsg("info", m.content);
@@ -1747,6 +1842,10 @@ function handleEvent(ev) {
         open: !ok || hasArtifact,
       });
       if (!card.parentElement) log.appendChild(card);
+      const liveArt = (ev.output && ev.output.artifact_path) || "";
+      const liveRefs = mExtractImageRefs((ev.output && ev.output.content) || "", liveArt ? [liveArt] : [], null);
+      const liveGal = mBuildMediaGallery(liveRefs, true);
+      if (liveGal) card.insertAdjacentElement("afterend", liveGal);
       scrollChat();
       break;
     }
@@ -2057,6 +2156,8 @@ function mTab(name, btn) {
     mRefreshState();
     mLoadMemories();
     mLoadRag();
+    mLoadSearchStatus();
+    mLoadIntegrationsStatus();
     mLoadSessions();
     mLoadMobileInfo();
   }
@@ -2646,6 +2747,101 @@ async function mLoadSeptManagers() {
       }).join("") || `<div class="m-muted">経験記録なし</div>`;
     }
   } catch {}
+  mLoadSearchStatus();
+  mLoadIntegrationsStatus();
+  mLoadHiveStatus();
+}
+
+async function mLoadIntegrationsStatus() {
+  const box = document.getElementById("mIntegrationsBox");
+  if (!box) return;
+  try {
+    const d = await mFetch("/api/integrations/status").then((r) => r.json());
+    const eds = (d.unity?.editors || []).map((e) => escHtml(e.version)).join(", ") || "none";
+    const srvs = Object.entries(d.mcp?.servers || {}).map(([name, h]) =>
+      `<div class="m-item"><div class="m-row" style="justify-content:space-between;"><b>${escHtml(name)}</b><span class="m-pill">${escHtml(h.enabled ? h.state : "disabled")}</span></div><div class="m-muted">${escHtml(h.transport)} | ns=${escHtml(h.namespace)} | tools=${Number(h.tool_count || 0)}</div></div>`
+    ).join("");
+    const vis = d.vision?.vlm_active ? "VLM ON" : "OFF (機械計測OK)";
+    box.innerHTML = `<div class="m-muted" style="margin-bottom:6px;">Unity: ${eds} | VCC(RO): ${Number(d.unity?.vcc_project_count || 0)} | Vision: ${vis} | Tools: ${Number(d.tool_count || 0)} | Skills: ${Number(d.skills_active || 0)}/${Number(d.skills_total || 0)}</div>${srvs}`;
+  } catch (e) {
+    box.textContent = `取得エラー: ${e.message || e}`;
+  }
+}
+
+async function mLoadSearchStatus() {
+  const sumEl = document.getElementById("mSearchStatusSummary");
+  const listEl = document.getElementById("mSearchStatusList");
+  if (!listEl) return;
+  try {
+    const d = await mFetch("/api/search/status").then((r) => r.json());
+    if (sumEl) {
+      const fb = d.fallback_active ? " | ⚠ フォールバック稼働" : "";
+      sumEl.textContent = `有効: ${d.configured_count || 0} / 正常: ${d.healthy_count || 0}${fb}`;
+    }
+    listEl.innerHTML = (d.providers || []).map((p) => {
+      const stCls = !p.configured ? "" : (p.circuit_state === "open" ? "bad" : (p.circuit_state === "half_open" ? "warn" : "ok"));
+      const stLbl = !p.configured ? "未設定" : (p.circuit_state === "open" ? "遮断中" : (p.circuit_state === "half_open" ? "再試行待" : "正常/待機"));
+      const lat = p.last_latency_ms != null ? `${p.last_latency_ms}ms` : "-";
+      const okAt = p.last_success_at ? String(p.last_success_at).slice(11, 19) : "-";
+      const errHtml = p.last_error_kind
+        ? `<div class="m-muted" style="color:var(--bad);word-break:break-word;">${escHtml(p.last_error_kind)}: ${escHtml((p.last_error_message || "").slice(0, 100))}</div>`
+        : "";
+      return `<div class="m-item">
+        <div class="m-row" style="justify-content:space-between;"><b>${escHtml(p.display_name)}</b><span class="m-pill ${stCls}">${escHtml(stLbl)}</span></div>
+        <div class="m-muted">${escHtml(p.cost_tier)} | 成功:${escHtml(okAt)} | ${escHtml(lat)} | 件:${Number(p.last_result_count || 0)} | req=${Number(p.total_requests || 0)}</div>
+        ${errHtml}
+      </div>`;
+    }).join("") || `<div class="m-muted">プロバイダ情報なし</div>`;
+  } catch (e) {
+    if (sumEl) sumEl.textContent = `取得エラー: ${e.message || e}`;
+  }
+}
+
+async function mLoadHiveStatus() {
+  const box = document.getElementById("mHiveStatusBox");
+  const sel = document.getElementById("mHiveModeSelect");
+  if (!box) return;
+  try {
+    const d = await mFetch("/api/hive/status").then((r) => r.json());
+    if (sel && d.active_mode) sel.value = d.active_mode;
+    const sc = d.scheduler || {};
+    const teamsHtml = (d.teams || []).slice(0, 4).map((t) => {
+      const tid = escHtml(t.team_id);
+      const btns = (t.state === "running" || t.state === "paused")
+        ? `<button class="m-btn xs sec" type="button" onclick="mHiveAct('${tid}','${t.state === "paused" ? "resume" : "pause"}')">${t.state === "paused" ? "再開" : "停止"}</button> <button class="m-btn xs bad" type="button" onclick="mHiveAct('${tid}','cancel')">中止</button>`
+        : "";
+      return `<div class="m-item"><div class="m-row" style="justify-content:space-between;"><b>${tid}</b><span class="m-pill">${escHtml(t.state)}</span></div><div class="m-muted">${escHtml(t.mode)} | ${Number(t.tasks_done||0)}/${Number(t.tasks_total||0)} | tok=${Number(t.total_tokens||0)}</div><div class="m-muted">${escHtml(String(t.goal||"").slice(0,70))}</div>${btns}</div>`;
+    }).join("") || `<div class="m-muted">チーム履歴なし</div>`;
+    box.innerHTML = `<div class="m-muted" style="margin-bottom:4px;">slots=${Number(d.parallel_slots||1)} | queue=${Number(sc.queue_depth||0)} | active=${Number(d.active_teams||0)}</div>${teamsHtml}`;
+  } catch (e) {
+    box.textContent = `取得エラー: ${e.message || e}`;
+  }
+}
+
+async function mSetHiveMode(mode) {
+  try {
+    await mFetch("/api/hive/mode", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode }) });
+    mLoadHiveStatus();
+  } catch (e) { alert(`失敗: ${e.message || e}`); }
+}
+
+async function mRunHiveGoal() {
+  const inp = document.getElementById("mHiveGoalInput");
+  const sel = document.getElementById("mHiveModeSelect");
+  const goal = (inp?.value || "").trim();
+  if (!goal) return;
+  try {
+    await mFetch("/api/hive/teams/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ goal, mode: sel?.value || "auto" }) });
+    if (inp) inp.value = "";
+    setTimeout(mLoadHiveStatus, 300);
+  } catch (e) { alert(`失敗: ${e.message || e}`); }
+}
+
+async function mHiveAct(teamId, action) {
+  try {
+    await mFetch(`/api/hive/teams/${encodeURIComponent(teamId)}/${action}`, { method: "POST" });
+    mLoadHiveStatus();
+  } catch (e) { alert(`失敗: ${e.message || e}`); }
 }
 
 setTimeout(() => { if (!authRequired) mLoadSeptManagers(); }, 2000);

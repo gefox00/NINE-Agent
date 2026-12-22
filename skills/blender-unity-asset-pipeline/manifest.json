@@ -1,0 +1,48 @@
+{
+  "id": "blender-unity-asset-pipeline",
+  "name": "Blender Unity Asset Pipeline",
+  "version": "1.0.0",
+  "description": "Export models from Blender 5.3 and import/validate in Unity 2022.3 checking units, axes, scale, materials, skins, and bounds.",
+  "tags": [
+    "blender",
+    "unity",
+    "glb",
+    "fbx",
+    "pipeline"
+  ],
+  "triggers": [
+    "blender unity",
+    "export glb",
+    "インポート"
+  ],
+  "required_tools": [
+    "blender_export",
+    "pipeline_validate_asset",
+    "unity_batch_run"
+  ],
+  "required_permissions": [
+    "workspace_edit",
+    "shell_exec"
+  ],
+  "dependencies": [
+    "Blender >= 4.0 + Unity 2022.3.22f1"
+  ],
+  "supported_platforms": [
+    "windows"
+  ],
+  "input_schema": {
+    "type": "object"
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "validation": "Manifest check + live Phase 16 hardware E2E verification required before activation.",
+  "confidence": 0.85,
+  "success_count": 1,
+  "failure_count": 0,
+  "last_verified": "2026-12-22T14:49:57Z",
+  "source": "Project SEPT Creative Engineering Toolchain Expansion",
+  "lifecycle": "active",
+  "revision_number": 1,
+  "updated_at": "2026-12-22T14:49:57Z"
+}

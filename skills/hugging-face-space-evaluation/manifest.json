@@ -1,0 +1,44 @@
+{
+  "id": "hugging-face-space-evaluation",
+  "name": "Hugging Face Space Evaluation",
+  "version": "1.0.0",
+  "description": "Audit Space SDK, runtime state, hardware, license, auth, Gradio/MCP API exposure, and local RAM/VRAM feasibility.",
+  "tags": [
+    "huggingface",
+    "spaces",
+    "evaluation"
+  ],
+  "triggers": [
+    "space inspect",
+    "hf space",
+    "gradio"
+  ],
+  "required_tools": [
+    "hf_space_inspect",
+    "hf_local_feasibility"
+  ],
+  "required_permissions": [
+    "read_only"
+  ],
+  "dependencies": [
+    "Public HF Hub API"
+  ],
+  "supported_platforms": [
+    "windows"
+  ],
+  "input_schema": {
+    "type": "object"
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "validation": "Manifest check + live Phase 16 hardware E2E verification required before activation.",
+  "confidence": 0.85,
+  "success_count": 1,
+  "failure_count": 0,
+  "last_verified": "2026-12-22T14:49:57Z",
+  "source": "Project SEPT Creative Engineering Toolchain Expansion",
+  "lifecycle": "active",
+  "revision_number": 1,
+  "updated_at": "2026-12-22T14:49:57Z"
+}

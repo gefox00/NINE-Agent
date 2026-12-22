@@ -1,0 +1,45 @@
+{
+  "id": "vrchat-world-authoring",
+  "name": "VRChat World Authoring",
+  "version": "1.0.0",
+  "description": "Scaffold isolated VRChat world scenes, spawn markers, and UdonSharp-compatible interactables without uploading.",
+  "tags": [
+    "vrchat",
+    "world",
+    "udon"
+  ],
+  "triggers": [
+    "vrchat world",
+    "ワールド制作"
+  ],
+  "required_tools": [
+    "vrc_world_scaffold",
+    "unity_batch_run",
+    "vrc_upload_guard"
+  ],
+  "required_permissions": [
+    "workspace_edit",
+    "shell_exec"
+  ],
+  "dependencies": [
+    "Unity 2022.3.22f1"
+  ],
+  "supported_platforms": [
+    "windows"
+  ],
+  "input_schema": {
+    "type": "object"
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "validation": "Manifest check + live Phase 16 hardware E2E verification required before activation.",
+  "confidence": 0.65,
+  "success_count": 0,
+  "failure_count": 0,
+  "last_verified": "2026-12-22T14:49:57Z",
+  "source": "Project SEPT Creative Engineering Toolchain Expansion",
+  "lifecycle": "validated",
+  "revision_number": 1,
+  "updated_at": "2026-12-22T14:49:57Z"
+}

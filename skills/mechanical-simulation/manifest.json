@@ -1,0 +1,49 @@
+{
+  "id": "mechanical-simulation",
+  "name": "Mechanical Simulation",
+  "version": "1.0.0",
+  "description": "Build hinged/articulated parts in Blender, validate joint limits/CoM, and run Unity Physics/HingeJoint checks.",
+  "tags": [
+    "blender",
+    "unity",
+    "physics",
+    "mechanism"
+  ],
+  "triggers": [
+    "mechanism",
+    "hinge",
+    "機構",
+    "可動域",
+    "関節"
+  ],
+  "required_tools": [
+    "blender_execute",
+    "mech_validate_joints",
+    "unity_batch_run"
+  ],
+  "required_permissions": [
+    "workspace_edit",
+    "shell_exec"
+  ],
+  "dependencies": [
+    "Blender 5.3 + Unity 2022.3"
+  ],
+  "supported_platforms": [
+    "windows"
+  ],
+  "input_schema": {
+    "type": "object"
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "validation": "Manifest check + live Phase 16 hardware E2E verification required before activation.",
+  "confidence": 0.85,
+  "success_count": 1,
+  "failure_count": 0,
+  "last_verified": "2026-12-22T14:49:57Z",
+  "source": "Project SEPT Creative Engineering Toolchain Expansion",
+  "lifecycle": "active",
+  "revision_number": 1,
+  "updated_at": "2026-12-22T14:49:57Z"
+}

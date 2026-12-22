@@ -492,6 +492,45 @@
             <div id="mRagList" class="m-list"></div>
           </div>
 
+          <!-- Web Search Providers -->
+          <div class="m-card">
+            <div class="m-card-head">
+              <span>🌐 Web 検索プロバイダ</span>
+              <button class="m-btn xs sec" type="button" onclick="mLoadSearchStatus()">更新</button>
+            </div>
+            <div id="mSearchStatusSummary" class="m-muted" style="margin-bottom:6px;">状態取得待ち...</div>
+            <div id="mSearchStatusList" class="m-list"></div>
+          </div>
+
+          <!-- Creative & MCP Integrations -->
+          <div class="m-card">
+            <div class="m-card-head">
+              <span>🎛 Creative / MCP 統合</span>
+              <button class="m-btn xs sec" type="button" onclick="mLoadIntegrationsStatus()">更新</button>
+            </div>
+            <div id="mIntegrationsBox" class="m-muted">状態取得待ち...</div>
+          </div>
+
+          <!-- HIVE Multi-Agent -->
+          <div class="m-card">
+            <div class="m-card-head">
+              <span>🐝 HIVE 協調エージェント</span>
+              <button class="m-btn xs sec" type="button" onclick="mLoadHiveStatus()">更新</button>
+            </div>
+            <div class="m-row" style="gap:6px;margin-bottom:6px;">
+              <select id="mHiveModeSelect" style="flex:1;" onchange="mSetHiveMode(this.value)">
+                <option value="single">single (既定)</option>
+                <option value="assisted">assisted</option>
+                <option value="research">research</option>
+                <option value="review">review</option>
+                <option value="team">team</option>
+              </select>
+              <button class="m-btn xs" type="button" onclick="mRunHiveGoal()">実行</button>
+            </div>
+            <input id="mHiveGoalInput" type="text" placeholder="HIVEゴールを入力..." style="width:100%;margin-bottom:6px;" />
+            <div id="mHiveStatusBox" class="m-muted">状態取得待ち...</div>
+          </div>
+
           <!-- Sessions -->
           <div class="m-card">
             <div class="m-card-head">

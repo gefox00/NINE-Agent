@@ -16,6 +16,7 @@ use tokio::net::TcpStream;
 use tokio::process::Child;
 use tokio::sync::Mutex;
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio_util::sync::CancellationToken;
 
 struct BrowserSession {
     child: Child,
@@ -600,7 +601,16 @@ impl AgentTool for WebFetchTool {
             "required": ["url"]
         })
     }
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
+        self.execute_cancellable(args, ctx, CancellationToken::new())
+            .await
+    }
+    async fn execute_cancellable(
+        &self,
+        args: Value,
+        _ctx: &ToolContext,
+        cancel: CancellationToken,
+    ) -> Result<ToolOutput> {
         let url = args
             .get("url")
             .and_then(|v| v.as_str())
@@ -609,28 +619,21 @@ impl AgentTool for WebFetchTool {
             .get("max_chars")
             .and_then(|v| v.as_u64())
             .unwrap_or(12_000) as usize;
-        let client = reqwest::Client::builder()
-            .user_agent("NINE-Agent/0.1")
-            .timeout(Duration::from_secs(20))
-            .build()?;
-        let resp = client.get(url).send().await?;
-        let status = resp.status();
-        let body = resp.text().await?;
-        // `regex` crate does not support backreferences, so strip each block type separately.
-        let mut no_script = body;
-        for tag in ["script", "style", "noscript"] {
-            let re = regex::Regex::new(&format!(r"(?is)<{tag}[^>]*>.*?</{tag}>"))?;
-            no_script = re.replace_all(&no_script, " ").into_owned();
-        }
-        let re_tags = regex::Regex::new(r"(?s)<[^>]+>")?;
-        let plain = re_tags.replace_all(&no_script, " ");
-        let re_ws = regex::Regex::new(r"\s+")?;
-        let clean: String = re_ws
-            .replace_all(&plain, " ")
-            .trim()
-            .chars()
-            .take(max_c)
-            .collect();
-        Ok(ToolOutput::ok(format!("HTTP {status} {url}\n\n{clean}")))
+        let page = match crate::rag_tools::fetch_and_extract_web_page(url, max_c, cancel).await {
+            Ok(p) => p,
+            Err(e) => {
+                return Ok(ToolOutput::err(format!(
+                    "web_fetch failed for {}: {}",
+                    url,
+                    crate::web_search::redact_secrets(&e.to_string())
+                )));
+            }
+        };
+        let wrapped =
+            crate::web_search::wrap_untrusted_reference("web_fetch", &page.url, &page.text);
+        Ok(ToolOutput::ok(format!(
+            "Title: {}\nURL: {}\n\n{}",
+            page.title, page.url, wrapped
+        )))
     }
 }

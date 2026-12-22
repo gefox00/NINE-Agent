@@ -1,0 +1,46 @@
+{
+  "id": "udonsharp-development",
+  "name": "UdonSharp Development",
+  "version": "1.0.0",
+  "description": "Write and verify UdonSharp-compatible C# sync/interaction behaviours using conditional compilation for safe testing.",
+  "tags": [
+    "vrchat",
+    "udonsharp",
+    "csharp"
+  ],
+  "triggers": [
+    "udonsharp",
+    "udon",
+    "同期"
+  ],
+  "required_tools": [
+    "vrc_world_scaffold",
+    "unity_batch_run",
+    "edit_file"
+  ],
+  "required_permissions": [
+    "workspace_edit",
+    "shell_exec"
+  ],
+  "dependencies": [
+    "VRChat Worlds SDK + UdonSharp"
+  ],
+  "supported_platforms": [
+    "windows"
+  ],
+  "input_schema": {
+    "type": "object"
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "validation": "Manifest check + live Phase 16 hardware E2E verification required before activation.",
+  "confidence": 0.65,
+  "success_count": 0,
+  "failure_count": 0,
+  "last_verified": "2026-12-22T14:49:57Z",
+  "source": "Project SEPT Creative Engineering Toolchain Expansion",
+  "lifecycle": "validated",
+  "revision_number": 1,
+  "updated_at": "2026-12-22T14:49:57Z"
+}

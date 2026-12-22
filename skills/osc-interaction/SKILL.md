@@ -1,0 +1,22 @@
+# OSC Interaction
+
+## 適用条件
+Send/receive VRChat OSC 1.0 state/ChatBox/allowlisted parameters strictly over loopback with rate limiting and kill switch.
+
+## 必要ツール
+- `osc_send_state`
+- `osc_listen_once`
+
+## 権限要件
+- `system_action`
+
+## 実行手順と検証方法
+1. 対象プロジェクト・環境・権限境界を事前確認する（既存 VCC プロジェクト・本番アバターは読み取り専用）。
+2. 上記ツールを実行し、終了コード・コンパイルログ・実測メトリクスを取得する。
+3. Respect 144-char/9-line cap, 2s cooldown, allowlist, and SEPT_OSC_DISABLED=1.
+4. 失敗時は黙殺せず、原因・エラー分類・復旧手順を記録する。
+
+## 成功条件 / エラー処理
+- すべての必須検証チェックが実測で通過すること。
+- 未検証または失敗状態のまま `completed` / `active` 扱いしないこと。
+- 外部アップロード・有料 API・認証変更・破壊的操作は必ず人間の承認を求めること。

@@ -201,3 +201,23 @@ select, input, textarea { background: var(--panel); color: var(--text); border: 
 .ctx-role.assistant { color: #a7f3d0; border-color: rgba(52,211,153,0.35); }
 .ctx-role.tool { color: #fde68a; border-color: rgba(251,191,36,0.35); }
 .ctx-role.system { color: #c4b5fd; border-color: rgba(129,140,248,0.4); }
+
+/* --- Inline Chat Images, Galleries & Lightbox --- */
+.md-img-wrap { margin: 0.6em 0; display: inline-flex; flex-direction: column; gap: 4px; max-width: 100%; background: #070b12; border: 1px solid var(--border); border-radius: 8px; padding: 6px; }
+.md-img-wrap.md-img-broken { display: none; }
+.md-img { max-width: 100%; max-height: clamp(220px, 42vh, 520px); border-radius: 6px; object-fit: contain; cursor: zoom-in; display: block; }
+.md-img-cap { font-size: 0.73rem; color: var(--muted); font-family: var(--mono); word-break: break-all; }
+.chat-media-gallery { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.chat-media-gallery.standalone { margin-top: -2px; margin-bottom: 2px; }
+.chat-media-card { display: flex; flex-direction: column; gap: 4px; max-width: min(320px, 100%); background: #070b12; border: 1px solid var(--border); border-radius: 8px; padding: 6px; overflow: hidden; }
+.chat-media-card:hover { border-color: var(--accent); }
+.chat-media-card img { width: 100%; max-height: 220px; border-radius: 5px; object-fit: contain; cursor: zoom-in; display: block; background: #05080f; }
+.chat-media-cap { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-family: var(--mono); font-size: 0.71rem; color: var(--muted); }
+.chat-media-cap span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.chat-media-cap a { color: var(--accent); text-decoration: none; flex: 0 0 auto; }
+.shot-img { cursor: zoom-in; }
+.img-modal { position: fixed; inset: 0; z-index: 90; background: rgba(4, 8, 16, 0.92); display: flex; align-items: center; justify-content: center; padding: 20px; }
+.img-modal-inner { display: flex; flex-direction: column; align-items: center; gap: 8px; max-width: 96vw; max-height: 92vh; }
+.img-modal-inner img { max-width: 96vw; max-height: 85vh; border-radius: 8px; border: 1px solid var(--border); object-fit: contain; background: #05080f; }
+.img-modal-cap { font-family: var(--mono); font-size: 0.78rem; color: var(--muted); max-width: 90vw; word-break: break-all; }
+.img-modal-close { position: fixed; top: 14px; right: 18px; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 999px; padding: 6px 14px; font-weight: 700; cursor: pointer; z-index: 91; }

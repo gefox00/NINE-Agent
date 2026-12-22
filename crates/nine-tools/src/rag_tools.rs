@@ -178,20 +178,6 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn url_encode_component(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() * 2);
-    for &b in raw.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            b' ' => out.push('+'),
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
-}
-
 fn url_origin(url: &str) -> Option<(String, String)> {
     let scheme_end = url.find("://")?;
     let scheme = &url[..scheme_end];
@@ -266,7 +252,9 @@ pub fn extract_structured_html(html: &str, base_url: &str, max_chars: usize) -> 
     }
 
     let mut work = html.to_string();
-    for tag in ["script", "style", "noscript", "svg", "template"] {
+    for tag in [
+        "script", "style", "noscript", "svg", "template", "nav", "footer", "aside", "form",
+    ] {
         if let Ok(re) = Regex::new(&format!(r"(?is)<{tag}\b[^>]*>.*?</{tag}>")) {
             work = re.replace_all(&work, "\n").into_owned();
         }
@@ -325,7 +313,7 @@ pub fn extract_structured_html(html: &str, base_url: &str, max_chars: usize) -> 
 
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) NINE-Agent/0.2.0 Safari/537.36")
+        .user_agent("NINE-Agent/0.3 (local research agent)")
         .timeout(Duration::from_secs(timeout_secs))
         .redirect(reqwest::redirect::Policy::limited(6))
         .build()?)
@@ -358,6 +346,40 @@ pub async fn fetch_and_extract_web_page(
         .unwrap_or("")
         .to_ascii_lowercase();
     let final_url = resp.url().to_string();
+    let is_pdf = content_type.contains("application/pdf")
+        || final_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .ends_with(".pdf");
+    if is_pdf {
+        let bytes = tokio::select! {
+            _ = cancel.cancelled() => return Err(anyhow!("Web fetch cancelled")),
+            res = resp.bytes() => res?,
+        };
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err(anyhow!(
+                "PDF exceeds 16 MiB fetch limit ({} bytes)",
+                bytes.len()
+            ));
+        }
+        let fname = final_url
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.split('?').next())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("document.pdf")
+            .to_string();
+        let rep = crate::file_intel::analyze_file_bytes(&fname, &bytes, Some("application/pdf"));
+        return Ok(ExtractedWebPage {
+            url: final_url,
+            title: fname,
+            text: rep.text_extracted.chars().take(max_chars).collect(),
+            links: Vec::new(),
+        });
+    }
+
     let body = tokio::select! {
         _ = cancel.cancelled() => return Err(anyhow!("Web fetch cancelled")),
         res = resp.text() => res?,
@@ -457,110 +479,34 @@ pub fn parse_ddg_html_results(html: &str, max_results: usize) -> Vec<WebSearchRe
     results
 }
 
-async fn search_wikipedia_fallback(
-    client: &reqwest::Client,
-    query: &str,
-    max_results: usize,
-    cancel: CancellationToken,
-) -> Vec<WebSearchResult> {
-    let has_ja = query.chars().any(|c| matches!(c as u32, 0x3040..=0x9FFF));
-    let lang = if has_ja { "ja" } else { "en" };
-    let url = format!(
-        "https://{lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&srlimit={}&utf8=1&format=json",
-        url_encode_component(query),
-        max_results.clamp(1, 10)
-    );
-    let resp = tokio::select! {
-        _ = cancel.cancelled() => return Vec::new(),
-        r = client.get(&url).send() => match r {
-            Ok(v) if v.status().is_success() => v,
-            _ => return Vec::new(),
-        },
-    };
-    let json_val: Value = match resp.json().await {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let re_tags = Regex::new(r"(?s)<[^>]+>").ok();
-    let mut out = Vec::new();
-    if let Some(arr) = json_val.pointer("/query/search").and_then(|v| v.as_array()) {
-        for item in arr.iter().take(max_results) {
-            let title = item
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if title.is_empty() {
-                continue;
-            }
-            let raw_snip = item.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
-            let snip_no_tags = re_tags
-                .as_ref()
-                .map(|r| r.replace_all(raw_snip, "").into_owned())
-                .unwrap_or_else(|| raw_snip.to_string());
-            let page_url = format!(
-                "https://{lang}.wikipedia.org/wiki/{}",
-                url_encode_component(&title.replace(' ', "_"))
-            );
-            out.push(WebSearchResult {
-                title,
-                url: page_url,
-                snippet: decode_html_entities(&snip_no_tags),
-            });
-        }
-    }
-    out
-}
-
 pub async fn search_web_results(
     query: &str,
     max_results: usize,
     region: Option<&str>,
     cancel: CancellationToken,
 ) -> Result<(Vec<WebSearchResult>, String)> {
-    let q = query.trim();
-    if q.is_empty() {
-        return Err(anyhow!("Search query cannot be empty"));
+    let mut req = crate::web_search::SearchRequest::new(query, max_results);
+    req.region = region.map(str::to_string);
+    let resp = crate::web_search::global_search_router()
+        .search(req, cancel)
+        .await;
+    if !resp.ok {
+        return Err(anyhow!(
+            "{}",
+            resp.error
+                .unwrap_or_else(|| "All search providers failed".into())
+        ));
     }
-    let limit = max_results.clamp(1, 20);
-    let client = build_http_client(20)?;
-    let has_ja = q.chars().any(|c| matches!(c as u32, 0x3040..=0x9FFF));
-    let kl = region.unwrap_or(if has_ja { "jp-jp" } else { "wt-wt" });
-
-    let ddg_url = format!(
-        "https://html.duckduckgo.com/html/?q={}&kl={}",
-        url_encode_component(q),
-        url_encode_component(kl)
-    );
-    let ddg_res = tokio::select! {
-        _ = cancel.cancelled() => return Err(anyhow!("Web search cancelled")),
-        r = client.get(&ddg_url).send() => r,
-    };
-
-    if let Ok(resp) = ddg_res {
-        if resp.status().is_success() {
-            if let Ok(body) = resp.text().await {
-                let low = body.to_ascii_lowercase();
-                let blocked_by_challenge =
-                    low.contains("anomaly-modal") || low.contains("bot detection");
-                if !blocked_by_challenge {
-                    let parsed = parse_ddg_html_results(&body, limit);
-                    if !parsed.is_empty() {
-                        return Ok((parsed, "duckduckgo".into()));
-                    }
-                }
-            }
-        }
-    }
-
-    // Graceful fallback to Wikipedia public search API (never bypasses any anti-bot challenge)
-    let wiki = search_wikipedia_fallback(&client, q, limit, cancel).await;
-    if !wiki.is_empty() {
-        return Ok((wiki, "wikipedia_fallback".into()));
-    }
-
-    Ok((Vec::new(), "none".into()))
+    let out = resp
+        .results
+        .into_iter()
+        .map(|r| WebSearchResult {
+            title: r.title,
+            url: r.url,
+            snippet: r.snippet,
+        })
+        .collect();
+    Ok((out, resp.primary_provider))
 }
 
 // ---------- Local & Web Ingestion Pipelines ----------
@@ -910,7 +856,7 @@ impl AgentTool for WebSearchTool {
         "web_search"
     }
     fn description(&self) -> &str {
-        "Search the internet for Japanese or English queries and return ranked titles, URLs, and snippets (use with `rag_ingest_web` or `rag_research` to accumulate knowledge)."
+        "Search the web across configured/public providers (SearXNG/Brave/Tavily if set, plus GitHub, arXiv, OpenAlex, Wikipedia JA/EN, Wikimedia Commons images, and bot-aware DDG fallback) with circuit-breaker failover. Fails explicitly if all providers fail."
     }
     fn risk(&self) -> ToolRisk {
         ToolRisk::ReadOnly
@@ -930,7 +876,10 @@ impl AgentTool for WebSearchTool {
             "properties": {
                 "query": { "type": "string", "description": "Search query (Japanese or English)" },
                 "max_results": { "type": "integer", "description": "Maximum results (default: 8, max: 20)" },
-                "region": { "type": "string", "description": "Optional search region (e.g. 'jp-jp', 'wt-wt')" }
+                "region": { "type": "string", "description": "Optional search region (e.g. 'jp-jp', 'wt-wt')" },
+                "kind": { "type": "string", "enum": ["auto", "general", "tech", "code", "academic", "image", "modeling_3d"], "description": "Optional search kind for provider routing" },
+                "providers": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit provider filter (e.g. ['github','arxiv','wikipedia'])" },
+                "merge_providers": { "type": "boolean", "description": "Aggregate & deduplicate across multiple providers instead of stopping at first success" }
             },
             "required": ["query"]
         })
@@ -954,13 +903,153 @@ impl AgentTool for WebSearchTool {
             .and_then(|v| v.as_u64())
             .unwrap_or(8) as usize;
         let region = args.get("region").and_then(|v| v.as_str());
-        let (results, provider) = search_web_results(query, max_results, region, cancel).await?;
-        Ok(ToolOutput::ok(serde_json::to_string_pretty(&json!({
-            "query": query,
-            "provider": provider,
-            "count": results.len(),
-            "results": results,
-        }))?))
+        let kind_raw = args.get("kind").and_then(|v| v.as_str());
+        let providers = args.get("providers").and_then(|v| v.as_array()).map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        });
+        let merge_providers = args
+            .get("merge_providers")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut req = crate::web_search::SearchRequest::new(query, max_results);
+        req.kind = crate::web_search::SearchKind::parse(kind_raw, query);
+        req.region = region.map(str::to_string);
+        req.provider_filter = providers;
+        req.merge_providers = merge_providers;
+
+        let resp = crate::web_search::global_search_router()
+            .search(req, cancel)
+            .await;
+        let payload = serde_json::to_string_pretty(&resp)?;
+        if !resp.ok {
+            return Ok(ToolOutput::err(payload));
+        }
+        Ok(ToolOutput::ok(payload))
+    }
+}
+
+pub struct WebImageSearchTool;
+#[async_trait]
+impl AgentTool for WebImageSearchTool {
+    fn name(&self) -> &str {
+        "web_image_search"
+    }
+    fn description(&self) -> &str {
+        "Search reference images (Wikimedia Commons + configured image search APIs) for visual/3D Blender modeling research. Optionally downloads up to 4 validated raster images to artifacts/research_refs/."
+    }
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::ReadOnly
+    }
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Research
+    }
+    fn side_effect(&self) -> SideEffectClass {
+        SideEffectClass::None
+    }
+    fn cancellable(&self) -> bool {
+        true
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Image search query (English recommended for Wikimedia Commons)" },
+                "max_results": { "type": "integer", "description": "Default 6, max 10" },
+                "download": { "type": "boolean", "description": "Download up to 4 validated raster reference images into artifacts/research_refs/ (default: true)" }
+            },
+            "required": ["query"]
+        })
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
+        self.execute_cancellable(args, ctx, CancellationToken::new())
+            .await
+    }
+    async fn execute_cancellable(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+        cancel: CancellationToken,
+    ) -> Result<ToolOutput> {
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("missing 'query'"))?;
+        let max_results = args
+            .get("max_results")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(6)
+            .clamp(1, 10) as usize;
+        let download = args
+            .get("download")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let mut req = crate::web_search::SearchRequest::new(query, max_results);
+        req.kind = crate::web_search::SearchKind::Image;
+        req.merge_providers = true;
+        let resp = crate::web_search::global_search_router()
+            .search(req, cancel.clone())
+            .await;
+        if !resp.ok {
+            return Ok(ToolOutput::err(serde_json::to_string_pretty(&json!({
+                "ok": false,
+                "reference_status": "no_images_found_guessing_required",
+                "search": resp,
+            }))?));
+        }
+        let (saved_paths, dl_errors) = if download {
+            crate::web_search::download_reference_images(
+                &ctx.artifacts_dir,
+                &resp.results,
+                4,
+                cancel,
+            )
+            .await
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let saved_strs: Vec<String> = saved_paths
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        let mut out = ToolOutput::ok(serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "reference_status": if saved_strs.is_empty() && download { "urls_only_download_failed" } else { "fetched_images" },
+            "saved_reference_images": saved_strs,
+            "download_errors": dl_errors,
+            "search": resp,
+        }))?);
+        out.artifact_path = saved_paths.first().map(|p| p.to_string_lossy().to_string());
+        Ok(out)
+    }
+}
+
+pub struct SearchStatusTool;
+#[async_trait]
+impl AgentTool for SearchStatusTool {
+    fn name(&self) -> &str {
+        "search_status"
+    }
+    fn description(&self) -> &str {
+        "Inspect live web search provider health, circuit-breaker states, latencies, and masked configuration status."
+    }
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::ReadOnly
+    }
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Research
+    }
+    fn side_effect(&self) -> SideEffectClass {
+        SideEffectClass::None
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+    async fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
+        let snap = crate::web_search::global_search_router().status_snapshot();
+        Ok(ToolOutput::ok(serde_json::to_string_pretty(&snap)?))
     }
 }
 
@@ -1171,6 +1260,9 @@ impl AgentTool for RagResearchTool {
                 },
                 "max_web_pages": { "type": "integer", "description": "Max web pages to fetch & ingest (default: 4, max: 10)" },
                 "max_local_files": { "type": "integer", "description": "Max relevant local files to ingest (default: 25, max: 100)" },
+                "deep": { "type": "boolean", "description": "Enable bounded multi-query/multi-provider deep research with gap & conflict checks (default: false)" },
+                "kind": { "type": "string", "enum": ["auto", "general", "tech", "code", "academic", "image", "modeling_3d"] },
+                "include_images": { "type": "boolean", "description": "Fetch reference images for visual/3D modeling research (auto-enabled when kind=modeling_3d)" },
                 "tags": { "type": "array", "items": { "type": "string" } }
             },
             "required": ["topic"]
@@ -1243,39 +1335,207 @@ impl AgentTool for RagResearchTool {
             }
         }
 
+        let deep = args.get("deep").and_then(|v| v.as_bool()).unwrap_or(false);
+        let kind =
+            crate::web_search::SearchKind::parse(args.get("kind").and_then(|v| v.as_str()), topic);
+        let include_images = args
+            .get("include_images")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(kind == crate::web_search::SearchKind::Modeling3d);
         let mut web_report = Value::Null;
         let mut search_provider = String::new();
+        let mut search_attempts = Vec::new();
+        let mut queries_executed = Vec::new();
+        let mut reference_images: Vec<String> = Vec::new();
+        let mut reference_status = "not_requested".to_string();
+        let mut conflicts = Vec::new();
+        let mut gaps = Vec::new();
+
+        let mut seen_canon_urls = HashSet::new();
+        let mut used_provs_all = Vec::new();
+        let mut total_urls_gathered = 0usize;
+
         if sources == "both" || sources == "web" {
-            match search_web_results(topic, max_web + 2, None, cancel.clone()).await {
-                Ok((hits, prov)) => {
-                    search_provider = prov;
-                    let urls: Vec<String> = hits.into_iter().take(max_web).map(|h| h.url).collect();
-                    if !urls.is_empty() {
-                        let wopts = WebIngestOptions {
-                            collection: collection.clone(),
-                            tags: tags.clone(),
-                            follow_links: false,
-                            max_pages: max_web,
-                            ..WebIngestOptions::default()
-                        };
-                        match ingest_web_urls(ctx, &urls, wopts, cancel.clone()).await {
-                            Ok(rep) => web_report = serde_json::to_value(rep)?,
-                            Err(e) => web_report = json!({ "error": e.to_string() }),
-                        }
-                    } else {
-                        web_report = json!({ "note": "No web search URLs returned for topic" });
+            let sub_queries = if deep {
+                crate::web_search::decompose_research_queries(topic, kind, 3)
+            } else {
+                vec![topic.to_string()]
+            };
+            let mut gathered_urls = Vec::new();
+
+            for sq in sub_queries {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                queries_executed.push(sq.clone());
+                let mut sreq = crate::web_search::SearchRequest::new(&sq, max_web + 2);
+                sreq.kind = kind;
+                sreq.merge_providers = deep;
+                let sres = crate::web_search::global_search_router()
+                    .search(sreq, cancel.clone())
+                    .await;
+                search_attempts.extend(sres.attempts);
+                for p in sres.providers_used {
+                    if !used_provs_all.contains(&p) {
+                        used_provs_all.push(p);
                     }
                 }
-                Err(e) => {
-                    web_report = json!({ "error": e.to_string() });
+                for h in sres.results {
+                    if seen_canon_urls.insert(h.canonical_url) && gathered_urls.len() < max_web {
+                        gathered_urls.push(h.url);
+                    }
+                }
+                if !deep && !gathered_urls.is_empty() {
+                    break;
+                }
+            }
+            total_urls_gathered += gathered_urls.len();
+            search_provider = if used_provs_all.is_empty() {
+                "none".into()
+            } else {
+                used_provs_all.join("+")
+            };
+
+            if !gathered_urls.is_empty() {
+                let mut web_tags = tags.clone();
+                web_tags.push(format!("fetched:{}", chrono::Utc::now().format("%Y-%m-%d")));
+                web_tags.push(format!("provider:{search_provider}"));
+                web_tags.push("trust:untrusted_external".into());
+                let wopts = WebIngestOptions {
+                    collection: collection.clone(),
+                    tags: web_tags,
+                    follow_links: false,
+                    max_pages: max_web,
+                    ..WebIngestOptions::default()
+                };
+                match ingest_web_urls(ctx, &gathered_urls, wopts, cancel.clone()).await {
+                    Ok(rep) => web_report = serde_json::to_value(rep)?,
+                    Err(e) => web_report = json!({ "error": e.to_string() }),
+                }
+            } else {
+                web_report = json!({
+                    "ok": false,
+                    "error": "All search providers failed or returned 0 URLs",
+                });
+            }
+
+            if include_images && !cancel.is_cancelled() {
+                let mut ireq = crate::web_search::SearchRequest::new(topic, 4);
+                ireq.kind = crate::web_search::SearchKind::Image;
+                let ires = crate::web_search::global_search_router()
+                    .search(ireq, cancel.clone())
+                    .await;
+                if ires.ok {
+                    let (saved, _) = crate::web_search::download_reference_images(
+                        &ctx.artifacts_dir,
+                        &ires.results,
+                        4,
+                        cancel.clone(),
+                    )
+                    .await;
+                    reference_images = saved
+                        .iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect();
+                    reference_status = if reference_images.is_empty() {
+                        "urls_only_download_failed".into()
+                    } else {
+                        "fetched_images".into()
+                    };
+                } else {
+                    reference_status = "no_images_found_guessing_required".into();
                 }
             }
         }
 
-        let top_hits = ctx
+        let mut top_hits = ctx
             .store
             .rag_search(topic, Some(&collection), None, 8)
             .unwrap_or_default();
+        let initial_inputs: Vec<(&str, &str)> = top_hits
+            .iter()
+            .map(|h| (h.source_uri.as_str(), h.content.as_str()))
+            .collect();
+        let (init_conflicts, init_gaps) =
+            crate::web_search::detect_gaps_and_conflicts(topic, &initial_inputs);
+
+        // Bounded follow-up round (max 1) when deep research detects information gaps
+        let mut followup_report = Value::Null;
+        if deep
+            && (sources == "both" || sources == "web")
+            && !init_gaps.is_empty()
+            && total_urls_gathered < max_web
+            && !cancel.is_cancelled()
+        {
+            let followup_q = match kind {
+                crate::web_search::SearchKind::Academic => format!("{topic} survey review"),
+                crate::web_search::SearchKind::Modeling3d => {
+                    format!("{topic} morphology reference")
+                }
+                crate::web_search::SearchKind::Code | crate::web_search::SearchKind::Tech => {
+                    format!("{topic} architecture guide")
+                }
+                _ => format!("{topic} overview"),
+            };
+            queries_executed.push(followup_q.clone());
+            let remaining = max_web.saturating_sub(total_urls_gathered);
+            let mut freq = crate::web_search::SearchRequest::new(&followup_q, remaining + 2);
+            freq.kind = kind;
+            freq.merge_providers = true;
+            let fres = crate::web_search::global_search_router()
+                .search(freq, cancel.clone())
+                .await;
+            search_attempts.extend(fres.attempts);
+            for p in fres.providers_used {
+                if !used_provs_all.contains(&p) {
+                    used_provs_all.push(p);
+                }
+            }
+            if !used_provs_all.is_empty() {
+                search_provider = used_provs_all.join("+");
+            }
+            let mut followup_urls = Vec::new();
+            for h in fres.results {
+                if seen_canon_urls.insert(h.canonical_url) && followup_urls.len() < remaining {
+                    followup_urls.push(h.url);
+                }
+            }
+            if !followup_urls.is_empty() {
+                let mut web_tags = tags.clone();
+                web_tags.push(format!("fetched:{}", chrono::Utc::now().format("%Y-%m-%d")));
+                web_tags.push(format!("provider:{search_provider}"));
+                web_tags.push("trust:untrusted_external".into());
+                web_tags.push("research_round:2".into());
+                let wopts = WebIngestOptions {
+                    collection: collection.clone(),
+                    tags: web_tags,
+                    follow_links: false,
+                    max_pages: remaining,
+                    ..WebIngestOptions::default()
+                };
+                match ingest_web_urls(ctx, &followup_urls, wopts, cancel.clone()).await {
+                    Ok(rep) => followup_report = serde_json::to_value(rep)?,
+                    Err(e) => followup_report = json!({ "error": e.to_string() }),
+                }
+                top_hits = ctx
+                    .store
+                    .rag_search(topic, Some(&collection), None, 8)
+                    .unwrap_or_default();
+                let recheck_inputs: Vec<(&str, &str)> = top_hits
+                    .iter()
+                    .map(|h| (h.source_uri.as_str(), h.content.as_str()))
+                    .collect();
+                let (c2, g2) = crate::web_search::detect_gaps_and_conflicts(topic, &recheck_inputs);
+                conflicts.extend(c2);
+                gaps.extend(g2);
+            } else {
+                conflicts.extend(init_conflicts);
+                gaps.extend(init_gaps);
+            }
+        } else {
+            conflicts.extend(init_conflicts);
+            gaps.extend(init_gaps);
+        }
         let hit_summaries: Vec<Value> = top_hits
             .into_iter()
             .map(|h| {
@@ -1286,21 +1546,54 @@ impl AgentTool for RagResearchTool {
                     "source_uri": h.source_uri,
                     "title": h.title,
                     "section": h.section,
+                    "trust": if h.source_type == "web" { "untrusted_external_data" } else { "local" },
                     "content": h.content.chars().take(1200).collect::<String>(),
                 })
             })
             .collect();
 
-        Ok(ToolOutput::ok(serde_json::to_string_pretty(&json!({
-            "topic": topic,
-            "collection": collection,
-            "sources": sources,
-            "web_search_provider": search_provider,
-            "local_ingest": local_reports,
-            "web_ingest": web_report,
-            "retrieved_count": hit_summaries.len(),
-            "top_passages": hit_summaries,
-        }))?))
+        let web_only_failed = sources == "web" && search_provider == "none";
+        let mut out = if web_only_failed {
+            ToolOutput::err(serde_json::to_string_pretty(&json!({
+                "ok": false,
+                "topic": topic,
+                "collection": collection,
+                "sources": sources,
+                "deep": deep,
+                "kind": kind.as_str(),
+                "queries_executed": queries_executed,
+                "web_search_provider": search_provider,
+                "search_attempts": search_attempts,
+                "web_ingest": web_report,
+                "reference_status": reference_status,
+                "reference_images": reference_images,
+                "conflicts": conflicts,
+                "gaps": gaps,
+            }))?)
+        } else {
+            ToolOutput::ok(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "topic": topic,
+                "collection": collection,
+                "sources": sources,
+                "deep": deep,
+                "kind": kind.as_str(),
+                "queries_executed": queries_executed,
+                "web_search_provider": search_provider,
+                "search_attempts": search_attempts,
+                "local_ingest": local_reports,
+                "web_ingest": web_report,
+                "followup_ingest": followup_report,
+                "reference_status": reference_status,
+                "reference_images": reference_images,
+                "conflicts": conflicts,
+                "gaps": gaps,
+                "retrieved_count": hit_summaries.len(),
+                "top_passages": hit_summaries,
+            }))?)
+        };
+        out.artifact_path = reference_images.first().cloned();
+        Ok(out)
     }
 }
 

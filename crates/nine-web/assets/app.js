@@ -461,13 +461,14 @@ function populateToolCard(card, opts) {
   if (artifactPath) {
     const fname = artifactPath.split(/[\\/]/).pop();
     const ext = (fname.split(".").pop() || "").toLowerCase();
-    const url = `/api/artifacts/${encodeURIComponent(fname)}`;
-    if (["png", "jpg", "jpeg", "webp"].includes(ext)) {
-      bodyHtml += `<div class="tool-sec-label">キャプチャ / レンダリング</div><img class="shot-img" src="${url}" alt="${escHtml(fname)}" />`;
+    const url = mediaUrlForPath(artifactPath);
+    const dlUrl = `${url}${url.includes("?") ? "&" : "?"}download=1`;
+    if (["png", "jpg", "jpeg", "webp", "gif"].includes(ext)) {
+      bodyHtml += `<div class="tool-sec-label">キャプチャ / レンダリング</div><img class="shot-img" src="${escHtml(url)}" alt="${escHtml(fname)}" onclick="openImgModal(this.src,this.alt)" />`;
     } else if (ext === "mp4") {
-      bodyHtml += `<div class="tool-sec-label">動画出力</div><video class="shot-img" controls playsinline preload="metadata" src="${url}"></video><div style="margin-top:4px;"><a class="btn xs sec" href="${url}?download=1" style="text-decoration:none;">⬇ ${escHtml(fname)} をダウンロード</a></div>`;
+      bodyHtml += `<div class="tool-sec-label">動画出力</div><video class="shot-img" controls playsinline preload="metadata" src="${escHtml(url)}"></video><div style="margin-top:4px;"><a class="btn xs sec" href="${escHtml(dlUrl)}" style="text-decoration:none;">⬇ ${escHtml(fname)} をダウンロード</a></div>`;
     } else {
-      bodyHtml += `<div class="tool-sec-label">生成ファイル</div><div class="row-sm" style="margin-top:2px;"><span class="mono">🧊 ${escHtml(fname)}</span><a class="btn xs" href="${url}?download=1" style="text-decoration:none;">⬇ ダウンロード</a></div>`;
+      bodyHtml += `<div class="tool-sec-label">生成ファイル</div><div class="row-sm" style="margin-top:2px;"><span class="mono">🧊 ${escHtml(fname)}</span><a class="btn xs" href="${escHtml(dlUrl)}" style="text-decoration:none;">⬇ ダウンロード</a></div>`;
     }
   }
   if (!bodyHtml) {
@@ -893,6 +894,97 @@ async function saveCtxRawJson() {
   appendMsg("info", `📄 メッセージコンテキスト JSON を保存しました (${cachedSessionMessages.length} 件)`);
 }
 
+function mediaUrlForPath(raw) {
+  if (window.NineMarkdown && typeof window.NineMarkdown.mediaUrlForPath === "function") {
+    const u = window.NineMarkdown.mediaUrlForPath(raw);
+    if (u) return u;
+  }
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.startsWith("/") || s.startsWith("data:image/") || /^https?:\/\//i.test(s)) return s;
+  return `/api/workspace-media?path=${encodeURIComponent(s)}`;
+}
+
+function openImgModal(src, alt) {
+  const modal = document.getElementById("imgModal");
+  const img = document.getElementById("imgModalSrc");
+  const cap = document.getElementById("imgModalCap");
+  if (!modal || !img) return;
+  img.src = src || "";
+  if (cap) cap.textContent = alt || "";
+  modal.style.display = "flex";
+}
+
+function closeImgModal() {
+  const modal = document.getElementById("imgModal");
+  if (modal) modal.style.display = "none";
+}
+
+window.NineMedia = { open: openImgModal };
+
+function buildMediaGallery(refs, standalone) {
+  if (!Array.isArray(refs) || refs.length === 0) return null;
+  const wrap = document.createElement("div");
+  wrap.className = standalone ? "chat-media-gallery standalone" : "chat-media-gallery";
+  refs.forEach((ref) => {
+    const url = ref && ref.url;
+    if (!url) return;
+    const label = (ref && ref.label) || "image";
+    const card = document.createElement("div");
+    card.className = "chat-media-card";
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = label;
+    img.loading = "lazy";
+    img.onclick = () => openImgModal(img.src, img.alt);
+    img.onerror = () => {
+      card.remove();
+      if (!wrap.children.length) wrap.remove();
+    };
+    card.appendChild(img);
+    if (!url.startsWith("data:")) {
+      const cap = document.createElement("div");
+      cap.className = "chat-media-cap";
+      const dl = `${url}${url.includes("?") ? "&" : "?"}download=1`;
+      cap.innerHTML = `<span title="${escHtml(label)}">${escHtml(label)}</span><a href="${escHtml(dl)}" title="ダウンロード">⬇</a>`;
+      card.appendChild(cap);
+    }
+    wrap.appendChild(card);
+  });
+  return wrap.children.length ? wrap : null;
+}
+
+function extractBubbleImageRefs(text, extraPaths, existingContainer) {
+  const existing = new Set();
+  if (existingContainer) {
+    existingContainer.querySelectorAll("img").forEach((img) => {
+      const s = img.getAttribute("src");
+      if (s) existing.add(s);
+    });
+  }
+  const refs = [];
+  const seen = new Set(existing);
+  const addRef = (url, label, raw) => {
+    if (!url || seen.has(url)) return;
+    seen.add(url);
+    refs.push({ url, label: label || "image", raw: raw || "" });
+  };
+  (extraPaths || []).forEach((p) => {
+    if (!p) return;
+    const url = mediaUrlForPath(p);
+    const label = String(p).startsWith("data:") ? "添付画像" : String(p).split(/[\\/]/).pop();
+    if (url && (url.startsWith("data:") || /\.(?:png|jpe?g|webp|gif)(?:[?#&]|$)/i.test(url) || /\.(?:png|jpe?g|webp|gif)(?:[?#&]|$)/i.test(String(p)))) {
+      addRef(url, label, String(p));
+    }
+  });
+  if (text && window.NineMarkdown && typeof window.NineMarkdown.extractImageRefs === "function") {
+    for (const r of window.NineMarkdown.extractImageRefs(text, 12)) {
+      addRef(r.url, r.label, r.raw);
+    }
+  }
+  return refs;
+}
+
 function renderMessageHistory(messages) {
   const log = document.getElementById("chatLog");
   log.innerHTML = "";
@@ -907,9 +999,12 @@ function renderMessageHistory(messages) {
   }
   const toolCardsById = new Map();
   cachedSessionMessages.forEach((m, idx) => {
-    if (m.role === "user" && m.content) {
-      const div = appendMsg("user", m.content);
+    if (m.role === "user" && (m.content || (Array.isArray(m.image_urls) && m.image_urls.length > 0))) {
+      const div = appendMsg("user", m.content || "");
       div.dataset.msgIndex = String(idx);
+      const uRefs = extractBubbleImageRefs("", m.image_urls || [], div);
+      const uGal = buildMediaGallery(uRefs, false);
+      if (uGal) div.appendChild(uGal);
       div.appendChild(makeMsgActionBar(idx, "user", cachedSessionMessages));
     } else if (m.role === "assistant") {
       if (m.reasoning_content || m.content) {
@@ -926,6 +1021,9 @@ function renderMessageHistory(messages) {
           body.className = "md-body";
           renderMarkdownInto(body, m.content);
           div.appendChild(body);
+          const aRefs = extractBubbleImageRefs(m.content, [], body);
+          const aGal = buildMediaGallery(aRefs, false);
+          if (aGal) div.appendChild(aGal);
         }
         div.appendChild(makeMsgActionBar(idx, "assistant", cachedSessionMessages));
         log.appendChild(div);
@@ -948,6 +1046,9 @@ function renderMessageHistory(messages) {
       }
     } else if (m.role === "tool" && m.content) {
       const paired = m.tool_call_id ? toolCardsById.get(m.tool_call_id) : null;
+      const tRefs = extractBubbleImageRefs(m.content, [], null);
+      const firstImg = tRefs.length > 0 ? tRefs[0].raw || tRefs[0].label : "";
+      let targetCard;
       if (paired) {
         populateToolCard(paired.card, {
           badge: "📦",
@@ -955,9 +1056,11 @@ function renderMessageHistory(messages) {
           meta: "結果（履歴）",
           args: paired.args,
           outputText: m.content,
+          artifactPath: firstImg,
           statusClass: "is-ok",
           open: false,
         });
+        targetCard = paired.card;
       } else {
         const card = document.createElement("details");
         populateToolCard(card, {
@@ -965,10 +1068,16 @@ function renderMessageHistory(messages) {
           name: m.name || "tool",
           meta: "結果（履歴）",
           outputText: m.content,
+          artifactPath: firstImg,
           statusClass: "is-ok",
           open: false,
         });
         log.appendChild(card);
+        targetCard = card;
+      }
+      const tGal = buildMediaGallery(tRefs, true);
+      if (tGal && targetCard && targetCard.parentElement) {
+        targetCard.insertAdjacentElement("afterend", tGal);
       }
     } else if (m.role === "system" && m.content) {
       appendMsg("info", m.content);
@@ -1117,6 +1226,10 @@ function handleEvent(ev) {
         open: !ok || hasArtifact,
       });
       if (!card.parentElement) log.appendChild(card);
+      const liveArt = (ev.output && ev.output.artifact_path) || "";
+      const liveRefs = extractBubbleImageRefs((ev.output && ev.output.content) || "", liveArt ? [liveArt] : [], null);
+      const liveGal = buildMediaGallery(liveRefs, true);
+      if (liveGal) card.insertAdjacentElement("afterend", liveGal);
       scrollChatIfNearBottom();
       break;
     }
@@ -1993,6 +2106,141 @@ async function loadSeptExtras() {
   } catch {}
   loadSkills();
   loadExperiences();
+  loadSearchStatus();
+  loadIntegrationsStatus();
+  loadHiveStatus();
+}
+
+async function loadIntegrationsStatus() {
+  const box = document.getElementById("integrationsBox");
+  if (!box) return;
+  try {
+    const d = await apiFetch("/api/integrations/status").then((r) => r.json());
+    const srvs = Object.entries(d.mcp?.servers || {}).map(([name, h]) => {
+      const cls = !h.enabled ? "muted" : (h.state === "connected" ? "ok" : (h.state === "degraded" || h.state === "disconnected" ? "bad" : "warn"));
+      const err = h.last_error ? ` (${escHtml(String(h.last_error).slice(0, 80))})` : "";
+      return `<div class="item"><div class="row-sm"><b>${escHtml(name)}</b><span class="pill ${cls}">${escHtml(h.enabled ? h.state : "disabled")}</span></div><div class="mono muted">${escHtml(h.transport)} | ns=${escHtml(h.namespace)} | tools=${Number(h.tool_count || 0)}${err}</div></div>`;
+    }).join("");
+    const eds = (d.unity?.editors || []).map((e) => escHtml(e.version)).join(", ") || "none";
+    const vis = d.vision?.vlm_active ? "VLM ACTIVE" : (d.vision?.mmproj_on_disk ? "OFF (mmproj ready; mechanical OK)" : "OFF (mechanical OK)");
+    box.innerHTML = `<div class="muted" style="margin-bottom:4px;">Unity: <b>${eds}</b> | VCC(RO): ${Number(d.unity?.vcc_project_count || 0)}<br/>Blender: ${d.blender?.available ? "OK" : "OFF"} | Vision: ${vis}<br/>OSC: ${d.osc?.disabled ? "DISABLED" : "127.0.0.1:9000 (loopback)"} | Tools: ${Number(d.tool_count || 0)} | Active Skills: ${Number(d.skills_active || 0)}/${Number(d.skills_total || 0)}</div>${srvs}`;
+  } catch (e) {
+    box.textContent = `取得エラー: ${e.message || e}`;
+  }
+}
+
+async function loadSearchStatus() {
+  const sumEl = document.getElementById("searchStatusSummary");
+  const listEl = document.getElementById("searchStatusList");
+  if (!listEl) return;
+  try {
+    const d = await apiFetch("/api/search/status").then((r) => r.json());
+    if (sumEl) {
+      const fb = d.fallback_active ? " | ⚠ フォールバック稼働中" : "";
+      sumEl.textContent = `有効: ${d.configured_count || 0} / 正常: ${d.healthy_count || 0}${fb}`;
+    }
+    listEl.innerHTML = (d.providers || []).map((p) => {
+      const stCls = !p.configured ? "muted" : (p.circuit_state === "open" ? "bad" : (p.circuit_state === "half_open" ? "warn" : "ok"));
+      const stLbl = !p.configured ? "未設定" : (p.circuit_state === "open" ? "遮断中" : (p.circuit_state === "half_open" ? "再試行待" : "待機/正常"));
+      const lat = p.last_latency_ms != null ? `${p.last_latency_ms}ms` : "-";
+      const okAt = p.last_success_at ? String(p.last_success_at).slice(11, 19) : "-";
+      const errHtml = p.last_error_kind
+        ? `<div class="muted" style="color:var(--bad);word-break:break-word;">${escHtml(p.last_error_kind)}: ${escHtml((p.last_error_message || "").slice(0, 120))}</div>`
+        : "";
+      return `<div class="item">
+        <div class="row-sm">
+          <b>${escHtml(p.display_name)}</b>
+          <span class="pill ${stCls}">${escHtml(stLbl)}</span>
+        </div>
+        <div class="mono muted">${escHtml(p.cost_tier)} | 最終成功:${escHtml(okAt)} | ${escHtml(lat)} | 件数:${Number(p.last_result_count || 0)} | req=${Number(p.total_requests || 0)}</div>
+        ${errHtml}
+      </div>`;
+    }).join("") || `<div class="muted">プロバイダ情報なし</div>`;
+  } catch (e) {
+    if (sumEl) sumEl.textContent = `取得エラー: ${e.message || e}`;
+  }
+}
+
+async function loadHiveStatus() {
+  const box = document.getElementById("hiveStatusBox");
+  const sel = document.getElementById("hiveModeSelect");
+  if (!box) return;
+  try {
+    const d = await apiFetch("/api/hive/status").then((r) => r.json());
+    if (sel && d.active_mode) sel.value = d.active_mode;
+    const sc = d.scheduler || {};
+    const teamsHtml = (d.teams || []).slice(0, 4).map((t) => {
+      const tid = escHtml(t.team_id);
+      const cls = t.state === "completed" ? "ok" : (t.state === "failed" || t.state === "cancelled" ? "bad" : "warn");
+      const btns = (t.state === "running" || t.state === "paused")
+        ? `<button class="btn xs sec" type="button" onclick="hiveTeamAct('${tid}','${t.state === "paused" ? "resume" : "pause"}')">${t.state === "paused" ? "再開" : "一時停止"}</button> <button class="btn xs bad" type="button" onclick="hiveTeamAct('${tid}','cancel')">中止</button>`
+        : "";
+      return `<div class="item"><div class="row-sm"><b>${tid}</b><span class="pill ${cls}">${escHtml(t.state)}</span></div><div class="mono muted">${escHtml(t.mode)} | task ${Number(t.tasks_done||0)}/${Number(t.tasks_total||0)} | ag=${Number(t.spawned_agents||0)} | tok=${Number(t.total_tokens||0)}</div><div class="muted" style="margin:2px 0;">${escHtml(String(t.goal||"").slice(0,80))}</div><div><button class="btn xs sec" type="button" onclick="loadHiveTeamDetail('${tid}')">詳細</button> ${btns}</div></div>`;
+    }).join("") || `<div class="muted">実行履歴なし（singleはサブエージェント0）</div>`;
+    box.innerHTML = `<div class="muted" style="margin-bottom:4px;">slots=${Number(d.parallel_slots||1)} | queue=${Number(sc.queue_depth||0)} (peak ${Number(sc.peak_queue_depth||0)}) | granted=${Number(sc.total_granted||0)} | active=${Number(d.active_teams||0)}</div>${teamsHtml}<div id="hiveDetailBox" style="margin-top:4px;"></div>`;
+  } catch (e) {
+    box.textContent = `取得エラー: ${e.message || e}`;
+  }
+}
+
+async function setHiveMode(mode) {
+  try {
+    await apiFetch("/api/hive/mode", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode }) });
+    loadHiveStatus();
+  } catch (e) { alert(`モード変更失敗: ${e.message || e}`); }
+}
+
+async function runHiveGoal() {
+  const inp = document.getElementById("hiveGoalInput");
+  const sel = document.getElementById("hiveModeSelect");
+  const goal = (inp?.value || "").trim();
+  if (!goal) return;
+  try {
+    await apiFetch("/api/hive/teams/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ goal, mode: sel?.value || "auto" }) });
+    if (inp) inp.value = "";
+    setTimeout(loadHiveStatus, 300);
+  } catch (e) { alert(`HIVE実行失敗: ${e.message || e}`); }
+}
+
+async function hiveTeamAct(teamId, action) {
+  try {
+    await apiFetch(`/api/hive/teams/${encodeURIComponent(teamId)}/${action}`, { method: "POST" });
+    loadHiveStatus();
+  } catch (e) { alert(`操作失敗: ${e.message || e}`); }
+}
+
+async function hiveAgentStop(agentId) {
+  try {
+    await apiFetch(`/api/hive/agents/${encodeURIComponent(agentId)}/stop`, { method: "POST" });
+    loadHiveStatus();
+  } catch (e) { alert(`停止失敗: ${e.message || e}`); }
+}
+
+async function hiveTaskRetry(teamId, taskId) {
+  try {
+    await apiFetch(`/api/hive/tasks/${encodeURIComponent(teamId)}/${encodeURIComponent(taskId)}/retry`, { method: "POST" });
+    loadHiveTeamDetail(teamId);
+  } catch (e) { alert(`再試行失敗: ${e.message || e}`); }
+}
+
+async function loadHiveTeamDetail(teamId) {
+  const det = document.getElementById("hiveDetailBox");
+  if (!det) return;
+  try {
+    const d = await apiFetch(`/api/hive/teams/${encodeURIComponent(teamId)}`).then((r) => r.json());
+    const tasks = Object.values(d.dag?.tasks || {}).map((t) => {
+      const retryBtn = (t.status === "failed" || t.status === "cancelled") ? ` <button class="btn xs sec" type="button" onclick="hiveTaskRetry('${escHtml(teamId)}','${escHtml(t.task_id)}')">再試行</button>` : "";
+      return `<div class="mono muted">• ${escHtml(t.task_id)} [${escHtml(t.assigned_role)}] ${escHtml(t.status)} (r=${Number(t.retry_count||0)})${retryBtn}</div>`;
+    }).join("");
+    const ags = (d.agents || []).map((a) => {
+      const stopBtn = (a.state !== "completed" && a.state !== "failed" && a.state !== "cancelled") ? ` <button class="btn xs bad" type="button" onclick="hiveAgentStop('${escHtml(a.agent_id)}')">停止</button>` : "";
+      return `<div class="mono muted">◦ ${escHtml(a.agent_id)} ${escHtml(a.state)} tok=${Number(a.tokens_consumed||0)} wait=${Number(a.inference_wait_ms||0)}ms${stopBtn}</div>`;
+    }).join("");
+    const arts = (d.artifacts || []).map((a) => `<div class="mono muted">◆ ${escHtml(a.artifact_id)} v${Number(a.version||1)} [${escHtml(a.verification_status)}]</div>`).join("");
+    det.innerHTML = `<div class="item"><b>DAG / Agents / Artifacts (${escHtml(teamId)})</b>${tasks}${ags}${arts}</div>`;
+  } catch (e) {
+    det.textContent = `詳細エラー: ${e.message || e}`;
+  }
 }
 
 setTimeout(() => { if (!authRequired) loadSeptExtras(); }, 1500);

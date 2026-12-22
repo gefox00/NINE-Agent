@@ -12,6 +12,7 @@
 pub mod analyzers;
 pub mod blender_tools;
 pub mod browser_tools;
+pub mod creative_tools;
 pub mod evaluation;
 pub mod file_intel;
 pub mod fs_tools;
@@ -26,6 +27,7 @@ mod sept_tests;
 pub mod sept_tools;
 pub mod shell_tools;
 pub mod skills;
+pub mod web_search;
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -222,18 +224,41 @@ pub fn default_category_for_tool(name: &str) -> ToolCategory {
         | "browser_type" | "browser_eval_js" | "browser_screenshot" | "browser_close" => {
             ToolCategory::Browser
         }
-        "web_fetch" | "web_search" | "rag_ingest_local" | "rag_ingest_web" | "rag_research"
-        | "rag_search" | "rag_manage" | "learn_file" => ToolCategory::Research,
+        "web_fetch"
+        | "web_search"
+        | "web_image_search"
+        | "search_status"
+        | "rag_ingest_local"
+        | "rag_ingest_web"
+        | "rag_research"
+        | "rag_search"
+        | "rag_manage"
+        | "learn_file"
+        | "hf_space_inspect"
+        | "hf_local_feasibility" => ToolCategory::Research,
         "memory_store" | "memory_search" | "memory_list" | "memory_delete" => ToolCategory::Memory,
         "nine_core_status" | "nine_core_switch_profile" => ToolCategory::NineCore,
-        "mcp_list_tools" | "mcp_call_tool" => ToolCategory::Mcp,
+        "mcp_list_tools" | "mcp_call_tool" | "mcp_status" | "mcp_discover" | "mcp_health_check" => {
+            ToolCategory::Mcp
+        }
         "blender_info"
         | "blender_execute"
         | "blender_validate_geometry"
         | "blender_repair_geometry"
         | "blender_render"
         | "blender_export"
-        | "blender_scene_reset" => ToolCategory::Maker,
+        | "blender_scene_reset"
+        | "unity_detect_env"
+        | "unity_batch_run"
+        | "vcc_list_projects"
+        | "vrc_avatar_audit"
+        | "vrc_world_scaffold"
+        | "vrc_upload_guard"
+        | "vision_eval_image"
+        | "pipeline_validate_asset"
+        | "mech_validate_joints"
+        | "osc_send_state"
+        | "osc_listen_once" => ToolCategory::Maker,
         _ => ToolCategory::Core,
     }
 }
@@ -245,17 +270,20 @@ pub fn default_side_effect_for_tool(name: &str) -> SideEffectClass {
         | "apply_patch"
         | "blender_repair_geometry"
         | "blender_export"
-        | "blender_scene_reset" => SideEffectClass::WorkspaceFile,
+        | "blender_scene_reset"
+        | "vrc_world_scaffold" => SideEffectClass::WorkspaceFile,
         "memory_store" | "memory_delete" | "rag_ingest_local" | "rag_ingest_web"
         | "rag_research" | "rag_manage" | "learn_file" => SideEffectClass::MemoryWrite,
-        "run_command" | "blender_execute" | "blender_render" => SideEffectClass::ProcessExec,
+        "run_command" | "blender_execute" | "blender_render" | "unity_batch_run" => {
+            SideEffectClass::ProcessExec
+        }
         "pc_focus_window" | "pc_mouse" | "pc_keyboard" | "pc_clipboard" => {
             SideEffectClass::DesktopInput
         }
         "browser_launch" | "browser_navigate" | "browser_click" | "browser_type"
         | "browser_eval_js" | "browser_close" => SideEffectClass::BrowserState,
         "nine_core_switch_profile" => SideEffectClass::EngineConfig,
-        "mcp_call_tool" => SideEffectClass::ExternalMcp,
+        "mcp_call_tool" | "osc_send_state" => SideEffectClass::ExternalMcp,
         _ => SideEffectClass::None,
     }
 }
@@ -498,6 +526,8 @@ impl ToolRegistry {
         reg.register(Arc::new(browser_tools::WebFetchTool));
         // Web Research & SQLite Hybrid RAG tools
         reg.register(Arc::new(rag_tools::WebSearchTool));
+        reg.register(Arc::new(rag_tools::WebImageSearchTool));
+        reg.register(Arc::new(rag_tools::SearchStatusTool));
         reg.register(Arc::new(rag_tools::RagIngestLocalTool));
         reg.register(Arc::new(rag_tools::RagIngestWebTool));
         reg.register(Arc::new(rag_tools::RagResearchTool));
@@ -515,6 +545,9 @@ impl ToolRegistry {
         // MCP bridge tools
         reg.register(Arc::new(mcp_client::McpListToolsTool));
         reg.register(Arc::new(mcp_client::McpCallTool));
+        reg.register(Arc::new(mcp_client::McpStatusTool));
+        reg.register(Arc::new(mcp_client::McpDiscoverTool));
+        reg.register(Arc::new(mcp_client::McpHealthCheckTool));
         // Native Headless Blender 3D Scene / Maker tools
         reg.register(Arc::new(blender_tools::BlenderInfoTool));
         reg.register(Arc::new(blender_tools::BlenderExecuteTool));
@@ -523,7 +556,21 @@ impl ToolRegistry {
         reg.register(Arc::new(blender_tools::BlenderRenderTool));
         reg.register(Arc::new(blender_tools::BlenderExportTool));
         reg.register(Arc::new(blender_tools::BlenderSceneResetTool));
-        // Sept Knowledge & Skill Architecture v1.0 tools (30 canonical additions -> 83 total)
+        // Project SEPT Creative Engineering Toolchain (Unity / VRChat / HF / Vision / Pipeline / OSC -> 101 total)
+        reg.register(Arc::new(creative_tools::UnityDetectEnvTool));
+        reg.register(Arc::new(creative_tools::UnityBatchRunTool));
+        reg.register(Arc::new(creative_tools::VccListProjectsTool));
+        reg.register(Arc::new(creative_tools::VrcAvatarAuditTool));
+        reg.register(Arc::new(creative_tools::VrcWorldScaffoldTool));
+        reg.register(Arc::new(creative_tools::VrcUploadGuardTool));
+        reg.register(Arc::new(creative_tools::HfSpaceInspectTool));
+        reg.register(Arc::new(creative_tools::HfLocalFeasibilityTool));
+        reg.register(Arc::new(creative_tools::VisionEvalImageTool));
+        reg.register(Arc::new(creative_tools::PipelineValidateAssetTool));
+        reg.register(Arc::new(creative_tools::MechValidateJointsTool));
+        reg.register(Arc::new(creative_tools::OscSendStateTool));
+        reg.register(Arc::new(creative_tools::OscListenOnceTool));
+        // Sept Knowledge & Skill Architecture v1.0 tools (30 additions) + Web Search v0.4 (2 additions -> 85 total)
         reg.register(Arc::new(sept_tools::AttachmentListTool));
         reg.register(Arc::new(sept_tools::AttachmentInspectTool));
         reg.register(Arc::new(sept_tools::AttachmentPreviewTool));
@@ -793,6 +840,10 @@ impl ToolRegistry {
                         "docs",
                         "doc",
                         "wiki",
+                        "huggingface",
+                        "hf",
+                        "spaces",
+                        "space",
                         "ブラウザ",
                         "サイト",
                         "ページ",
@@ -889,12 +940,26 @@ impl ToolRegistry {
                 }
 
                 // MCP cues
-                if contains_any(&p, &["mcp", "blender", "solidcraft", "bambu"]) {
+                if contains_any(
+                    &p,
+                    &[
+                        "mcp",
+                        "blender",
+                        "solidcraft",
+                        "bambu",
+                        "huggingface",
+                        "hf",
+                        "unity",
+                        "vrchat",
+                        "vrc",
+                        "osc",
+                    ],
+                ) {
                     cats.insert(ToolCategory::Mcp);
                     matched_domain = true;
                 }
 
-                // Maker / CAD / 3D / Blender cues
+                // Maker / CAD / 3D / Blender / Unity / VRChat / Mechanism cues
                 if contains_any(
                     &p,
                     &[
@@ -902,6 +967,8 @@ impl ToolRegistry {
                         "bpy",
                         "glb",
                         "gltf",
+                        "fbx",
+                        "vrm",
                         "ply",
                         "obj",
                         "mesh",
@@ -909,6 +976,21 @@ impl ToolRegistry {
                         "cycles",
                         "eevee",
                         "animation",
+                        "unity",
+                        "vrchat",
+                        "vrc",
+                        "vcc",
+                        "vpm",
+                        "udon",
+                        "avatar",
+                        "physbone",
+                        "ndmf",
+                        "modular",
+                        "osc",
+                        "chatbox",
+                        "rig",
+                        "joint",
+                        "vision",
                         "cad",
                         "stl",
                         "3mf",
@@ -919,6 +1001,9 @@ impl ToolRegistry {
                         "3d",
                         "print",
                         "ブレンダー",
+                        "ユニティ",
+                        "アバター",
+                        "ワールド",
                         "レンダリング",
                         "メッシュ",
                         "シーン",
@@ -928,6 +1013,11 @@ impl ToolRegistry {
                         "基板",
                         "回路",
                         "モデル",
+                        "機構",
+                        "関節",
+                        "可動",
+                        "シルエット",
+                        "視覚",
                     ],
                 ) {
                     cats.insert(ToolCategory::Maker);
@@ -985,7 +1075,7 @@ mod tests {
     async fn test_fs_patch_undo_and_workspace_boundary() {
         let (root, ctx) = make_test_ctx();
         let reg = ToolRegistry::with_default_tools();
-        assert_eq!(reg.names().len(), 83);
+        assert_eq!(reg.names().len(), 101);
 
         let out = reg
             .get("write_file")
@@ -1668,7 +1758,7 @@ mod tests {
     async fn test_file_intel_analyze_learn_and_upload_safety() {
         let (root, ctx) = make_test_ctx();
         let reg = ToolRegistry::with_default_tools();
-        assert_eq!(reg.definitions().len(), 83);
+        assert_eq!(reg.definitions().len(), 101);
 
         // 1. Filename sanitization blocks traversal
         assert_eq!(
@@ -1770,6 +1860,268 @@ mod tests {
             .is_empty());
         assert!(ctx.store.memory_count().unwrap() >= 1);
         assert!(file_intel::delete_upload(&root, &stored).unwrap());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live public web endpoints; run explicitly with --ignored --nocapture"]
+    async fn live_e2e_web_search_and_rag_verification() {
+        let (root, ctx) = make_test_ctx();
+        let reg = ToolRegistry::with_default_tools();
+
+        // 1. Direct DuckDuckGo HTML probe (intermittently challenges HTTP 202 vs serves HTTP 200)
+        let ddg_out = reg
+            .get("web_search")
+            .unwrap()
+            .execute(
+                json!({
+                    "query": "rust programming language",
+                    "providers": ["duckduckgo_html"],
+                    "max_results": 3
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        println!("=== [1] DDG DIRECT === ok={}", ddg_out.ok);
+        println!("{}", ddg_out.content);
+        let ddg_val: Value = serde_json::from_str(&ddg_out.content).unwrap();
+        let ddg_failed = !ddg_out.ok;
+        if ddg_failed {
+            assert_eq!(
+                ddg_val.get("all_failed").and_then(|v| v.as_bool()),
+                Some(true)
+            );
+            assert!(ddg_val["results"].as_array().unwrap().is_empty());
+        } else {
+            assert_eq!(
+                ddg_val.get("all_failed").and_then(|v| v.as_bool()),
+                Some(false)
+            );
+            assert!(!ddg_val["results"].as_array().unwrap().is_empty());
+        }
+
+        // 2. Japanese general queries (real past failure cases!) -> fallback through wikipedia
+        for q in ["アカギツネ", "ガンダムEz8"] {
+            let out = reg
+                .get("web_search")
+                .unwrap()
+                .execute(json!({ "query": q, "max_results": 4 }), &ctx)
+                .await
+                .unwrap();
+            println!("=== [2] JP GENERAL ({q}) === ok={}", out.ok);
+            let v: Value = serde_json::from_str(&out.content).unwrap();
+            println!(
+                "primary={} fallback={} latency={}ms results={}",
+                v["primary_provider"],
+                v["fallback_used"],
+                v["total_latency_ms"],
+                v["results"].as_array().map(|a| a.len()).unwrap_or(0)
+            );
+            assert!(out.ok, "JP query '{q}' failed: {}", out.content);
+            assert!(!v["results"].as_array().unwrap().is_empty());
+        }
+
+        // 3. Direct checks for keyless JSON APIs + self-hosted SearXNG
+        let cases: &[(&str, &str, &str)] = &[
+            ("searxng", "ガンダムEz8", "general"),
+            ("github", "llama.cpp", "code"),
+            ("qiita", "rust tokio", "tech"),
+            ("zenn", "rust", "tech"),
+            ("hacker_news", "llama.cpp", "tech"),
+            ("stackoverflow", "rust tokio async", "code"),
+            ("mdn", "fetch api", "code"),
+            ("huggingface", "gemma", "tech"),
+        ];
+        for &(prov, q, kind) in cases {
+            let out = reg
+                .get("web_search")
+                .unwrap()
+                .execute(
+                    json!({
+                        "query": q,
+                        "kind": kind,
+                        "providers": [prov],
+                        "max_results": 3
+                    }),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_str(&out.content).unwrap();
+            println!(
+                "=== [3:{prov}] ({q}) === ok={} latency={}ms count={} top={}",
+                out.ok,
+                v["total_latency_ms"],
+                v["results"].as_array().map(|a| a.len()).unwrap_or(0),
+                v["results"][0]["url"]
+            );
+            assert!(
+                out.ok,
+                "provider '{prov}' failed for '{q}': {}",
+                out.content
+            );
+        }
+
+        // 4. Academic merged multi-provider query -> arXiv + OpenAlex
+        let ac_out = reg
+            .get("web_search")
+            .unwrap()
+            .execute(
+                json!({
+                    "query": "speculative decoding",
+                    "kind": "academic",
+                    "merge_providers": true,
+                    "max_results": 6
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let ac_v: Value = serde_json::from_str(&ac_out.content).unwrap();
+        println!(
+            "=== [4] ACADEMIC MERGE === ok={} providers={} latency={}ms count={}",
+            ac_out.ok,
+            ac_v["providers_used"],
+            ac_v["total_latency_ms"],
+            ac_v["results"].as_array().map(|a| a.len()).unwrap_or(0)
+        );
+        assert!(ac_out.ok);
+
+        // 5. Image reference search + validated raster download to temp artifacts/research_refs/
+        let img_out = reg
+            .get("web_image_search")
+            .unwrap()
+            .execute(
+                json!({ "query": "red fox vulpes vulpes", "max_results": 4, "download": true }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let img_v: Value = serde_json::from_str(&img_out.content).unwrap();
+        println!(
+            "=== [5] IMAGE SEARCH === ok={} ref_status={} providers={} fallback={} saved={} dl_err={}",
+            img_out.ok,
+            img_v["reference_status"],
+            img_v["search"]["providers_used"],
+            img_v["search"]["fallback_used"],
+            img_v["saved_reference_images"],
+            img_v["download_errors"]
+        );
+        if !img_out.ok {
+            println!("IMG_FAIL_BODY={}", img_out.content);
+        }
+        assert!(img_out.ok);
+        let saved_imgs = img_v["saved_reference_images"].as_array().unwrap();
+        assert!(
+            !saved_imgs.is_empty(),
+            "expected at least 1 downloaded raster image"
+        );
+        for p_str in saved_imgs {
+            let p = Path::new(p_str.as_str().unwrap());
+            let meta = std::fs::metadata(p).unwrap();
+            assert!(
+                meta.len() > 1000,
+                "downloaded image unexpectedly tiny: {}",
+                p.display()
+            );
+        }
+
+        // 6. WebFetch untrusted reference wrapping
+        let fetch_out = reg
+            .get("web_fetch")
+            .unwrap()
+            .execute(
+                json!({ "url": "https://en.wikipedia.org/wiki/Red_fox", "max_chars": 2500 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        println!(
+            "=== [6] WEB FETCH === ok={} len={} has_untrusted={} closes={}",
+            fetch_out.ok,
+            fetch_out.content.len(),
+            fetch_out.content.contains("<untrusted_reference"),
+            fetch_out.content.matches("</untrusted_reference>").count()
+        );
+        assert!(fetch_out.ok, "web_fetch failed: {}", fetch_out.content);
+        assert!(fetch_out.content.contains("<untrusted_reference"));
+        assert_eq!(
+            fetch_out.content.matches("</untrusted_reference>").count(),
+            1
+        );
+
+        // 7. Deep RAG Research + Dedup on repeat + provenance tags
+        let r1 = reg
+            .get("rag_research")
+            .unwrap()
+            .execute(
+                json!({
+                    "topic": "speculative decoding",
+                    "collection": "e2e-research",
+                    "sources": "web",
+                    "kind": "academic",
+                    "deep": true,
+                    "max_web_pages": 3
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let r1_v: Value = serde_json::from_str(&r1.content).unwrap();
+        println!(
+            "=== [7a] DEEP RAG RESEARCH === ok={} provider={} queries={} retrieved={} gaps={} conflicts={}",
+            r1.ok,
+            r1_v["web_search_provider"],
+            r1_v["queries_executed"],
+            r1_v["retrieved_count"],
+            r1_v["gaps"],
+            r1_v["conflicts"]
+        );
+        println!("web_ingest={}", r1_v["web_ingest"]);
+        println!("followup_ingest={}", r1_v["followup_ingest"]);
+        assert!(r1.ok);
+
+        // Repeat same URLs -> should report unchanged/deduplicated (0 newly created if same URLs!)
+        let docs_before = ctx.store.rag_stats().unwrap().document_count;
+        let _r2 = reg
+            .get("rag_research")
+            .unwrap()
+            .execute(
+                json!({
+                    "topic": "speculative decoding",
+                    "collection": "e2e-research",
+                    "sources": "web",
+                    "kind": "academic",
+                    "deep": false,
+                    "max_web_pages": 2
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let docs_after = ctx.store.rag_stats().unwrap().document_count;
+        println!("=== [7b] RAG DEDUP === docs_before={docs_before} docs_after={docs_after}");
+
+        // 8. Live search_status snapshot (verify circuit state consistency)
+        let st_out = reg
+            .get("search_status")
+            .unwrap()
+            .execute(json!({}), &ctx)
+            .await
+            .unwrap();
+        println!("=== [8] SEARCH STATUS === {}", st_out.content);
+        assert!(st_out.ok);
+        let st_v: Value = serde_json::from_str(&st_out.content).unwrap();
+        let ddg_st = st_v["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "duckduckgo_html")
+            .unwrap();
+        let expected_ddg_circuit = if ddg_failed { "open" } else { "closed" };
+        assert_eq!(ddg_st["circuit_state"], expected_ddg_circuit);
 
         let _ = std::fs::remove_dir_all(&root);
     }

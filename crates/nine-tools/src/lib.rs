@@ -19,6 +19,7 @@ pub mod fs_tools;
 pub mod git_tools;
 pub mod mcp_client;
 pub mod memory_tools;
+pub mod modeling_router;
 pub mod nine_core_tools;
 pub mod pcuse_tools;
 pub mod rag_tools;
@@ -258,7 +259,10 @@ pub fn default_category_for_tool(name: &str) -> ToolCategory {
         | "pipeline_validate_asset"
         | "mech_validate_joints"
         | "osc_send_state"
-        | "osc_listen_once" => ToolCategory::Maker,
+        | "osc_listen_once"
+        | "modeling_backend_status"
+        | "modeling_route_task"
+        | "modeling_compile_semantic" => ToolCategory::Maker,
         _ => ToolCategory::Core,
     }
 }
@@ -271,6 +275,7 @@ pub fn default_side_effect_for_tool(name: &str) -> SideEffectClass {
         | "blender_repair_geometry"
         | "blender_export"
         | "blender_scene_reset"
+        | "modeling_compile_semantic"
         | "vrc_world_scaffold" => SideEffectClass::WorkspaceFile,
         "memory_store" | "memory_delete" | "rag_ingest_local" | "rag_ingest_web"
         | "rag_research" | "rag_manage" | "learn_file" => SideEffectClass::MemoryWrite,
@@ -601,6 +606,9 @@ impl ToolRegistry {
         reg.register(Arc::new(evaluation::ArtifactValidateTool));
         reg.register(Arc::new(evaluation::ArtifactCompareTool));
         reg.register(Arc::new(evaluation::RenderCompareTool));
+        reg.register(Arc::new(modeling_router::ModelingBackendStatusTool));
+        reg.register(Arc::new(modeling_router::ModelingRouteTaskTool));
+        reg.register(Arc::new(modeling_router::ModelingCompileSemanticTool));
         reg
     }
 

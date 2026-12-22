@@ -1,0 +1,23 @@
+{
+  "id": "procedural-modeling-sand3d",
+  "name": "Procedural Modeling (sand3d 1.8.0)",
+  "version": "1.0.0",
+  "description": "Token-efficient deterministic procedural/parametric 3D modeling using sand3d 1.8.0 (Apache-2.0, bpy 5.2.6 LTS isolated venv): loft, station, spline, sweep, blend, branches, tufts, multi-format export.",
+  "tags": ["sand3d", "procedural", "parametric", "loft", "sweep", "branches", "urdf"],
+  "triggers": ["sand3d", "procedural", "parametric", "loft", "spline", "branches", "プロシージャル", "パラメトリック"],
+  "required_tools": ["modeling_route_task", "modeling_compile_semantic", "blender_validate_geometry"],
+  "required_permissions": ["workspace_edit", "shell_exec"],
+  "dependencies": ["Isolated Python 3.13 venv (.nine-agent/venvs/sand3d) with sand3d==1.8.0 + bpy 5.2.x"],
+  "supported_platforms": ["windows"],
+  "input_schema": {"type": "object"},
+  "output_schema": {"type": "object"},
+  "validation": "Verified 8/8 runs in isolated venv (blend, vase, tail, branches, limb, skull_muzzle, param regen, spline sweep; all non_manifold=0).",
+  "confidence": 0.90,
+  "success_count": 8,
+  "failure_count": 0,
+  "last_verified": "2026-12-23T00:00:00Z",
+  "source": "SEPT Organic Modeling Backend Integration (Sandflow-ai/sand3d v1.8.0, Apache-2.0)",
+  "lifecycle": "active",
+  "revision_number": 1,
+  "updated_at": "2026-12-23T00:00:00Z"
+}

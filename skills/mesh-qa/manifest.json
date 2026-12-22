@@ -1,0 +1,23 @@
+{
+  "id": "mesh-qa",
+  "name": "Mesh QA & Apples-to-Apples Workbench Evaluation",
+  "version": "1.0.0",
+  "description": "Validates exported GLB/BLEND meshes for welded vs raw non-manifold/boundary edges, world-space dimensions, continuity, silhouette, and 5-angle Workbench renders.",
+  "tags": ["qa", "mesh", "manifold", "glb", "render"],
+  "triggers": ["mesh qa", "non_manifold", "validate glb", "メッシュ検査", "品質検査"],
+  "required_tools": ["blender_validate_geometry", "pipeline_validate_asset", "vision_eval_image"],
+  "required_permissions": ["read_only"],
+  "dependencies": ["Blender >= 4.0 + scripts/render_glb_workbench.py"],
+  "supported_platforms": ["windows"],
+  "input_schema": {"type": "object"},
+  "output_schema": {"type": "object"},
+  "validation": "Verified on BAB and sand3d exports with welded vertex manifold inspection.",
+  "confidence": 0.90,
+  "success_count": 1,
+  "failure_count": 0,
+  "last_verified": "2026-12-23T00:00:00Z",
+  "source": "SEPT Organic Modeling Backend Integration",
+  "lifecycle": "active",
+  "revision_number": 1,
+  "updated_at": "2026-12-23T00:00:00Z"
+}

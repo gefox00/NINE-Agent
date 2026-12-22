@@ -1,0 +1,23 @@
+{
+  "id": "organic-modeling",
+  "name": "Organic Modeling (BAB SDF + Continuous Surfaces)",
+  "version": "1.0.0",
+  "description": "Design organic continuous forms (cranium+muzzle, cheek integration, curved variable-radius tails, articulated limbs, torso+neck) via Blender Agent Bridge Implicit Shape Programs.",
+  "tags": ["organic", "sdf", "shape-program", "blender-agent-bridge", "animal", "sculpt"],
+  "triggers": ["organic", "sdf", "skull muzzle", "animal tail", "有機", "頭蓋", "マズル", "尻尾", "連続曲面"],
+  "required_tools": ["modeling_route_task", "modeling_compile_semantic", "blender_render", "blender_validate_geometry"],
+  "required_permissions": ["workspace_edit", "shell_exec"],
+  "dependencies": ["Blender >= 4.2 + out-of-tree blender-agent-bridge 0.5.6"],
+  "supported_platforms": ["windows"],
+  "input_schema": {"type": "object"},
+  "output_schema": {"type": "object"},
+  "validation": "Verified 11/11 headless Blender 5.3.1 runs (all 7 minimal shapes + inspect + sample_sdf + update + adaptive_dual, non_manifold=0).",
+  "confidence": 0.90,
+  "success_count": 11,
+  "failure_count": 0,
+  "last_verified": "2026-12-23T00:00:00Z",
+  "source": "SEPT Organic Modeling Backend Integration (CallMeJones/blender-agent-bridge 0.5.6)",
+  "lifecycle": "active",
+  "revision_number": 1,
+  "updated_at": "2026-12-23T00:00:00Z"
+}

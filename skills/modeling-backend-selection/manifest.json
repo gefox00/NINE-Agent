@@ -1,0 +1,23 @@
+{
+  "id": "modeling-backend-selection",
+  "name": "Modeling Backend Selection & Routing",
+  "version": "1.0.0",
+  "description": "Selects between blender_native, blender_agent_bridge (SDF), sand3d (parametric/procedural), solidcraft (CAD), and hybrid pipelines based on verified capabilities and Clean Room policy.",
+  "tags": ["routing", "modeling", "backends", "clean-room", "hybrid"],
+  "triggers": ["modeling backend", "select backend", "choose backend", "バックエンド選択", "使い分け"],
+  "required_tools": ["modeling_backend_status", "modeling_route_task"],
+  "required_permissions": ["read_only"],
+  "dependencies": [],
+  "supported_platforms": ["windows"],
+  "input_schema": {"type": "object"},
+  "output_schema": {"type": "object"},
+  "validation": "Verified by Rust unit tests in modeling_router::tests and live availability probe.",
+  "confidence": 0.92,
+  "success_count": 3,
+  "failure_count": 0,
+  "last_verified": "2026-12-23T00:00:00Z",
+  "source": "SEPT Organic Modeling Backend Integration",
+  "lifecycle": "active",
+  "revision_number": 1,
+  "updated_at": "2026-12-23T00:00:00Z"
+}

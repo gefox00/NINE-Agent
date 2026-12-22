@@ -1,0 +1,36 @@
+{
+  "servers": {
+    "huggingface": {
+      "transport": "streamable_http",
+      "url": "https://huggingface.co/mcp?no_image_content=true",
+      "namespace": "hf",
+      "enabled": true,
+      "read_only_only": true,
+      "timeout_secs": 20,
+      "cost_tier": "free_public_anonymous",
+      "auth_env": "HF_TOKEN"
+    },
+    "bab": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["scripts/bab_shape_mcp.py"],
+      "namespace": "bab",
+      "enabled": true,
+      "read_only_only": false,
+      "timeout_secs": 180,
+      "cost_tier": "free_local",
+      "license_note": "MIT adapter wrapping out-of-tree GPL-3.0-or-later CallMeJones/blender-agent-bridge 0.5.6"
+    },
+    "sand3d": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["scripts/sand3d_mcp.py"],
+      "namespace": "sand3d",
+      "enabled": true,
+      "read_only_only": false,
+      "timeout_secs": 180,
+      "cost_tier": "free_local",
+      "license_note": "MIT adapter wrapping isolated Apache-2.0 Sandflow-ai/sand3d 1.8.0 (bpy 5.2.6 LTS)"
+    }
+  }
+}

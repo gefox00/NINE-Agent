@@ -4,10 +4,13 @@
 //!   `ResourceGovernor`, and single-flight priority `InferenceScheduler`.
 //! - Stage 2: `TaskDag`, `SharedWorkspace` (content-addressed artifacts), and structured
 //!   `HiveMessageBus` protocol.
+//! - Stage 3: `HiveRuntime`, per-resource locks, isolated agent contexts, parallel read-only tool
+//!   lanes, and locked-criteria review/revision loops.
 
 pub mod dag;
 pub mod governor;
 pub mod protocol;
+pub mod runtime;
 pub mod scheduler;
 pub mod types;
 pub mod workspace;
@@ -15,6 +18,11 @@ pub mod workspace;
 pub use dag::{DagChangeEvent, TaskDag, TaskNode, TaskStatus};
 pub use governor::{GovernorLimits, GovernorSnapshot, GovernorUsage, ResourceGovernor};
 pub use protocol::{HiveMessage, HiveMessageBus, HiveMessageKind, MessageDraft};
+pub use runtime::{
+    parse_revision_verdict, plan_team_dag, root_team_permission_ceiling,
+    tool_allowed_for_permissions, HiveResourceLocks, HiveRuntime, HiveStatusSnapshot,
+    TeamRunOutcome, TeamRuntimeState, TeamSnapshot, TeamSpec, TeamSummary,
+};
 pub use scheduler::{InferencePermit, InferencePriority, InferenceScheduler, SchedulerStats};
 pub use types::{
     recommend_hive_mode, AgentProfile, AgentResult, AgentRole, AgentSnapshot, AgentState,
@@ -298,5 +306,516 @@ mod stage2_tests {
         assert_eq!(for_t1.len(), 2);
         assert_eq!(for_t1[0].seq, 1);
         assert_eq!(for_t1[1].seq, 2);
+    }
+}
+
+#[cfg(test)]
+mod stage3_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use nine_core_client::{
+        BackendError, ChunkCallback, ClientConfig, CompletionResult, InferenceBackend, LlmClient,
+        StreamChunk,
+    };
+    use nine_memory::AgentStore;
+    use nine_protocol::{
+        BackendCapabilities, ChatMessage, NineCoreTelemetry, SideEffectClass, ToolCall,
+        ToolCallFunction, ToolCategory, ToolDefinition, ToolOutput, ToolRisk, TurnTimings,
+    };
+    use nine_tools::browser_tools::BrowserManager;
+    use nine_tools::mcp_client::McpManager;
+    use nine_tools::{AgentTool, CheckpointStack, ToolContext, ToolRegistry};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    type MockFn = Arc<dyn Fn(&[ChatMessage], &[ToolDefinition]) -> CompletionResult + Send + Sync>;
+
+    struct ScriptedBackend {
+        handler: MockFn,
+        active: Arc<AtomicUsize>,
+        peak_active: Arc<AtomicUsize>,
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl InferenceBackend for ScriptedBackend {
+        fn backend_name(&self) -> &str {
+            "mock-hive"
+        }
+        async fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities::default()
+        }
+        async fn chat_stream_boxed(
+            &self,
+            messages: &[ChatMessage],
+            tools: &[ToolDefinition],
+            _cancel: CancellationToken,
+            mut on_chunk: ChunkCallback,
+        ) -> Result<CompletionResult, BackendError> {
+            let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut prev = self.peak_active.load(Ordering::SeqCst);
+            while cur > prev {
+                match self.peak_active.compare_exchange_weak(
+                    prev,
+                    cur,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(v) => prev = v,
+                }
+            }
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            let out = (self.handler)(messages, tools);
+            if !out.content.is_empty() {
+                on_chunk(StreamChunk::Content(out.content.clone()));
+            }
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(out)
+        }
+        async fn fetch_telemetry(&self) -> NineCoreTelemetry {
+            NineCoreTelemetry::default()
+        }
+        async fn switch_profile(
+            &self,
+            _p: &str,
+            _c: Option<u32>,
+        ) -> anyhow::Result<serde_json::Value> {
+            Ok(json!({"ok": true}))
+        }
+        async fn available_profiles(&self) -> anyhow::Result<Vec<String>> {
+            Ok(vec!["BALANCED".into()])
+        }
+    }
+
+    struct SlowReadTool {
+        delay: Duration,
+        hits: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AgentTool for SlowReadTool {
+        fn name(&self) -> &str {
+            "mock_slow_read"
+        }
+        fn description(&self) -> &str {
+            "Read-only mock tool with configurable latency"
+        }
+        fn risk(&self) -> ToolRisk {
+            ToolRisk::ReadOnly
+        }
+        fn category(&self) -> ToolCategory {
+            ToolCategory::Core
+        }
+        fn side_effect(&self) -> SideEffectClass {
+            SideEffectClass::None
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {}})
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> anyhow::Result<ToolOutput> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            Ok(ToolOutput::ok("fetched-data"))
+        }
+    }
+
+    fn mk_completion(
+        content: &str,
+        reasoning: &str,
+        tool_calls: Vec<ToolCall>,
+    ) -> CompletionResult {
+        CompletionResult {
+            content: content.into(),
+            reasoning: reasoning.into(),
+            tool_calls,
+            timings: TurnTimings {
+                prompt_n: 40,
+                predicted_n: 20,
+                ..TurnTimings::default()
+            },
+            finish_reason: Some("stop".into()),
+            done_seen: true,
+            incomplete_tool_calls: false,
+            unparsed_tool_markup: false,
+        }
+    }
+
+    fn mk_runtime(
+        backend: Arc<dyn InferenceBackend>,
+        extra_tool: Option<Arc<dyn AgentTool>>,
+    ) -> (Arc<HiveRuntime>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("hive_s3_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = AgentStore::open(dir.join("test.db")).unwrap();
+        let client = LlmClient::new(ClientConfig::default()).unwrap();
+        let ctx = ToolContext {
+            workspace: dir.clone(),
+            artifacts_dir: dir.join("artifacts"),
+            memory_scope: "hive_test".into(),
+            store: store.clone(),
+            checkpoints: CheckpointStack::with_store(store),
+            llm_client: client,
+            browser: BrowserManager::default(),
+            mcp: McpManager::for_workspace(&dir),
+        };
+        let mut reg = ToolRegistry::with_default_tools();
+        if let Some(t) = extra_tool {
+            reg.register(t);
+        }
+        (
+            HiveRuntime::new(backend, Arc::new(reg), ctx, "mock-model-shared"),
+            dir,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_single_mode_zero_overhead_and_context_isolation() {
+        let seen_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sp = seen_prompts.clone();
+        let backend = Arc::new(ScriptedBackend {
+            handler: Arc::new(move |msgs, _tools| {
+                let joined = msgs
+                    .iter()
+                    .filter_map(|m| m.content.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                sp.lock().unwrap().push(joined);
+                if msgs
+                    .iter()
+                    .any(|m| m.content.as_deref().unwrap_or("").contains("Task ID: t2"))
+                {
+                    mk_completion("VERDICT: PASS\nLooks good.", "", vec![])
+                } else {
+                    mk_completion("Worker compact output", "", vec![])
+                }
+            }),
+            active: Arc::new(AtomicUsize::new(0)),
+            peak_active: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+        });
+        let (rt, dir) = mk_runtime(backend, None);
+
+        // Single mode spawns zero subagents.
+        let single_out = rt
+            .run_team(TeamSpec::from_goal("hello", HiveExecutionMode::Single))
+            .await
+            .unwrap();
+        assert_eq!(single_out.state, TeamRuntimeState::Completed);
+        assert_eq!(single_out.agents.len(), 0);
+
+        // Two-task chain: Reviewer must NOT receive worker's secret raw system prompt/history.
+        let mut spec = TeamSpec::from_goal("verify isolation", HiveExecutionMode::Assisted);
+        spec.dag = TaskDag::new("iso");
+        spec.dag
+            .add_task(TaskNode::new(
+                "t1",
+                "Build artifact SECRET_MARKER",
+                AgentRole::Developer,
+                vec![],
+                vec!["clean".into()],
+            ))
+            .unwrap();
+        spec.dag
+            .add_task(TaskNode::new(
+                "t2",
+                "Review artifact",
+                AgentRole::Reviewer,
+                vec!["t1".into()],
+                vec!["clean".into()],
+            ))
+            .unwrap();
+        spec.review_targets.insert("t2".into(), "t1".into());
+        let out = rt.run_team(spec).await.unwrap();
+        assert_eq!(out.state, TeamRuntimeState::Completed);
+        assert_eq!(out.agents.len(), 2);
+        let prompts = seen_prompts.lock().unwrap();
+        assert!(prompts.iter().any(|p| p.contains("Worker compact output")));
+        assert!(prompts
+            .iter()
+            .all(|p| !(p.contains("Task ID: t2") && p.contains("SECRET_MARKER"))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_single_flight_inference_and_concurrent_tool_overlap() {
+        let peak_active = Arc::new(AtomicUsize::new(0));
+        let tool_hits = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(ScriptedBackend {
+            handler: Arc::new(|msgs, _tools| {
+                let has_tool = msgs.iter().any(|m| m.role == nine_protocol::Role::Tool);
+                if !has_tool {
+                    mk_completion(
+                        "",
+                        "calling slow read",
+                        vec![ToolCall {
+                            id: "call_1".into(),
+                            kind: "function".into(),
+                            function: ToolCallFunction {
+                                name: "mock_slow_read".into(),
+                                arguments: "{}".into(),
+                            },
+                        }],
+                    )
+                } else {
+                    mk_completion("Read complete", "", vec![])
+                }
+            }),
+            active: Arc::new(AtomicUsize::new(0)),
+            peak_active: peak_active.clone(),
+            delay: Duration::from_millis(15),
+        });
+        let slow = Arc::new(SlowReadTool {
+            delay: Duration::from_millis(120),
+            hits: tool_hits.clone(),
+        });
+        let (rt, dir) = mk_runtime(backend, Some(slow));
+        let mut spec = TeamSpec::from_goal("parallel research", HiveExecutionMode::Research);
+        spec.dag = TaskDag::new("par");
+        spec.dag
+            .add_task(TaskNode::new(
+                "r1",
+                "Search A",
+                AgentRole::Researcher,
+                vec![],
+                vec![],
+            ))
+            .unwrap();
+        spec.dag
+            .add_task(TaskNode::new(
+                "r2",
+                "Search B",
+                AgentRole::Researcher,
+                vec![],
+                vec![],
+            ))
+            .unwrap();
+        spec.dag
+            .add_task(TaskNode::new(
+                "r3",
+                "Search C",
+                AgentRole::Researcher,
+                vec![],
+                vec![],
+            ))
+            .unwrap();
+        let out = rt.run_team(spec).await.unwrap();
+        assert_eq!(out.state, TeamRuntimeState::Completed);
+        assert_eq!(tool_hits.load(Ordering::SeqCst), 3);
+        // Single-flight inference slot NEVER exceeded 1 concurrent LLM call!
+        assert_eq!(peak_active.load(Ordering::SeqCst), 1);
+        // Three 120ms tools overlapped -> wall time far less than 3 * 120 = 360ms.
+        assert!(
+            out.wall_ms < 320,
+            "expected overlap, wall_ms={}",
+            out.wall_ms
+        );
+        assert!(
+            out.tool_wait_ms >= 300,
+            "summed tool waits should show overlap, tool_wait_ms={}",
+            out.tool_wait_ms
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_independent_reviewer_revision_loop_and_locked_criteria() {
+        let rev_count = Arc::new(AtomicUsize::new(0));
+        let rc = rev_count.clone();
+        let backend = Arc::new(ScriptedBackend {
+            handler: Arc::new(move |msgs, _tools| {
+                let text = msgs
+                    .iter()
+                    .filter_map(|m| m.content.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.contains("Task ID: review") {
+                    let n = rc.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        mk_completion("VERDICT: REVISE: missing edge case check", "", vec![])
+                    } else {
+                        mk_completion("VERDICT: PASS\nEdge case verified.", "", vec![])
+                    }
+                } else if text.contains("missing edge case check") {
+                    mk_completion("Fixed implementation including edge case check", "", vec![])
+                } else {
+                    mk_completion("Initial draft", "", vec![])
+                }
+            }),
+            active: Arc::new(AtomicUsize::new(0)),
+            peak_active: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+        });
+        let (rt, dir) = mk_runtime(backend, None);
+        let mut spec = TeamSpec::from_goal("rev loop", HiveExecutionMode::Assisted);
+        spec.persist_verified_to_memory = true;
+        spec.dag = TaskDag::new("rev");
+        spec.dag
+            .add_task(TaskNode::new(
+                "work",
+                "Implement",
+                AgentRole::Developer,
+                vec![],
+                vec!["edge cases".into()],
+            ))
+            .unwrap();
+        spec.dag
+            .add_task(TaskNode::new(
+                "review",
+                "Audit",
+                AgentRole::Reviewer,
+                vec!["work".into()],
+                vec!["strict".into()],
+            ))
+            .unwrap();
+        spec.review_targets.insert("review".into(), "work".into());
+        let out = rt.run_team(spec).await.unwrap();
+        assert_eq!(out.state, TeamRuntimeState::Completed);
+        assert_eq!(rev_count.load(Ordering::SeqCst), 2);
+        assert_eq!(out.dag.tasks["work"].retry_count, 1);
+        assert!(out.dag.tasks["work"].criteria_locked);
+        assert!(out
+            .messages
+            .iter()
+            .any(|m| m.kind == HiveMessageKind::RevisionRequest));
+        assert!(out
+            .messages
+            .iter()
+            .any(|m| m.kind == HiveMessageKind::ReviewResult));
+        assert!(out
+            .artifacts
+            .iter()
+            .any(|a| a.verification_status == ArtifactVerification::Verified));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_reasoning_only_output_fails_instead_of_completing() {
+        let backend = Arc::new(ScriptedBackend {
+            handler: Arc::new(|_msgs, _tools| mk_completion("", "thinking forever...", vec![])),
+            active: Arc::new(AtomicUsize::new(0)),
+            peak_active: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+        });
+        let (rt, dir) = mk_runtime(backend, None);
+        let mut spec = TeamSpec::from_goal("empty guard", HiveExecutionMode::Assisted);
+        spec.dag = TaskDag::new("empty");
+        spec.dag
+            .add_task(TaskNode::new(
+                "t1",
+                "Answer",
+                AgentRole::Researcher,
+                vec![],
+                vec![],
+            ))
+            .unwrap();
+        let out = rt.run_team(spec).await.unwrap();
+        assert_eq!(out.state, TeamRuntimeState::Failed);
+        assert_eq!(out.dag.tasks["t1"].status, TaskStatus::Failed);
+        assert!(out.results[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("incomplete_response"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_permission_gate_and_resource_locks() {
+        let reviewer_perms = AgentRole::Reviewer.default_permissions();
+        assert!(tool_allowed_for_permissions(
+            "write_file",
+            ToolCategory::Filesystem,
+            ToolRisk::WorkspaceEdit,
+            &reviewer_perms
+        )
+        .is_err());
+        assert!(tool_allowed_for_permissions(
+            "vrc_upload_guard",
+            ToolCategory::Maker,
+            ToolRisk::SystemAction,
+            &root_team_permission_ceiling()
+        )
+        .is_err());
+        assert!(tool_allowed_for_permissions(
+            "read_file",
+            ToolCategory::Filesystem,
+            ToolRisk::ReadOnly,
+            &reviewer_perms
+        )
+        .is_ok());
+
+        let locks = HiveResourceLocks::new();
+        let (k1, l1) = locks
+            .lock_for_tool(
+                "blender_execute",
+                &json!({"blend_path": "a.blend"}),
+                ToolRisk::SystemAction,
+                SideEffectClass::ProcessExec,
+            )
+            .unwrap();
+        let (k2, l2) = locks
+            .lock_for_tool(
+                "blender_execute",
+                &json!({"blend_path": "A.BLEND"}),
+                ToolRisk::SystemAction,
+                SideEffectClass::ProcessExec,
+            )
+            .unwrap();
+        let (k3, l3) = locks
+            .lock_for_tool(
+                "blender_execute",
+                &json!({"blend_path": "b.blend"}),
+                ToolRisk::SystemAction,
+                SideEffectClass::ProcessExec,
+            )
+            .unwrap();
+        assert_eq!(k1, k2);
+        assert!(Arc::ptr_eq(&l1, &l2));
+        assert_ne!(k1, k3);
+        assert!(!Arc::ptr_eq(&l1, &l3));
+        assert!(locks
+            .lock_for_tool(
+                "read_file",
+                &json!({}),
+                ToolRisk::ReadOnly,
+                SideEffectClass::None
+            )
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn test_parent_cancel_and_governor_token_cap() {
+        let backend = Arc::new(ScriptedBackend {
+            handler: Arc::new(|_msgs, _tools| mk_completion("done", "", vec![])),
+            active: Arc::new(AtomicUsize::new(0)),
+            peak_active: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::from_millis(80),
+        });
+        let (rt, dir) = mk_runtime(backend, None);
+        let mut spec = TeamSpec::from_goal("cancel me", HiveExecutionMode::Research);
+        spec.team_id = "team_cancel_me".into();
+        let rt_bg = rt.clone();
+        let h = tokio::spawn(async move { rt_bg.run_team(spec).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        rt.cancel_team("team_cancel_me").unwrap();
+        let out = h.await.unwrap().unwrap();
+        assert_eq!(out.state, TeamRuntimeState::Cancelled);
+
+        // Token budget cap stops runaway team.
+        let mut capped = TeamSpec::from_goal("cap tokens", HiveExecutionMode::Assisted);
+        capped.limits.max_total_tokens = 10;
+        let out2 = rt.run_team(capped).await.unwrap();
+        assert_eq!(out2.state, TeamRuntimeState::Failed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

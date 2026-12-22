@@ -1,7 +1,7 @@
 # Project Status — `NINE-Agent` (Sept)
 
-**Updated**: 2026-12-22 (Post Hard Roast Mission)
-**Branch**: `feat/v0.3.0-integration` (uncommitted Hard Roast changes; **no `git push` performed**)
+**Updated**: 2026-12-23 (Post HIVE v1 Merge & Cleanup)
+**Branch**: `main` (merged from `feat/hive-v1`; `main` is mainline)
 
 Classification key:
 - **Implemented and Verified**: code complete and verified by automated tests and/or live hardware run.
@@ -13,7 +13,12 @@ Classification key:
 
 | Area | Status | Evidence / Notes |
 |---|---|---|
-| Session isolation, ContextManager, SQLite v4 reliability, WebSocket replay, cancellation/recovery | **Implemented and Verified** | 50/50 workspace tests PASS, strict clippy 0 warnings |
+| Session isolation, ContextManager, SQLite v4 reliability, WebSocket replay, cancellation/recovery | **Implemented and Verified** | **83 passed, 0 failed, 2 ignored**, strict clippy 0 warnings |
+| Free Keyless Web Search Infrastructure (Option C) | **Implemented and Verified** | `14/16` free keyless providers healthy (`nine-searxng` Docker + `docker exec` WSL2 mirrored fallback + 13 public APIs); `brave`/`tavily` optional unconfigured |
+| Creative Engineering Toolchain Expansion (`creative_tools.rs`, upgraded `mcp_client.rs`) | **Implemented and Verified** | **`101` native tools**, **`15` skills (`10` active / `5` non-active)**, Streamable HTTP/SSE + HF MCP, Unity `2022.3.22f1` & `6000.3.7f1` detected, Blender `5.3.1`; live VCC compile/OSC client untested |
+| Inline Chat Image Rendering (`markdown.js`, `/api/workspace-media`) | **Implemented and Verified** | Desktop + Mobile inline image display with traversal guard unit test PASS |
+| **PROJECT SEPT — HIVE v1** (`crates/nine-agent-core/src/hive/`, `hive_routes.rs`, `.ael/spec/hive.k`) | **Implemented and Verified** (open P1s tracked) | 12/12 HIVE tests + live Benchmarks A–F (`single` 0ms, `assisted` PASS, `research` overlapped, Blender 1.52×, `review` caught fail-open VCC bug, live cancel verified). See `docs/hive/HARD_ROAST_REVIEW.md` (`HR-HIVE-01..06`) |
+| VCC user project protection (`creative_tools.rs`) | **Partially Implemented** (P1 defect found) | Bench F caught fail-open when `LOCALAPPDATA`/VCC settings are unreadable (`HR-HIVE-03`); fix pending |
 | Sept profile & immutable approval precedence (`sept.rs`) | **Implemented and Verified** | `test_sept_profile_init_and_no_overwrite` |
 | HR-01 Compressed `.blend` detection (`none` / `gzip` / `zstd`) | **Implemented and Verified** | `NINE-Core` 45/45 + `NINE-Agent` real `Kohaku_RedFox.blend` & `Kohaku_Motions.blend` |
 | HR-02 Single-source Blender discovery, timeout tree-kill, single-pass `inspect_and_extract` | **Implemented and Verified** | `analyzers.rs` delegates to `blender_tools::find_blender_binary()` |
@@ -31,4 +36,4 @@ Classification key:
 | **Intel iGPU** OpenVINO backend | **Unsupported** | Desktop Ultra 9 285K SKU exposes only `CPU`, `GPU.0` (4070 Ti S), `GPU.1` (3060), `NPU` |
 | Local OCR (`rapidocr`/`tesseract`), `tree-sitter`, `OCCT`/`ezdxf` CAD parsing | **Unsupported** (optional deps absent) | Honestly reported as `ocr_available: false` / fallback mode |
 | Embedded interactive GLB 3D viewport in Web/Mobile UI | **Partially Implemented** | Download + metadata/structure extraction work; interactive WebGL viewer not bundled |
-| Live `:9191` `NINE-Core` server restart with HR-01/HR-03/HR-06 updates | **Blocked** (intentional safety) | Active client connected to existing PID `27460`; tested on isolated `:9193` instead |
+| Live `:9191` `NINE-Core` server (`Muse-Glimmer-1.5-30B-INT4-Q4_K`, `BALANCED`, `parallel=1`) | **Implemented and Verified** | Live `NINE-Core 1.1.0` confirmed running and tested via HIVE Benchmarks A–F |

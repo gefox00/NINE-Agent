@@ -1,5 +1,7 @@
 # Implementation Progress — Project NINE / SEPT Knowledge & Skill Architecture v1.0
 
+> **Historical Log Notice**: This file records the earlier *Knowledge & Skill Architecture v1.0* and *Hard Roast* mission (2026-12-22). For the current mainline status (`main` after merging Web Search Option C, Creative Engineering Toolchain, Inline Media, and HIVE v1), see [STATUS.md](../STATUS.md) and [docs/hive/BENCHMARKS.md](hive/BENCHMARKS.md).
+
 This file tracks persistent progress across phases so work can resume seamlessly if interrupted.
 
 ## Baseline (Phase 0 — Complete)

@@ -12,8 +12,8 @@ All figures distinguish **mock/unit** tests from **real hardware** executions. Z
 | `NINE-Agent` | `cargo fmt --all -- --check` | Formatting | **PASS** |
 | `NINE-Agent` | `cargo check --workspace --all-targets` | Compilation | **PASS** |
 | `NINE-Agent` | `cargo clippy --workspace --all-targets -- -D warnings` | Static lint (zero `#[allow]` hacks) | **PASS** (0 warnings) |
-| `NINE-Agent` | `cargo test --workspace` | Unit + integration + **real Kohaku `.blend` tests** | **50/50 PASS** (`nine-agent-core` 8, `nine-cli` 1, `nine-context` 4, `nine-core-client` 3, `nine-memory` 6, `nine-protocol` 2, `nine-tools` 18, `nine-tui` 1, `nine-web` 7) |
-| `NINE-Agent` | `cargo build --workspace --release` | Production binary build | **PASS** (`20.52s`) |
+| `NINE-Agent` | `cargo test --workspace` | Unit + integration + **real Kohaku `.blend` & HIVE tests** | **83 passed, 0 failed, 2 ignored** (`nine-agent-core` 24 [incl. 12 HIVE], `nine-cli` 2, `nine-context` 5, `nine-core-client` 7, `nine-memory` 6, `nine-protocol` 2, `nine-tools` 27, `nine-tui` 1, `nine-web` 9) |
+| `NINE-Agent` | `cargo build --workspace --release` | Production binary build | **PASS** (`22.09s`, `21.38 MB`) |
 | `NINE-Agent` | `node --check crates/nine-web/assets/{app,mobile}.js` | JS syntax validation | **PASS** |
 | `NINE-Agent` | `python skills/procedural-character-modeling/tests/test_presets.py` | Skill preset contract check | **PASS** (`OK`) |
 
@@ -54,3 +54,13 @@ See [KNOWLEDGE_RESULTS.md](benchmarks/KNOWLEDGE_RESULTS.md) & [rag_eval_100_resu
 ## 5. Kohaku Challenge (Tests 01–09)
 
 See full forensic table, Cycle 1→2→3 refinement metrics, and 4 fresh-scene variant outputs in [KOHAKU_CHALLENGE.md](benchmarks/KOHAKU_CHALLENGE.md).
+
+## 6. HIVE v1 Live Hardware Benchmarks (A–F)
+
+Measured against live `NINE-Core 1.1.0` (`Muse-Glimmer-1.5-30B-INT4-Q4_K`, `BALANCED`, `parallel=1`), `nine-searxng`, and headless Blender `5.3.1`. See full metrics and traces in [docs/hive/BENCHMARKS.md](hive/BENCHMARKS.md) and [docs/hive/HARD_ROAST_REVIEW.md](hive/HARD_ROAST_REVIEW.md).
+- **A (`single`)**: `0` agents, `0 ms`, `0` tokens.
+- **B (`assisted`, post-fix `d0b2527`)**: `completed`, `37,714 ms`, `9,476` tokens, `VERDICT: PASS`.
+- **C (`research`, 2 parallel Researchers → Analyst)**: `completed`, `116,572 ms`, `36,426` tokens, `10,367 ms` summed tool wait overlapped (`peak_queue_depth=1`).
+- **D (3× Ez-8 GLB QA, seq → parallel Blender)**: `2,547 ms → 1,673 ms` (**1.52× speedup**).
+- **E (`team` + live cancel)**: `cancelled` cleanly (`inflight=0`, `active_agents=0`) after 2× `REVISE` uncovered `HR-HIVE-01`.
+- **F (`review`, Unity/VRChat audit)**: `completed`, `164,339 ms`, `72,469` tokens; independently caught fail-open VCC guard (`HR-HIVE-03`).

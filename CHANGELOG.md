@@ -2,7 +2,22 @@
 
 All notable changes to Project NINE-Agent are documented in this file.
 
-## [Unreleased] — `feat/v0.3.0-integration`
+## [Unreleased] — `main` (merged from `feat/hive-v1`)
+
+### Added — PROJECT SEPT — HIVE v1 Collaborative Multi-Agent Architecture
+- **Core Runtime (`crates/nine-agent-core/src/hive/`)**: Added `types.rs` (13 `AgentRole`s, checked 12-state `AgentState`, strict `PermissionSet::derive_child` intersection, `recommend_hive_mode`), `governor.rs` (immutable `ResourceGovernor`, `$0.00` default cost ceiling), `scheduler.rs` (single-flight priority time-sliced `InferenceScheduler`), `dag.rs` (Kahn cycle/deadlock detection, locked acceptance criteria, revision/checkpoint support), `workspace.rs` (SHA-256 versioned `SharedWorkspace` artifacts), `protocol.rs` (14 typed `HiveMessageKind`s, monotonic `seq`, deduplication), and `runtime.rs` (`HiveRuntime`, isolated contexts, `InferencePermit` dropped before tool execution, `HiveResourceLocks`, parallel read-only `JoinSet`, `Reviewer`/`QA` revision loop, reasoning-only guard, verified-only memory persistence).
+- **Live-Benchmark Fixes (`d0b2527`)**: Preserved `prompt_tokens`/`completion_tokens`/`inference_wait_ms`/`tool_wait_ms` on `max_steps` failure, recorded `tools_called` in `AgentSnapshot.metadata`, and disabled tools with a synthesis nudge on the final step.
+- **API, CLI, UI & AEL Spec**: Added `crates/nine-web/src/hive_routes.rs` (`/api/hive/*`), `/hive` slash command, Desktop/Mobile HIVE panels, `.ael/spec/hive.k` (10 invariants + `impl.Bind`), and `docs/hive/{ARCHITECTURE_ANALYSIS,BENCHMARKS,HARD_ROAST_REVIEW}.md`.
+
+### Added — Creative Engineering Toolchain Expansion & Inline Media
+- **MCP Client Upgrade (`crates/nine-tools/src/mcp_client.rs`)**: Added Streamable HTTP + SSE transports, `"mcpServers"` config alias, secret-redacted error reporting, catalog metadata, and official anonymous Hugging Face MCP template (`docs/integrations/mcp.example.json`).
+- **Creative Tools (`crates/nine-tools/src/creative_tools.rs`, total: 101 tools)**: Added Unity/VCC/VRChat/HF/Vision/Pipeline/Mech/OSC tools and 14 new Dynamic Skills (`skills/`, total: 15, `10` active / `5` non-active).
+- **Inline Chat Images**: Added `GET /api/workspace-media` with path-traversal rejection and inline rendering in `markdown.js` / `styles.css` / `mobile.css`.
+- **Docs**: Added `docs/integrations/{RESEARCH,HARD_ROAST_REVIEW,EZ8_PROPORTION_QA_CHECKLIST}.md` and `scripts/ez8_readonly_qa.py`.
+
+### Added — Free Keyless Web Search Infrastructure (Option C)
+- **Unified Search Router (`crates/nine-tools/src/web_search.rs`)**: Added 16-provider router with circuit breaker, backoff, URL dedup, bot-challenge detection, `<untrusted_reference>` wrapping, and honest all-failed reporting. Active free keyless stack: `14/16` providers healthy (`nine-searxng` local Docker + `docker exec` fallback for WSL2 `mirrored` networking + 13 public APIs); `brave` and `tavily` remain optional.
+- **Docker & UI**: Added `docker/searxng/{docker-compose.yml,settings.yml.example}`, `scripts/start_searxng.ps1`, `GET /api/search/status`, `GET /api/integrations/status`, and Desktop/Mobile status cards.
 
 ### Fixed & Added — Project SEPT Hard Roast, Integration & Production Readiness
 - **HR-01 Compressed `.blend` Detection**: Bounded `gzip` + Zstandard (`28 b5 2f fd`) header peek in `NINE-Core/src/core/file_intel.py` (fixed `BLENDER-v402` regex bug) and `NINE-Agent/crates/nine-tools/src/analyzers.rs` (`blend_gzip`, `zstd_or_blend_zstd`). Verified on real Zstd Blender 5.3.1 `Kohaku_RedFox.blend` & `Kohaku_Motions.blend`.

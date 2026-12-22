@@ -25,9 +25,9 @@ Honest engineering critique of `feat/hive-v1` based strictly on live `NINE-Core`
 - **Evidence**: `Bench F` consumed `72,469` tokens (2 agents, 27 turns) and `Bench E` hit `90,275 / 96,000` tokens (6 agents, 59 turns) because each role re-sends full category tool schemas (`Core`/`Filesystem`/`Research`) across every step.
 - **Fix needed**: Narrow per-role tool allowlists further (e.g., `Analyst` does not need `context_retrieve` without `archive_id`s; `Bench C` saw `analyst_ba8490` call `context_retrieve` twice uselessly) and tune `DEFAULT_AGENT_MAX_STEPS` / schema compaction.
 
-### HR-HIVE-05 (P2): Unvalidated `.ael/spec/hive.k` & Mixed Working Tree
+### HR-HIVE-05 (P2): Unvalidated `.ael/spec/hive.k`
 - **Status**: `ael` CLI is not installed locally, so `.ael/spec/hive.k` was not mechanically verified.
-- **Git hygiene**: `crates/nine-web/src/lib.rs` and `crates/nine-web/assets/{index.html,app.js,mobile.html,mobile.js}` already carried uncommitted edits from earlier Web Search & Creative Toolchain work; therefore only pure-HIVE files were committed on `feat/hive-v1`. Those 5 shared UI/router wiring files remain uncommitted in the working tree awaiting review/merge of the earlier workstreams.
+- **Git hygiene (resolved on merge)**: Earlier uncommitted Web Search, Creative Toolchain, Inline Media, and shared UI/router wiring files were cleanly organized, secret-scanned, committed, and merged into `main` together with `feat/hive-v1` (with local binary assets, crawled caches, and `docker/searxng/settings.yml` excluded via `.gitignore`).
 
 ### HR-HIVE-06 (P3): Raw glTF Import Splits Normals / Inflates `non_manifold`
 - **Evidence (Bench D)**: Importing `.glb` directly into Blender without vertex welding reports inflated `non_manifold` counts (`14,860` on `blender_ez8_224140.glb`), so QA scripts must distinguish raw split-normal import edges from welded manifold topology.

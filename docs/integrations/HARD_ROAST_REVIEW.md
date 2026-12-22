@@ -1,0 +1,21 @@
+# Project SEPT — Creative Toolchain Expansion Hard-Roast Review (`2026-12-22`)
+
+## Summary of Real Defects Caught & Fixed During Execution
+
+1. **Legacy `.nine-agent/mcp.json` schema & fake server**: Used `"mcpServers"` (ignored by old `mcp_client.rs` expecting `"servers"`) and pointed to `blender.exe --background --python -` (not an MCP server). **Fixed**: Added `#[serde(alias = "mcpServers")]`, Streamable HTTP + SSE support, backup saved to `.nine-agent/mcp.json.bak_old`, enabled official anonymous read-only Hugging Face MCP (`https://huggingface.co/mcp?no_image_content=true`).
+2. **Ez-8 v4 Workbench colors & floating `ShieldHandle`**: Initial Workbench render appeared flat grey (`mat.diffuse_color` unset) and `transform_apply(scale=True)` moved `ShieldHandle` off-arm. **Fixed**: Visual PNG inspection caught both immediately; re-rendered and confirmed flush bracket + full color-blocking (`ez8_v4_front.png`, `ez8_v4_persp.png`).
+3. **Protected VCC project test assumption**: `ctx.resolve_path(first_vcc, true)` already rejected external VCC paths before Unity launch. Verified safety gate works at **two** layers (workspace boundary + `is_protected_vcc_project`).
+4. **Honest `Test G` physics interference**: Unity `Physics.ComputePenetration` caught real rectangular corner overlap at `45°`, `90°`, and `120°` (`0°` clear) — proves the physics check is genuine and not rubber-stamped.
+
+## Residual Risks & Honest Limitations (Not Yet Solved)
+
+1. **`unity-mcp` live Editor GUI control is NOT active yet**: Both `tunasync-unity-mcp` and `coplay-unity-mcp` are templated as `enabled: false` in `mcp.json` because installing an Editor plugin into a user project or opening a live Unity GUI requires user confirmation. Current Unity integration runs via isolated `-batchmode` + C# execution.
+2. **VRChat real SDK compile untested**: Test C compiled the `#if UDONSHARP` conditional fallback inside plain Unity `2022.3.22f1`, and Test D audited synthetic manifest JSONs — neither extracted cached VPM `.zip` packages into a full VRChat SDK project or executed live Unity `VRCSDKBuildPanel` / `NDMF` bake. Accordingly, `vrchat-avatar-authoring`, `vrchat-world-authoring`, `udonsharp-development`, and `osc-interaction` remain at `validated` (not `active`).
+3. **OSC untested against live VRChat client**: Pure-Rust OSC 1.0 UDP loopback roundtrip passed in unit tests, but VRChat itself was not running (`%LOCALAPPDATA%\VRChat\VRChat` absent).
+4. **GLB accessor bounds limitation**: `pipeline_validate_asset` currently aggregates raw local-space accessor `min`/`max` rather than multiplying by node world transforms, so transformed root dimensions (e.g. `ez8_v4.glb` `1.015 × 1.090 × 1.868 m` measured in Blender vs raw accessor `0.48 × 0.56 × 0.42 m`) differ until scene-graph transform folding is added.
+5. **Test G `depth_m` formatting typo**: `unity_e2e_report.json` emitted literal `F4` for `depth_m` due to a PowerShell/C# format string escape issue (`overlap` booleans are real and valid).
+6. **`hf_local_feasibility` sums all quant files**: On multi-quant repos (e.g., `unsloth/gemma-4-26B-A4B-it-GGUF`), summing every listed `.gguf` gives `366.04 GiB` instead of a single chosen quant file (documented explicitly in the tool's `note` field).
+7. **Semantic VLM visual review inactive on `BALANCED` profile**: `NINE-Core` remains on `Muse-Glimmer-1.5-30B-INT4-Q4_K` (`ctx=32768`, `use_vision=false`) to preserve inference setup. `vision_eval_image` honestly reports `evaluated: false` and separates mechanical pixel metrics from VLM review.
+8. **Hugging Face anonymous Space API gap**: `stabilityai/stable-fast-3d` did not expose public `/gradio_api/info` endpoints or MCP (`registrable_as_tool: false`). ZeroGPU queues and anonymous rate limits apply.
+9. **AEL CLI unavailable**: `ael` is not installed locally, so `.ael/spec/tools.k` syntax was matched by inspection without CLI verification.
+10. **Context token impact**: Native tools increased from `85` to `101` (`+16`). In `ExecutionMode::Auto`, `select_categories()` still gates Creative/MCP tools behind domain keywords, avoiding bloat on plain chat/coding turns; however, `ExecutionMode::AllTools` and `Maker` prompts grow proportionally.

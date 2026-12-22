@@ -1,4 +1,4 @@
-# Known Limitations (v0.2.0 / `feat/v0.3.0-integration`)
+# Known Limitations (v0.2.0 / `main` — Sept v1.0 + HIVE v1)
 
 This document intentionally lists verified limitations and trade-offs rather than hiding them.
 
@@ -32,3 +32,15 @@ This document intentionally lists verified limitations and trade-offs rather tha
 
 9. **External Blender CLI Prerequisite for 3D Maker Tools**:
    - `blender_*` tools execute the user's separately installed Blender binary in headless mode (`blender -b`). They require a local Blender installation and intentionally bundle zero GPL-3.0 Blender code.
+
+10. **HIVE Multi-Agent Known Gaps (`docs/hive/HARD_ROAST_REVIEW.md`)**:
+   - **Review barrier race (`HR-HIVE-01`)**: In parallel verifier waves (`review` + `qa`), the first `REVISE` currently re-readies the target worker task before sibling verifiers finish.
+   - **Dependency brief truncation (`HR-HIVE-02`)**: `build_dependency_brief()` clips upstream outputs at `1,200` chars; downstream agents lack a `hive_read_artifact` tool to pull full text/URLs.
+   - **Single-slot serialization**: With `NINE-Core --parallel 1`, multi-agent LLM turns serialize on one slot; parallelism mainly benefits I/O-heavy tool lanes (Web/SearXNG, headless Blender, file reads).
+   - **AEL CLI absent (`HR-HIVE-05`)**: `.ael/spec/hive.k` and `.ael/spec/*.k` were matched to repo conventions manually because the `ael` CLI is not installed locally.
+
+11. **Creative Toolchain & VCC Guard Limitations (`docs/integrations/HARD_ROAST_REVIEW.md`)**:
+   - **Fail-open VCC lookup (`HR-HIVE-03`)**: `read_vcc_user_projects()` in `creative_tools.rs` returns `Vec::new()` when `LOCALAPPDATA` or VCC settings JSON cannot be read; fail-closed hardening is queued.
+   - **Unverified live integrations**: Interactive `unity-mcp` Editor plugins, live VRChat SDK / NDMF compilation, and live VRChat OSC client reception are not yet verified (Unity runs via isolated `-batchmode`).
+   - **Raw GLB accessor bounds**: `pipeline_validate_asset` reports raw local accessor bounds without folding node world transforms; use `scripts/ez8_readonly_qa.py --blender-mode` for world-space checks.
+   - **WSL2 mirrored Docker loopback**: On WSL2 `networkingMode=mirrored`, `nine-searxng` host port `127.0.0.1:18080` may time out; `web_search.rs` automatically falls back to `docker exec`.

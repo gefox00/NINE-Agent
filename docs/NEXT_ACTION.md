@@ -1,6 +1,12 @@
 # Next Actions (Post Hard Roast)
 
-Prioritized concrete engineering steps remaining after this pass:
+Prioritized concrete engineering steps remaining after the HIVE v1 merge:
+
+0. **HIVE & Safety P1 Fixes (`docs/hive/HARD_ROAST_REVIEW.md`)**
+   - **`HR-HIVE-01`**: Add a fan-out review barrier so `request_revision` waits until all active verifiers targeting a task finish before re-readying the worker.
+   - **`HR-HIVE-02`**: Add a read-only `hive_read_artifact(artifact_id)` tool and preserve `## Verified Evidence` URL bullets inside compact dependency briefs.
+   - **`HR-HIVE-03`**: Make `read_vcc_user_projects()` in `crates/nine-tools/src/creative_tools.rs` fail-closed when VCC settings are unreadable and add non-ignored unit tests covering refusal.
+   - **`HR-HIVE-04`**: Tighten per-role tool allowlists (e.g., drop `context_retrieve` from `Analyst` when no `archive_id`s exist) to trim multi-wave token overhead.
 
 1. **Multilingual Neural Embedding Model Evaluation (P1)**
    - Replace English-centric `all-MiniLM-L6-v2` (384-dim) with a true multilingual model (e.g., `intfloat/multilingual-e5-small` or `BAAI/bge-m3` INT8 OpenVINO IR) and re-run `scripts/rag_eval_100.py` plus a 1,000+ document distractor benchmark to push cross-lingual JP→EN Recall@5 above `0.90`.

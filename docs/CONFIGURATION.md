@@ -15,8 +15,12 @@ nine-agent [GLOBAL OPTIONS] [COMMAND]
 | `--nine-core-base <URL>` | `NINE_CORE_BASE` | `http://127.0.0.1:9191` | Project NINE-Core telemetry & management base URL |
 | `--api-key <KEY>` | `NINE_AGENT_API_KEY` | `nine-local` | Bearer API key (local NINE-Core accepts any non-empty value) |
 | `-m, --model <NAME>` | `NINE_AGENT_MODEL` | `Muse-Glimmer-1.5-30B-INT4-Q4_K` | Model identifier sent in `/v1/chat/completions` |
+| `--muse-sampling` | — | off | Send temperature 1.0, top_p 0.95 and top_k 64. Requires a backend accepting top_k. |
+| `--reasoning-effort <LEVEL>` | — | low | Set chat_template_kwargs.reasoning_effort to low, medium, high or xhigh. |
 | `--mode <POLICY>` | — | `auto-edit` | Approval policy: `suggest`, `auto-edit`, or `full-auto` |
 | `--exec-mode <MODE>` | `NINE_AGENT_EXEC_MODE` | `auto` | Dynamic tool selection mode: `auto`, `chat`, `coding`, `research`, `desktop`, `maker`, `maintenance`, `all_tools` |
+
+For a manual trial with [Muse Glimmer 1.5](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B), run `nine-agent web --muse-sampling --reasoning-effort high`. Both flags apply to the entire process and can be used independently. Without them, the client keeps temperature 0.15 and omits top_p and top_k. The output limit remains 4096 tokens, so longer reasoning may leave less room for the final answer. Restart without the flags to restore defaults.
 
 ### Subcommands
 

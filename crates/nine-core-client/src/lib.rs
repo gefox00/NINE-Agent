@@ -52,10 +52,21 @@ pub struct ClientConfig {
     pub api_key: String,
     pub model: String,
     pub temperature: f32,
+    pub top_p: Option<f64>,
+    pub top_k: Option<u32>,
     pub max_tokens: u32,
     pub reasoning_effort: String,
     /// Fallback context limit when backend does not report active `ctx`.
     pub default_context_limit: usize,
+}
+
+impl ClientConfig {
+    /// Opt in only on servers accepting llama.cpp's top_k extension.
+    pub fn use_muse_sampling(&mut self) {
+        self.temperature = 1.0;
+        self.top_p = Some(0.95);
+        self.top_k = Some(64);
+    }
 }
 
 impl Default for ClientConfig {
@@ -66,6 +77,8 @@ impl Default for ClientConfig {
             api_key: "nine-local".to_string(),
             model: "Muse-Glimmer-1.5-30B-INT4-Q4_K".to_string(),
             temperature: 0.15,
+            top_p: None,
+            top_k: None,
             max_tokens: 4096,
             reasoning_effort: "low".to_string(),
             default_context_limit: 32_768,
@@ -265,6 +278,25 @@ impl LlmClient {
             .map_err(|e| anyhow!("{e}"))
     }
 
+    fn chat_body(&self, wire_messages: Vec<Value>) -> Value {
+        let mut body = json!({
+            "model": self.config.model,
+            "messages": wire_messages,
+            "temperature": self.config.temperature,
+            "max_tokens": self.config.max_tokens,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "chat_template_kwargs": { "reasoning_effort": self.config.reasoning_effort },
+        });
+        if let Some(p) = self.config.top_p {
+            body["top_p"] = json!(p);
+        }
+        if let Some(k) = self.config.top_k {
+            body["top_k"] = json!(k);
+        }
+        body
+    }
+
     pub async fn chat_stream_cancellable<F>(
         &self,
         messages: &[ChatMessage],
@@ -325,15 +357,7 @@ impl LlmClient {
             })
             .collect();
 
-        let mut body = json!({
-            "model": self.config.model,
-            "messages": wire_messages,
-            "temperature": self.config.temperature,
-            "max_tokens": self.config.max_tokens,
-            "stream": true,
-            "stream_options": { "include_usage": true },
-            "chat_template_kwargs": { "reasoning_effort": self.config.reasoning_effort },
-        });
+        let mut body = self.chat_body(wire_messages);
         if !tools.is_empty() {
             body["tools"] = json!(tools);
             body["tool_choice"] = json!("auto");
@@ -1319,6 +1343,22 @@ fn parse_fallback_xml_tool_calls(text: &str) -> Vec<ToolCall> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampling_fields_are_opt_in() {
+        let mut cfg = ClientConfig::default();
+        let original = LlmClient::new(cfg.clone()).unwrap().chat_body(vec![]);
+        assert!(original.get("top_p").is_none() && original.get("top_k").is_none());
+        assert_eq!(original["temperature"], json!(0.15_f32));
+        cfg.use_muse_sampling();
+        cfg.reasoning_effort = "high".into();
+        let body = LlmClient::new(cfg).unwrap().chat_body(vec![]);
+        assert_eq!(body["temperature"], 1.0);
+        assert_eq!(body["top_p"], 0.95);
+        assert_eq!(body["top_k"], 64);
+        assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "high");
+        assert_eq!(body["max_tokens"], original["max_tokens"]);
+    }
 
     #[test]
     fn test_xml_fallback_tool_parser() {

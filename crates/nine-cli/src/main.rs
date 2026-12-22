@@ -69,6 +69,14 @@ struct Cli {
     )]
     model: String,
 
+    /// Use Muse Glimmer 1.5 sampling (temperature 1, top_p 0.95, top_k 64)
+    #[arg(long, global = true)]
+    muse_sampling: bool,
+
+    /// Set reasoning effort in chat_template_kwargs independently of sampling
+    #[arg(long, global = true, value_parser = ["low", "medium", "high", "xhigh"])]
+    reasoning_effort: Option<String>,
+
     /// Approval policy: suggest | auto-edit | full-auto
     #[arg(long, global = true, default_value = "auto-edit")]
     mode: String,
@@ -315,6 +323,12 @@ fn build_config(cli: &Cli) -> Result<AgentConfig> {
     cfg.client.nine_core_base = cli.nine_core_base.clone();
     cfg.client.api_key = cli.api_key.clone();
     cfg.client.model = cli.model.clone();
+    if cli.muse_sampling {
+        cfg.client.use_muse_sampling();
+    }
+    if let Some(effort) = &cli.reasoning_effort {
+        cfg.client.reasoning_effort.clone_from(effort);
+    }
     cfg.approval_mode = ApprovalMode::parse(&cli.mode).unwrap_or(ApprovalMode::AutoEdit);
     cfg.execution_mode = ExecutionMode::parse(&cli.exec_mode).unwrap_or(ExecutionMode::Auto);
     Ok(cfg)
@@ -614,6 +628,25 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampling_and_effort_are_independent() {
+        let parse = |args: &[&str]| {
+            build_config(&Cli::try_parse_from(args).unwrap())
+                .unwrap()
+                .client
+        };
+        let default = parse(&["nine-agent", "web"]);
+        assert_eq!(default.temperature, 0.15);
+        assert_eq!(default.reasoning_effort, "low");
+        let sampling = parse(&["nine-agent", "web", "--muse-sampling"]);
+        assert_eq!(sampling.temperature, 1.0);
+        assert_eq!(sampling.reasoning_effort, "low");
+        let effort = parse(&["nine-agent", "--reasoning-effort", "xhigh", "web"]);
+        assert_eq!(effort.temperature, default.temperature);
+        assert_eq!(effort.reasoning_effort, "xhigh");
+        assert!(Cli::try_parse_from(["nine-agent", "--reasoning-effort", "max", "web"]).is_err());
+    }
 
     #[test]
     fn test_log_secret_redaction() {

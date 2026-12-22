@@ -1083,7 +1083,7 @@ mod tests {
     async fn test_fs_patch_undo_and_workspace_boundary() {
         let (root, ctx) = make_test_ctx();
         let reg = ToolRegistry::with_default_tools();
-        assert_eq!(reg.names().len(), 101);
+        assert_eq!(reg.names().len(), 104);
 
         let out = reg
             .get("write_file")
@@ -1766,7 +1766,7 @@ mod tests {
     async fn test_file_intel_analyze_learn_and_upload_safety() {
         let (root, ctx) = make_test_ctx();
         let reg = ToolRegistry::with_default_tools();
-        assert_eq!(reg.definitions().len(), 101);
+        assert_eq!(reg.definitions().len(), 104);
 
         // 1. Filename sanitization blocks traversal
         assert_eq!(

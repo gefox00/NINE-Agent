@@ -292,6 +292,7 @@ pub struct AgentRuntime {
     pub registry: ToolRegistry,
     pub tool_ctx: ToolContext,
     pub backend: Arc<dyn InferenceBackend>,
+    pub hive: Arc<hive::HiveRuntime>,
     pub events: Arc<EventHub>,
     pub recovered_interrupted: Vec<TurnRunRecord>,
 
@@ -363,6 +364,13 @@ impl AgentRuntime {
         };
 
         let registry = ToolRegistry::with_default_tools();
+        let hive_model_ref = backend.backend_name().to_string();
+        let hive = hive::HiveRuntime::new(
+            backend.clone(),
+            Arc::new(ToolRegistry::with_default_tools()),
+            tool_ctx.clone(),
+            hive_model_ref,
+        );
         let events = Arc::new(EventHub::new());
         let session_id = new_session_id();
         let mode = config.approval_mode;
@@ -376,6 +384,7 @@ impl AgentRuntime {
             registry,
             tool_ctx,
             backend,
+            hive,
             events,
             recovered_interrupted,
             sessions: RwLock::new(sessions),
@@ -1746,6 +1755,7 @@ impl AgentRuntime {
                 "Slash Commands:\n\
                  /mode <suggest|auto-edit|full-auto>               承認モード切替\n\
                  /execmode <auto|chat|coding|research|desktop|maker|maintenance|all_tools>  動的ツールモード切替\n\
+                 /hive [status|mode <single|assisted|team|research|review>|cancel <team_id>|recommend <goal>]  HIVE協調エージェント状態・制御\n\
                  /profile <BALANCED|FAST_DECODE|FAST_PREFILL|CODING|AGENTIC|LONG_CONTEXT|LOW_POWER|LOW_VRAM|VISION>  NINE-Core 切替\n\
                  /undo                                             直前のファイル変更チェックポイントを元に戻す\n\
                  /diff                                             ワークスペースの git diff を表示\n\
@@ -1807,6 +1817,43 @@ impl AgentRuntime {
                     rep.reserved_output_tokens,
                     rep.recommended_action
                 )
+            }
+            "/hive" => {
+                let mut sub = arg.splitn(2, ' ');
+                let subcmd = sub.next().unwrap_or("").trim().to_ascii_lowercase();
+                let subarg = sub.next().unwrap_or("").trim();
+                match subcmd.as_str() {
+                    "" | "status" => {
+                        let st = self.hive.status_snapshot();
+                        format!(
+                            "HIVE mode=`{}` | shared_backend=`{}` | parallel_slots={} | active_teams={} | total_teams={} | sched_granted={} | peak_queue={}",
+                            st.active_mode.as_str(),
+                            st.shared_model_ref,
+                            st.parallel_slots,
+                            st.active_teams,
+                            st.total_teams,
+                            st.scheduler.total_granted,
+                            st.scheduler.peak_queue_depth
+                        )
+                    }
+                    "mode" => {
+                        if let Some(m) = hive::HiveExecutionMode::parse(subarg) {
+                            self.hive.set_mode(m);
+                            format!("HIVE execution mode set to `{}`.", m.as_str())
+                        } else {
+                            "Unknown HIVE mode. Use: single | assisted | team | research | review".to_string()
+                        }
+                    }
+                    "cancel" => match self.hive.cancel_team(subarg) {
+                        Ok(()) => format!("Cancelled HIVE team `{subarg}`."),
+                        Err(e) => format!("Failed to cancel team `{subarg}`: {e}"),
+                    },
+                    "recommend" => {
+                        let m = hive::recommend_hive_mode(subarg);
+                        format!("Recommended HIVE mode: `{}`", m.as_str())
+                    }
+                    _ => "Usage: /hive [status | mode <single|assisted|team|research|review> | cancel <team_id> | recommend <goal>]".to_string(),
+                }
             }
             "/memory" => {
                 let items = if arg.is_empty() {

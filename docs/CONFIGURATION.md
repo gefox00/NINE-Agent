@@ -15,12 +15,13 @@ nine-agent [GLOBAL OPTIONS] [COMMAND]
 | `--nine-core-base <URL>` | `NINE_CORE_BASE` | `http://127.0.0.1:9191` | Project NINE-Core telemetry & management base URL |
 | `--api-key <KEY>` | `NINE_AGENT_API_KEY` | `nine-local` | Bearer API key (local NINE-Core accepts any non-empty value) |
 | `-m, --model <NAME>` | `NINE_AGENT_MODEL` | `Muse-Glimmer-1.5-30B-INT4-Q4_K` | Model identifier sent in `/v1/chat/completions` |
-| `--muse-sampling` | — | off | Send temperature 1.0, top_p 0.95 and top_k 64. Requires a backend accepting top_k. |
+| `--muse-sampling` | — | off | Send `temperature: 1.0`, `top_p: 0.95`, `top_k: 64`, and `min_p: 0.0` (disables llama.cpp's default `0.05` to match Meta `generation_config.json`). Requires a backend accepting `top_k`/`min_p`. |
 | `--reasoning-effort <LEVEL>` | — | low | Set chat_template_kwargs.reasoning_effort to low, medium, high or xhigh. |
+| `--max-tokens <N>` | `NINE_AGENT_MAX_TOKENS` | `4096` | Override completion `max_tokens` (recommended `>= 8192` when using `--reasoning-effort high` or `xhigh`). |
 | `--mode <POLICY>` | — | `auto-edit` | Approval policy: `suggest`, `auto-edit`, or `full-auto` |
 | `--exec-mode <MODE>` | `NINE_AGENT_EXEC_MODE` | `auto` | Dynamic tool selection mode: `auto`, `chat`, `coding`, `research`, `desktop`, `maker`, `maintenance`, `all_tools` |
 
-For a manual trial with [Muse Glimmer 1.5](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B), run `nine-agent web --muse-sampling --reasoning-effort high`. Both flags apply to the entire process and can be used independently. Without them, the client keeps temperature 0.15 and omits top_p and top_k. The output limit remains 4096 tokens, so longer reasoning may leave less room for the final answer. Restart without the flags to restore defaults.
+For a manual trial with [Muse Glimmer 1.5](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B), run `nine-agent web --muse-sampling --reasoning-effort high --max-tokens 8192`. All three flags apply to the entire process and can be used independently. Without `--muse-sampling`, the client keeps `temperature: 0.15` and omits `top_p`, `top_k`, and `min_p`. With `--muse-sampling`, `min_p: 0.0` is sent explicitly so llama.cpp's built-in `0.05` default does not clip the distribution relative to Meta's `generation_config.json`. Passing `--max-tokens 8192` (or higher) avoids reasoning truncation at `high`/`xhigh` effort. Restart without the flags to restore defaults.
 
 ### Subcommands
 

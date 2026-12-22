@@ -251,8 +251,15 @@ impl TuiState {
                 self.flush_stream();
                 self.busy = false;
                 self.turn_state = TurnState::Completed;
-                self.last_tps = timings.predicted_per_second;
+                if timings.timings_present {
+                    self.last_tps = timings.predicted_per_second;
+                }
                 self.est_tokens = estimated_context_tokens;
+                let tps_lbl = if timings.timings_present {
+                    format!("{:.1} tok/s", timings.predicted_per_second)
+                } else {
+                    "tok/s N/A".into()
+                };
                 let dflash = if timings.draft_n > 0 {
                     format!(
                         " | DFlash {:.0}%",
@@ -263,10 +270,37 @@ impl TuiState {
                 };
                 self.lines.push(Line::from(Span::styled(
                     format!(
-                        "─── done ({steps} step | {:.1} tok/s | TTFT {:.0}ms{dflash} | ctx ~{estimated_context_tokens} tok) ───",
-                        timings.predicted_per_second, timings.ttft_ms
+                        "─── done ({steps} step | {tps_lbl} | TTFT {:.0}ms{dflash} | ctx ~{estimated_context_tokens} tok) ───",
+                        timings.ttft_ms
                     ),
                     Style::default().fg(Color::DarkGray),
+                )));
+                self.lines.push(Line::from(""));
+            }
+            AgentEvent::TurnIncomplete {
+                reason,
+                finish_reason,
+                timings,
+                steps,
+                estimated_context_tokens,
+                ..
+            } => {
+                self.flush_stream();
+                self.busy = false;
+                self.turn_state = TurnState::IncompleteResponse;
+                self.est_tokens = estimated_context_tokens;
+                let fin = finish_reason.as_deref().unwrap_or("none");
+                let tps_lbl = if timings.timings_present {
+                    format!("{:.1} tok/s", timings.predicted_per_second)
+                } else {
+                    "tok/s N/A".into()
+                };
+                self.lines.push(Line::from(Span::styled(
+                    format!(
+                        "[INCOMPLETE] {reason} (steps={steps} | finish={fin} | {tps_lbl} | TTFT {:.0}ms)",
+                        timings.ttft_ms
+                    ),
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
                 )));
                 self.lines.push(Line::from(""));
             }

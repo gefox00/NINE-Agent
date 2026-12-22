@@ -78,8 +78,13 @@ impl StructuredSummary {
             &self.rejected_alternatives,
         );
         if !self.spec_revisions.is_empty() {
-            out.push_str("## Spec Revisions (Old -> Latest)\n");
-            for r in &self.spec_revisions {
+            let show_start = self.spec_revisions.len().saturating_sub(12);
+            out.push_str(&format!(
+                "## Spec Revisions (Old -> Latest, showing {}/{})\n",
+                self.spec_revisions.len() - show_start,
+                self.spec_revisions.len()
+            ));
+            for r in &self.spec_revisions[show_start..] {
                 out.push_str(&format!(
                     "- {}: `{}` -> `{}` (ref: {})\n",
                     r.topic, r.previous, r.current, r.source_ref
@@ -122,24 +127,28 @@ impl StructuredSummary {
         out
     }
 
-    /// Merges a newly generated summary onto a previous version while retaining durable items
-    /// and never letting a rejected alternative overwrite a newer confirmed decision.
+    /// Merges a newly generated summary onto a previous version while retaining durable items,
+    /// deduplicating noisy revisions, enforcing strict size caps, and never letting a filler
+    /// prompt or rejected alternative overwrite durable state.
     pub fn merge_from(&mut self, incoming: StructuredSummary) {
         self.version = self.version.max(incoming.version) + 1;
-        if !incoming.current_objective.trim().is_empty() {
-            self.current_objective = incoming.current_objective;
+        let incoming_obj = incoming.current_objective.trim();
+        if !incoming_obj.is_empty()
+            && (self.current_objective.trim().is_empty() || !is_filler_prompt(incoming_obj))
+        {
+            self.current_objective = truncate_chars(incoming_obj, 200);
         }
-        merge_unique(&mut self.completed_tasks, incoming.completed_tasks, 16);
-        merge_unique(&mut self.pending_tasks, incoming.pending_tasks, 12);
+        merge_unique(&mut self.completed_tasks, incoming.completed_tasks, 12);
+        merge_unique(&mut self.pending_tasks, incoming.pending_tasks, 10);
         merge_unique(
             &mut self.rejected_alternatives,
             incoming.rejected_alternatives,
-            16,
+            12,
         );
         merge_unique(
             &mut self.confirmed_decisions,
             incoming.confirmed_decisions,
-            16,
+            12,
         );
         // Remove any confirmed decision explicitly marked rejected
         let rej_lower: Vec<String> = self
@@ -152,47 +161,314 @@ impl StructuredSummary {
             !rej_lower.iter().any(|r| r == &dl)
         });
         for rev in incoming.spec_revisions {
-            if !self
+            if !is_meaningful_param_key(&rev.topic) {
+                continue;
+            }
+            if let Some(existing) = self
                 .spec_revisions
-                .iter()
-                .any(|x| x.topic == rev.topic && x.current == rev.current)
+                .iter_mut()
+                .find(|x| x.topic == rev.topic)
             {
+                existing.previous = rev.previous;
+                existing.current = rev.current;
+                existing.source_ref = rev.source_ref;
+            } else {
                 self.spec_revisions.push(rev);
             }
         }
-        merge_unique(&mut self.user_requirements, incoming.user_requirements, 12);
+        merge_unique(&mut self.user_requirements, incoming.user_requirements, 10);
         merge_unique(
             &mut self.technical_constraints,
             incoming.technical_constraints,
-            12,
+            10,
         );
-        merge_unique(&mut self.modified_files, incoming.modified_files, 32);
+        merge_unique(&mut self.modified_files, incoming.modified_files, 24);
         for (k, v) in incoming.important_parameters {
+            if !is_meaningful_param_key(&k) {
+                continue;
+            }
             if let Some(prev) = self.important_parameters.get(&k) {
                 if prev != &v {
-                    self.spec_revisions.push(SpecRevision {
+                    let rev = SpecRevision {
                         topic: k.clone(),
                         previous: prev.clone(),
                         current: v.clone(),
                         source_ref: format!("summary_v{}", self.version),
-                    });
+                    };
+                    if let Some(existing) = self
+                        .spec_revisions
+                        .iter_mut()
+                        .find(|x| x.topic == rev.topic)
+                    {
+                        existing.current = rev.current;
+                        existing.source_ref = rev.source_ref;
+                    } else {
+                        self.spec_revisions.push(rev);
+                    }
                 }
             }
             self.important_parameters.insert(k, v);
         }
-        merge_unique(&mut self.known_issues, incoming.known_issues, 12);
+        merge_unique(&mut self.known_issues, incoming.known_issues, 10);
         merge_unique(
             &mut self.verification_results,
             incoming.verification_results,
-            10,
+            8,
         );
         merge_unique(&mut self.next_actions, incoming.next_actions, 8);
-        merge_unique(
+        merge_refs_keep_root_and_tail(
             &mut self.source_message_refs,
             incoming.source_message_refs,
-            256,
+            MAX_SOURCE_REFS,
+        );
+        self.compact_in_place();
+    }
+
+    /// Normalizes, filters noisy runtime/numeric keys, deduplicates revisions per topic,
+    /// and enforces strict byte/count caps so repeated compactions stay bounded.
+    pub fn compact_in_place(&mut self) {
+        self.current_objective = truncate_chars(self.current_objective.trim(), 200);
+        self.important_parameters
+            .retain(|k, _| is_meaningful_param_key(k));
+        if self.important_parameters.len() > MAX_IMPORTANT_PARAMS {
+            let rev_topics: BTreeSet<String> = self
+                .spec_revisions
+                .iter()
+                .map(|r| r.topic.clone())
+                .collect();
+            let mut drop_keys = Vec::new();
+            for k in self.important_parameters.keys() {
+                if self.important_parameters.len() - drop_keys.len() <= MAX_IMPORTANT_PARAMS {
+                    break;
+                }
+                if !rev_topics.contains(k) {
+                    drop_keys.push(k.clone());
+                }
+            }
+            for k in drop_keys {
+                self.important_parameters.remove(&k);
+            }
+            while self.important_parameters.len() > MAX_IMPORTANT_PARAMS {
+                if let Some(first) = self.important_parameters.keys().next().cloned() {
+                    self.important_parameters.remove(&first);
+                } else {
+                    break;
+                }
+            }
+        }
+        // Keep only the latest revision per meaningful topic and enforce cap.
+        let mut dedup_revs: Vec<SpecRevision> = Vec::new();
+        for rev in self.spec_revisions.drain(..) {
+            if !is_meaningful_param_key(&rev.topic) {
+                continue;
+            }
+            if let Some(pos) = dedup_revs.iter().position(|x| x.topic == rev.topic) {
+                dedup_revs.remove(pos);
+            }
+            dedup_revs.push(rev);
+        }
+        if dedup_revs.len() > MAX_SPEC_REVISIONS {
+            let drop_n = dedup_revs.len() - MAX_SPEC_REVISIONS;
+            dedup_revs.drain(..drop_n);
+        }
+        self.spec_revisions = dedup_revs;
+
+        self.user_requirements
+            .retain(|s| !is_filler_prompt(s.trim()));
+        clamp_list(&mut self.completed_tasks, 12);
+        clamp_list(&mut self.pending_tasks, 10);
+        clamp_list(&mut self.confirmed_decisions, 12);
+        clamp_list(&mut self.rejected_alternatives, 12);
+        clamp_list(&mut self.user_requirements, 10);
+        clamp_list(&mut self.technical_constraints, 10);
+        clamp_list(&mut self.modified_files, 24);
+        clamp_list(&mut self.known_issues, 10);
+        clamp_list(&mut self.verification_results, 8);
+        clamp_list(&mut self.next_actions, 8);
+        let existing_refs = std::mem::take(&mut self.source_message_refs);
+        merge_refs_keep_root_and_tail(
+            &mut self.source_message_refs,
+            existing_refs,
+            MAX_SOURCE_REFS,
         );
     }
+}
+
+const MAX_SPEC_REVISIONS: usize = 24;
+const MAX_IMPORTANT_PARAMS: usize = 24;
+const MAX_SOURCE_REFS: usize = 32;
+const MAX_ITEM_CHARS: usize = 160;
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn clamp_list(target: &mut Vec<String>, cap: usize) {
+    for item in target.iter_mut() {
+        let trimmed = item.trim();
+        *item = truncate_chars(trimmed, MAX_ITEM_CHARS);
+    }
+    target.retain(|s| !s.is_empty());
+    if target.len() > cap {
+        let drop_n = target.len() - cap;
+        target.drain(..drop_n);
+    }
+}
+
+fn merge_refs_keep_root_and_tail(target: &mut Vec<String>, incoming: Vec<String>, cap: usize) {
+    let mut seen: BTreeSet<String> = target.iter().map(|s| s.trim().to_string()).collect();
+    for item in incoming {
+        let trimmed = item.trim().to_string();
+        if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+            target.push(trimmed);
+        }
+    }
+    if target.len() > cap && cap >= 2 {
+        let root = target[0].clone();
+        let tail_start = target.len() - (cap - 1);
+        let mut kept = Vec::with_capacity(cap);
+        kept.push(root);
+        kept.extend(target[tail_start..].iter().cloned());
+        *target = kept;
+    }
+}
+
+fn is_filler_prompt(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let lower = t.to_lowercase();
+    const EXACT_FILLERS: &[&str] = &[
+        "再開",
+        "続けて",
+        "続き",
+        "続行",
+        "報告して",
+        "結果を報告して",
+        "進捗",
+        "確認して",
+        "状況確認",
+        "状況確認して",
+        "お願いします",
+        "おねがい",
+        "はい",
+        "いいえ",
+        "了解",
+        "わかった",
+        "ありがとう",
+        "ok",
+        "yes",
+        "no",
+        "resume",
+        "continue",
+        "report",
+        "status",
+        "retry",
+        "やり直して",
+    ];
+    if EXACT_FILLERS.iter().any(|f| lower == *f) {
+        return true;
+    }
+    let has_spec_word = t.contains("目的")
+        || t.contains("目標")
+        || t.contains("要件")
+        || t.contains("仕様")
+        || t.contains("変更")
+        || t.contains("修正")
+        || t.contains("実装")
+        || t.contains("作成")
+        || t.contains("設計")
+        || t.contains("必須")
+        || t.contains("制約")
+        || lower.contains("requirement")
+        || lower.contains("objective")
+        || lower.contains("spec");
+    let has_tech_token = t.contains('=')
+        || t.contains(':')
+        || t.contains('/')
+        || t.contains('\\')
+        || t.contains('.');
+    !has_spec_word && !has_tech_token && t.chars().count() <= 16
+}
+
+fn is_meaningful_param_key(key: &str) -> bool {
+    let k = key.trim();
+    if k.is_empty() || k.chars().count() > 24 {
+        return false;
+    }
+    // Reject pure numeric/punctuation keys (e.g. timestamps "10:57", splits "65:35", "0:9196")
+    if !k.chars().any(|c| c.is_alphabetic()) {
+        return false;
+    }
+    // Reject single-char ASCII variables ("n", "i", "k") while preserving CJK labels like "幅"
+    if k.is_ascii() && k.len() <= 1 {
+        return false;
+    }
+    let lower = k.to_lowercase();
+    const NOISE_KEYS: &[&str] = &[
+        "compacted",
+        "exit",
+        "exit_code",
+        "total",
+        "lines",
+        "line",
+        "bytes",
+        "size",
+        "tokens",
+        "tok",
+        "prompt",
+        "predicted",
+        "step",
+        "steps",
+        "http",
+        "pid",
+        "retry",
+        "retries",
+        "error",
+        "count",
+        "len",
+        "index",
+        "id",
+        "ts",
+        "time",
+        "date",
+        "stdout",
+        "stderr",
+        "ms",
+        "ok",
+        "fail",
+        "failed",
+        "passed",
+        "msg",
+        "msgs",
+        "elapsed",
+        "chars",
+        "char",
+        "archived",
+        "remaining",
+        "before",
+        "after",
+        "score",
+        "rs",
+        "py",
+        "md",
+        "js",
+        "ts",
+        "cu",
+        "cpp",
+        "toml",
+        "json",
+        "html",
+        "css",
+        "ps1",
+        "bat",
+    ];
+    !NOISE_KEYS.iter().any(|n| lower == *n)
 }
 
 fn push_list(out: &mut String, heading: &str, items: &[String]) {
@@ -208,7 +484,7 @@ fn push_list(out: &mut String, heading: &str, items: &[String]) {
 fn merge_unique(target: &mut Vec<String>, incoming: Vec<String>, cap: usize) {
     let mut seen: BTreeSet<String> = target.iter().map(|s| s.trim().to_string()).collect();
     for item in incoming {
-        let trimmed = item.trim().to_string();
+        let trimmed = truncate_chars(item.trim(), MAX_ITEM_CHARS);
         if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
             target.push(trimmed);
         }
@@ -630,7 +906,8 @@ impl ContextManager {
 
         let groups = group_messages_atomically(&working);
         if groups.len() <= keep_tail {
-            let summary = previous_summary.unwrap_or_default();
+            let mut summary = previous_summary.unwrap_or_default();
+            summary.compact_in_place();
             let summary_json = serde_json::to_string(&summary)?;
             return Ok(CompactionOutcome {
                 compacted: false,
@@ -682,9 +959,9 @@ impl ContextManager {
                 Ok(raw_json) => match parse_llm_summary_json(&raw_json) {
                     Ok(mut llm_sum) => {
                         llm_sum.source_message_refs = archive_refs.clone();
-                        let mut merged = previous_summary.unwrap_or_default();
-                        merged.merge_from(deterministic);
+                        let mut merged = deterministic.clone();
                         merged.merge_from(llm_sum);
+                        merged.version = next_ver;
                         final_summary = merged;
                         used_llm = true;
                         info!(
@@ -853,8 +1130,11 @@ pub fn deterministic_extract_summary(
                 let lower = l.to_lowercase();
                 let short: String = l.chars().take(180).collect();
 
-                // Objective & requirements from user
+                // Objective & requirements from user (ignore short/filler continuation prompts)
                 if m.role == Role::User {
+                    if is_filler_prompt(l) {
+                        continue;
+                    }
                     let is_spec_line = l.contains("目的")
                         || l.contains("目標")
                         || l.contains("要件")
@@ -872,6 +1152,18 @@ pub fn deterministic_extract_summary(
                     if is_spec_line || new_incoming.user_requirements.len() < 4 {
                         new_incoming.user_requirements.push(short.clone());
                     }
+                }
+
+                // Skip noisy tool-output log lines for everything except concise test summaries
+                if m.role == Role::Tool {
+                    if l.contains("test result:")
+                        || l.starts_with("Ran ")
+                        || l.contains("passed")
+                        || l.contains("failed")
+                    {
+                        new_incoming.verification_results.push(short);
+                    }
+                    continue;
                 }
 
                 // Rejected / superseded alternatives
@@ -953,10 +1245,13 @@ pub fn deterministic_extract_summary(
                     }
                 }
 
-                // Numeric/version parameter updates (latest value overwrites previous + records SpecRevision)
+                // Numeric/version parameter updates (latest meaningful key overwrites previous + records SpecRevision)
                 for cap in p_re.captures_iter(l) {
                     let key = cap[1].trim().to_string();
                     let val = cap[2].trim().to_string();
+                    if !is_meaningful_param_key(&key) {
+                        continue;
+                    }
                     if let Some(prev_val) = sum
                         .important_parameters
                         .get(&key)
@@ -1104,6 +1399,69 @@ mod tests {
         assert!(orig.message.content.unwrap().contains("port=8080"));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_summary_bloat_guard_and_filler_objective_protection() {
+        let mut s = StructuredSummary {
+            version: 64,
+            current_objective: "NINE-Agent に AEL 仕様を導入する".into(),
+            ..Default::default()
+        };
+        // Simulate 148 noisy revisions + 256 refs + numeric/compaction noise + filler objective
+        for i in 0..148 {
+            s.spec_revisions.push(SpecRevision {
+                topic: if i % 2 == 0 {
+                    "compacted".into()
+                } else {
+                    format!("{i}")
+                },
+                previous: format!("{i}"),
+                current: format!("{}", i + 1),
+                source_ref: format!("ctx_v{i}_sess"),
+            });
+        }
+        s.spec_revisions.push(SpecRevision {
+            topic: "port".into(),
+            previous: "8080".into(),
+            current: "9191".into(),
+            source_ref: "ctx_real".into(),
+        });
+        for i in 0..256 {
+            s.source_message_refs
+                .push(format!("ctx_v{i}_sess_abcdef_{i}"));
+        }
+        s.important_parameters.insert("10".into(), "57".into());
+        s.important_parameters
+            .insert("compacted".into(), "4946".into());
+        s.important_parameters.insert("port".into(), "9191".into());
+        s.user_requirements.push("報告して".into());
+        s.user_requirements
+            .push("要件: 出力品質を維持すること".into());
+
+        let incoming = StructuredSummary {
+            version: 64,
+            current_objective: "再開".into(),
+            ..Default::default()
+        };
+        s.merge_from(incoming);
+
+        assert_eq!(s.current_objective, "NINE-Agent に AEL 仕様を導入する");
+        assert_eq!(s.spec_revisions.len(), 1);
+        assert_eq!(s.spec_revisions[0].topic, "port");
+        assert_eq!(s.important_parameters.len(), 1);
+        assert_eq!(
+            s.important_parameters.get("port").map(String::as_str),
+            Some("9191")
+        );
+        assert_eq!(s.source_message_refs.len(), MAX_SOURCE_REFS);
+        assert_eq!(s.source_message_refs[0], "ctx_v0_sess_abcdef_0");
+        assert!(!s.user_requirements.iter().any(|r| r == "報告して"));
+        let json_len = serde_json::to_string(&s).unwrap().len();
+        assert!(
+            json_len < 2_000,
+            "expected compact summary, got {json_len} B"
+        );
     }
 
     #[tokio::test]

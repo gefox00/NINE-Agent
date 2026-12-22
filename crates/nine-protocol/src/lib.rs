@@ -189,11 +189,15 @@ pub enum TurnState {
     Queued,
     Running,
     WaitingForApproval,
+    #[serde(alias = "tool_execution")]
     ExecutingTool,
     Compacting,
+    Retrying,
     Cancelling,
     Cancelled,
     Completed,
+    AwaitingUser,
+    IncompleteResponse,
     Failed,
     Interrupted,
 }
@@ -207,6 +211,7 @@ impl TurnState {
                 | Self::WaitingForApproval
                 | Self::ExecutingTool
                 | Self::Compacting
+                | Self::Retrying
                 | Self::Cancelling
         )
     }
@@ -219,9 +224,12 @@ impl TurnState {
             Self::WaitingForApproval => "waiting_for_approval",
             Self::ExecutingTool => "executing_tool",
             Self::Compacting => "compacting",
+            Self::Retrying => "retrying",
             Self::Cancelling => "cancelling",
             Self::Cancelled => "cancelled",
             Self::Completed => "completed",
+            Self::AwaitingUser => "awaiting_user",
+            Self::IncompleteResponse => "incomplete_response",
             Self::Failed => "failed",
             Self::Interrupted => "interrupted",
         }
@@ -549,6 +557,10 @@ pub struct TurnTimings {
     pub draft_n_accepted: u64,
     pub ttft_ms: f64,
     pub total_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    #[serde(default)]
+    pub timings_present: bool,
 }
 
 /// Capabilities exposed by an inference backend (NINE-Core vs generic OpenAI-compatible).
@@ -733,6 +745,17 @@ pub enum AgentEvent {
         steps: usize,
         estimated_context_tokens: usize,
     },
+    TurnIncomplete {
+        #[serde(default)]
+        session_id: String,
+        turn_id: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish_reason: Option<String>,
+        timings: TurnTimings,
+        steps: usize,
+        estimated_context_tokens: usize,
+    },
     TurnCancelled {
         #[serde(default)]
         session_id: String,
@@ -784,6 +807,7 @@ impl AgentEvent {
             | Self::ApprovalResolved { session_id, .. }
             | Self::ToolCallCompleted { session_id, .. }
             | Self::TurnCompleted { session_id, .. }
+            | Self::TurnIncomplete { session_id, .. }
             | Self::TurnCancelled { session_id, .. }
             | Self::PersistenceFailed { session_id, .. }
             | Self::SessionUpdated { session_id, .. }
@@ -809,6 +833,7 @@ impl AgentEvent {
             | Self::ApprovalRequired { turn_id, .. }
             | Self::ToolCallCompleted { turn_id, .. }
             | Self::TurnCompleted { turn_id, .. }
+            | Self::TurnIncomplete { turn_id, .. }
             | Self::TurnCancelled { turn_id, .. } => {
                 if turn_id.is_empty() {
                     None

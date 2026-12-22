@@ -95,6 +95,54 @@
       <p id="mKilledMsg" class="m-muted">再開するには PC 側で Start-NINE-All.bat を実行してください。</p>
     </div>
   </div>
+  <!-- Context Inspector / Editor Bottom Sheet -->
+  <div id="mContextModal" class="m-sheet-backdrop" style="display:none;" onclick="if(event.target===this)mCloseContextModal()">
+    <div class="m-sheet m-ctx-sheet" role="dialog" aria-modal="true">
+      <div class="m-sheet-handle" onclick="mCloseContextModal()"></div>
+      <div class="m-sheet-hdr">
+        <div class="m-sheet-title-wrap">
+          <span class="m-sheet-pulse">📄</span>
+          <div>
+            <div class="m-sheet-title">コンテキスト管理</div>
+            <div id="mCtxBudgetSub" class="m-sheet-sub">-</div>
+          </div>
+        </div>
+        <button class="m-btn xs sec" type="button" onclick="mCloseContextModal()">閉じる</button>
+      </div>
+      <div class="m-ctx-tabs">
+        <button id="mCtxBtnMessages" class="m-ctx-tab active" type="button" onclick="mSwitchCtxTab('messages')">メッセージ</button>
+        <button id="mCtxBtnSummary" class="m-ctx-tab" type="button" onclick="mSwitchCtxTab('summary')">要約</button>
+        <button id="mCtxBtnRaw" class="m-ctx-tab" type="button" onclick="mSwitchCtxTab('raw')">JSON</button>
+      </div>
+      <div class="m-sheet-body" style="display:grid;gap:8px;">
+        <div id="mCtxStatus" class="m-muted"></div>
+        <div id="mCtxTabMessages" class="m-ctx-pane active">
+          <div class="m-row" style="gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+            <button class="m-btn xs sec" type="button" onclick="mCopyFullContext('markdown')">📋 MDコピー</button>
+            <button class="m-btn xs sec" type="button" onclick="mCopyFullContext('json')">📋 JSONコピー</button>
+            <button class="m-btn xs sec" type="button" onclick="mLoadContextModal()">🔄 更新</button>
+          </div>
+          <div id="mCtxMsgList" class="m-stack"></div>
+        </div>
+        <div id="mCtxTabSummary" class="m-ctx-pane">
+          <div class="m-row" style="gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+            <button class="m-btn xs sec" type="button" onclick="mCopyCtxSummary()">📋 コピー</button>
+            <button class="m-btn xs ok" type="button" onclick="mSaveCtxSummary()">💾 保存</button>
+            <button class="m-btn xs bad" type="button" onclick="mClearCtxSummary()">🗑 クリア</button>
+          </div>
+          <textarea id="mCtxSummaryArea" class="m-ctx-ta" rows="10" placeholder="構造化要約 JSON（空でクリア）"></textarea>
+        </div>
+        <div id="mCtxTabRaw" class="m-ctx-pane">
+          <div class="m-row" style="gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+            <button class="m-btn xs sec" type="button" onclick="mCopyFullContext('markdown')">📋 MDコピー</button>
+            <button class="m-btn xs sec" type="button" onclick="mCopyFullContext('json')">📋 JSONコピー</button>
+            <button class="m-btn xs ok" type="button" onclick="mSaveCtxRawJson()">💾 保存</button>
+          </div>
+          <textarea id="mCtxRawArea" class="m-ctx-ta" rows="10"></textarea>
+        </div>
+      </div>
+    </div>
+  </div>
   <!-- Floating Toast Feedback -->
   <div id="mToast" class="m-toast" aria-live="polite"></div>
 
@@ -158,6 +206,8 @@
           <button class="m-chip" type="button" onclick="mUndo()">↩ Undo</button>
           <button class="m-chip" type="button" onclick="mCompact()">🗜 圧縮</button>
           <button id="mToggleToolsChip" class="m-chip" type="button" onclick="mToggleAllTools()">📂 ツール開閉</button>
+          <button class="m-chip" type="button" onclick="mCopyFullContext('markdown')">📋 コピー</button>
+          <button class="m-chip" type="button" onclick="mOpenContextModal()">📄 コンテキスト</button>
           <button class="m-chip" type="button" onclick="mReloadSnapshot(activeSessionId, true)">🔄 再同期</button>
         </div>
 

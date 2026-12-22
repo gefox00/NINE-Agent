@@ -636,6 +636,7 @@ async fn run_mock_suite() -> Result<Vec<BenchRow>> {
             tool_calls: Vec::new(),
             delay_per_chunk_ms: 100,
             fail_with: None,
+            ..Default::default()
         }]);
         let cfg = AgentConfig::for_workspace(dir.clone());
         let rt = AgentRuntime::with_backend(cfg, Arc::new(mock))?;

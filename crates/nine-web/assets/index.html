@@ -104,6 +104,8 @@
         <span id="activeSessionMeta" class="muted"></span>
         <span style="flex:1"></span>
         <button id="toggleToolsBtn" class="btn xs sec" onclick="toggleAllToolCards()" title="ツール実行ログを一括で開閉">📂 ツール展開</button>
+        <button class="btn xs sec" type="button" onclick="copyFullContext('markdown')" title="会話コンテキスト全体をコピー">📋 コピー</button>
+        <button class="btn xs sec" type="button" onclick="openContextModal()" title="コンテキスト表示・編集・要約管理・再送信">📄 コンテキスト</button>
         <button class="btn xs sec" onclick="reloadSessionSnapshot(activeSessionId, true)" title="最新状態を再取得">🔄 再同期</button>
         <button class="btn xs sec" onclick="doCompact()">🗜 圧縮</button>
         <button class="btn xs sec" onclick="doUndo()">↩ Undo</button>
@@ -281,6 +283,60 @@
     <div class="login-card" style="width:min(420px,100%);">
       <h1 style="color:#fecdd3;">🛑 停止しました</h1>
       <p id="killedOverlayMsg" class="muted" style="margin:0;">再開するには `Start-NINE-All.bat` を実行してください。</p>
+    </div>
+  </div>
+  <!-- Context Inspector / Editor Modal -->
+  <div id="contextModal" class="login-gate" style="display:none;" onclick="if(event.target===this)closeContextModal()">
+    <div class="login-card ctx-modal-card">
+      <div class="row-sm">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <h1 style="font-size:1.02rem;margin:0;">📄 コンテキスト管理</h1>
+          <span id="ctxBudgetPill" class="pill muted">-</span>
+        </div>
+        <button class="btn xs sec" type="button" onclick="closeContextModal()">閉じる</button>
+      </div>
+      <div class="ctx-tabs">
+        <button id="ctxTabBtnMessages" class="ptab active" type="button" onclick="switchCtxTab('messages')">💬 メッセージ</button>
+        <button id="ctxTabBtnSummary" class="ptab" type="button" onclick="switchCtxTab('summary')">🗜 構造化要約</button>
+        <button id="ctxTabBtnRaw" class="ptab" type="button" onclick="switchCtxTab('raw')">｛｝ 生 JSON</button>
+      </div>
+      <div id="ctxStatus" class="muted" style="min-height:1.1em;"></div>
+
+      <div id="ctxTabMessages" class="ctx-tab-body active">
+        <div class="row-sm" style="flex-wrap:wrap;gap:6px;">
+          <span class="muted">各メッセージのコピー・編集・user ターンからの再送信（以降の履歴を置換）</span>
+          <span style="display:flex;gap:6px;">
+            <button class="btn xs sec" type="button" onclick="copyFullContext('markdown')">📋 Markdownコピー</button>
+            <button class="btn xs sec" type="button" onclick="copyFullContext('json')">📋 JSONコピー</button>
+            <button class="btn xs sec" type="button" onclick="loadContextModal()">🔄 更新</button>
+          </span>
+        </div>
+        <div id="ctxMsgList" class="ctx-scroll-list"></div>
+      </div>
+
+      <div id="ctxTabSummary" class="ctx-tab-body">
+        <div class="row-sm" style="flex-wrap:wrap;gap:6px;">
+          <span id="ctxSummaryMeta" class="mono muted">-</span>
+          <span style="display:flex;gap:6px;">
+            <button class="btn xs sec" type="button" onclick="copyCtxSummary()">📋 要約コピー</button>
+            <button class="btn xs ok" type="button" onclick="saveCtxSummary()">💾 要約を保存</button>
+            <button class="btn xs bad" type="button" onclick="clearCtxSummary()">🗑 要約をクリア</button>
+          </span>
+        </div>
+        <textarea id="ctxSummaryArea" class="ctx-textarea" rows="16" placeholder="構造化要約 JSON（空にすると null としてクリア）"></textarea>
+      </div>
+
+      <div id="ctxTabRaw" class="ctx-tab-body">
+        <div class="row-sm" style="flex-wrap:wrap;gap:6px;">
+          <span class="muted">保存時に <code>tool_call_id</code> の整合性を検証します</span>
+          <span style="display:flex;gap:6px;">
+            <button class="btn xs sec" type="button" onclick="copyFullContext('markdown')">📋 Markdownコピー</button>
+            <button class="btn xs sec" type="button" onclick="copyFullContext('json')">📋 JSONコピー</button>
+            <button class="btn xs ok" type="button" onclick="saveCtxRawJson()">💾 JSONを保存</button>
+          </span>
+        </div>
+        <textarea id="ctxRawArea" class="ctx-textarea" rows="16"></textarea>
+      </div>
     </div>
   </div>
   <script src="/markdown.js"></script>

@@ -27,6 +27,15 @@ pub enum BackendError {
     Unreachable(String),
     #[error("backend HTTP {status}: {body}")]
     Http { status: u16, body: String },
+    #[error("backend protocol error (code={code:?}): {message}")]
+    Protocol { code: Option<u16>, message: String },
+    #[error("incomplete stream (finish_reason={finish_reason:?}): {reason}")]
+    IncompleteStream {
+        reason: String,
+        finish_reason: Option<String>,
+        partial_reasoning: String,
+        partial_content: String,
+    },
     #[error("stream error: {0}")]
     Stream(String),
     #[error("unsupported operation: {0}")]
@@ -36,10 +45,14 @@ pub enum BackendError {
 impl BackendError {
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Unreachable(_) | Self::Stream(_) => true,
+            Self::Unreachable(_) | Self::Stream(_) | Self::IncompleteStream { .. } => true,
             Self::Http { status, .. } => *status == 429 || *status >= 500,
-            _ => false,
+            Self::Protocol { .. } | Self::Cancelled | Self::Unsupported(_) => false,
         }
+    }
+
+    pub fn is_peg_format_error(&self) -> bool {
+        matches!(self, Self::Protocol { message, .. } if message.to_ascii_lowercase().contains("peg-native") || message.to_ascii_lowercase().contains("expected") && message.to_ascii_lowercase().contains("format"))
     }
 }
 
@@ -54,6 +67,7 @@ pub struct ClientConfig {
     pub temperature: f32,
     pub top_p: Option<f64>,
     pub top_k: Option<u32>,
+    pub min_p: Option<f32>,
     pub max_tokens: u32,
     pub reasoning_effort: String,
     /// Fallback context limit when backend does not report active `ctx`.
@@ -61,11 +75,13 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
-    /// Opt in only on servers accepting llama.cpp's top_k extension.
+    /// Opt in only on servers accepting llama.cpp sampling extensions (`top_k`, `min_p`).
+    /// Disables llama.cpp's default `min_p = 0.05` to match Meta's `generation_config.json`.
     pub fn use_muse_sampling(&mut self) {
         self.temperature = 1.0;
         self.top_p = Some(0.95);
         self.top_k = Some(64);
+        self.min_p = Some(0.0);
     }
 }
 
@@ -79,6 +95,7 @@ impl Default for ClientConfig {
             temperature: 0.15,
             top_p: None,
             top_k: None,
+            min_p: None,
             max_tokens: 4096,
             reasoning_effort: "low".to_string(),
             default_context_limit: 32_768,
@@ -92,6 +109,10 @@ pub struct CompletionResult {
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub timings: TurnTimings,
+    pub finish_reason: Option<String>,
+    pub done_seen: bool,
+    pub incomplete_tool_calls: bool,
+    pub unparsed_tool_markup: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -294,6 +315,9 @@ impl LlmClient {
         if let Some(k) = self.config.top_k {
             body["top_k"] = json!(k);
         }
+        if let Some(m) = self.config.min_p {
+            body["min_p"] = json!(m);
+        }
         body
     }
 
@@ -383,10 +407,12 @@ impl LlmClient {
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut raw_buf: Vec<u8> = Vec::new();
         let mut content = String::new();
         let mut reasoning = String::new();
         let mut ttft_ms: Option<f64> = None;
+        let mut finish_reason: Option<String> = None;
+        let mut done_seen = false;
         let mut timings = TurnTimings::default();
 
         #[derive(Default)]
@@ -409,22 +435,50 @@ impl LlmClient {
                 break;
             };
             let bytes = item.map_err(|e| BackendError::Stream(e.to_string()))?;
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim().to_string();
-                buf.drain(..=pos);
+            raw_buf.extend_from_slice(&bytes);
+            while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                let mut line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+                if line_bytes.ends_with(b"\n") {
+                    line_bytes.pop();
+                }
+                if line_bytes.ends_with(b"\r") {
+                    line_bytes.pop();
+                }
+                let line = String::from_utf8_lossy(&line_bytes);
+                let line = line.trim();
                 if !line.starts_with("data:") {
                     continue;
                 }
                 let data = line[5..].trim();
-                if data.is_empty() || data == "[DONE]" {
+                if data.is_empty() {
+                    continue;
+                }
+                if data == "[DONE]" {
+                    done_seen = true;
                     continue;
                 }
                 let Ok(val) = serde_json::from_str::<Value>(data) else {
+                    warn!(payload = %data.chars().take(160).collect::<String>(), "ignoring malformed SSE JSON payload");
                     continue;
                 };
 
-                if let Some(t) = val.get("timings") {
+                // NEVER silently swallow in-stream SSE error events (e.g. llama-server HTTP 500 peg-native error!)
+                if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
+                    let code = err_val
+                        .get("code")
+                        .and_then(|v| v.as_u64())
+                        .map(|c| c as u16);
+                    let message = err_val
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| err_val.to_string());
+                    warn!(code = ?code, error = %message, rlen = reasoning.len(), clen = content.len(), "upstream SSE error event");
+                    return Err(BackendError::Protocol { code, message });
+                }
+
+                if let Some(t) = val.get("timings").filter(|v| v.is_object()) {
+                    timings.timings_present = true;
                     timings.prompt_n = t
                         .get("prompt_n")
                         .and_then(|v| v.as_u64())
@@ -465,41 +519,50 @@ impl LlmClient {
                     }
                 }
 
-                if let Some(delta) = val.pointer("/choices/0/delta") {
-                    if let Some(r) = delta.get("reasoning_content").and_then(|v| v.as_str()) {
-                        if !r.is_empty() {
-                            if ttft_ms.is_none() {
-                                ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
-                            }
-                            reasoning.push_str(r);
-                            on_chunk(StreamChunk::Reasoning(r.to_string()));
+                if let Some(choice0) = val.pointer("/choices/0") {
+                    if let Some(fin) = choice0.get("finish_reason").and_then(|v| v.as_str()) {
+                        if !fin.is_empty() {
+                            finish_reason = Some(fin.to_string());
                         }
                     }
-                    if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
-                        if !c.is_empty() {
-                            if ttft_ms.is_none() {
-                                ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                    if let Some(delta) = choice0.get("delta") {
+                        if let Some(r) = delta.get("reasoning_content").and_then(|v| v.as_str()) {
+                            if !r.is_empty() {
+                                if ttft_ms.is_none() {
+                                    ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                                }
+                                reasoning.push_str(r);
+                                on_chunk(StreamChunk::Reasoning(r.to_string()));
                             }
-                            content.push_str(c);
-                            on_chunk(StreamChunk::Content(c.to_string()));
                         }
-                    }
-                    if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                        for tc in tcs {
-                            let idx =
-                                tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                            let entry = pending_calls.entry(idx).or_default();
-                            if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
-                                if !id.is_empty() {
-                                    entry.id = id.to_string();
+                        if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
+                            if !c.is_empty() {
+                                if ttft_ms.is_none() {
+                                    ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
                                 }
+                                content.push_str(c);
+                                on_chunk(StreamChunk::Content(c.to_string()));
                             }
-                            if let Some(fn_obj) = tc.get("function") {
-                                if let Some(n) = fn_obj.get("name").and_then(|v| v.as_str()) {
-                                    entry.name.push_str(n);
+                        }
+                        if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                            for tc in tcs {
+                                let idx =
+                                    tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let entry = pending_calls.entry(idx).or_default();
+                                if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                                    if !id.is_empty() {
+                                        entry.id = id.to_string();
+                                    }
                                 }
-                                if let Some(a) = fn_obj.get("arguments").and_then(|v| v.as_str()) {
-                                    entry.arguments.push_str(a);
+                                if let Some(fn_obj) = tc.get("function") {
+                                    if let Some(n) = fn_obj.get("name").and_then(|v| v.as_str()) {
+                                        entry.name.push_str(n);
+                                    }
+                                    if let Some(a) =
+                                        fn_obj.get("arguments").and_then(|v| v.as_str())
+                                    {
+                                        entry.arguments.push_str(a);
+                                    }
                                 }
                             }
                         }
@@ -508,13 +571,61 @@ impl LlmClient {
             }
         }
 
+        // Flush any trailing line without terminating newline (e.g. abrupt EOF with error JSON)
+        if !raw_buf.is_empty() {
+            let line = String::from_utf8_lossy(&raw_buf);
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("data:") {
+                let data = rest.trim();
+                if data == "[DONE]" {
+                    done_seen = true;
+                } else if let Ok(val) = serde_json::from_str::<Value>(data) {
+                    if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
+                        let code = err_val
+                            .get("code")
+                            .and_then(|v| v.as_u64())
+                            .map(|c| c as u16);
+                        let message = err_val
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| err_val.to_string());
+                        return Err(BackendError::Protocol { code, message });
+                    }
+                }
+            }
+        }
+
         timings.total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         timings.ttft_ms = ttft_ms.unwrap_or(timings.total_ms);
+        timings.finish_reason = finish_reason.clone();
 
-        let mut tool_calls: Vec<ToolCall> = pending_calls
-            .into_values()
-            .filter(|p| !p.name.trim().is_empty())
-            .map(|p| ToolCall {
+        // Detect abrupt/truncated SSE stream without terminal marker
+        if !done_seen && finish_reason.is_none() {
+            return Err(BackendError::IncompleteStream {
+                reason: "SSE stream closed without [DONE] or finish_reason".into(),
+                finish_reason: None,
+                partial_reasoning: reasoning,
+                partial_content: content,
+            });
+        }
+
+        let mut incomplete_tool_calls = false;
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        for p in pending_calls.into_values() {
+            if p.name.trim().is_empty() {
+                incomplete_tool_calls = true;
+                continue;
+            }
+            let args = if p.arguments.trim().is_empty() {
+                "{}".to_string()
+            } else {
+                p.arguments
+            };
+            if serde_json::from_str::<Value>(&args).is_err() {
+                incomplete_tool_calls = true;
+            }
+            tool_calls.push(ToolCall {
                 id: if p.id.is_empty() {
                     format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
                 } else {
@@ -523,14 +634,13 @@ impl LlmClient {
                 kind: "function".to_string(),
                 function: ToolCallFunction {
                     name: p.name.trim().to_string(),
-                    arguments: if p.arguments.trim().is_empty() {
-                        "{}".to_string()
-                    } else {
-                        p.arguments
-                    },
+                    arguments: args,
                 },
-            })
-            .collect();
+            });
+        }
+        if finish_reason.as_deref() == Some("length") && !tool_calls.is_empty() {
+            incomplete_tool_calls = true;
+        }
 
         if tool_calls.is_empty() && content.contains("<tool_call>") {
             let parsed = parse_fallback_xml_tool_calls(&content);
@@ -538,12 +648,21 @@ impl LlmClient {
                 tool_calls = parsed;
             }
         }
+        let unparsed_tool_markup = tool_calls.is_empty()
+            && (content.contains("<atem:function_calls>")
+                || content.contains("<atem:invoke")
+                || content.contains("<tool_call>")
+                || content.contains("<|start|>assistant to="));
 
         Ok(CompletionResult {
             content,
             reasoning,
             tool_calls,
             timings,
+            finish_reason,
+            done_seen,
+            incomplete_tool_calls,
+            unparsed_tool_markup,
         })
     }
 
@@ -1089,23 +1208,28 @@ impl InferenceBackend for OpenAICompatibleBackend {
 }
 
 /// Scripted step for deterministic `MockInferenceBackend` testing & benchmarking.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MockTurnStep {
     pub chunks: Vec<String>,
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub delay_per_chunk_ms: u64,
     pub fail_with: Option<String>,
+    pub protocol_error: Option<String>,
+    pub incomplete_stream_error: Option<String>,
+    pub finish_reason: Option<String>,
+    pub incomplete_tool_calls: bool,
+    pub unparsed_tool_markup: bool,
+    pub timings_present: Option<bool>,
 }
 
 impl MockTurnStep {
     pub fn text(content: impl Into<String>) -> Self {
         Self {
             chunks: vec![content.into()],
-            reasoning: String::new(),
-            tool_calls: Vec::new(),
-            delay_per_chunk_ms: 0,
-            fail_with: None,
+            finish_reason: Some("stop".into()),
+            timings_present: Some(true),
+            ..Default::default()
         }
     }
 
@@ -1115,8 +1239,6 @@ impl MockTurnStep {
         args: impl Into<String>,
     ) -> Self {
         Self {
-            chunks: Vec::new(),
-            reasoning: String::new(),
             tool_calls: vec![ToolCall {
                 id: id.into(),
                 kind: "function".to_string(),
@@ -1125,8 +1247,18 @@ impl MockTurnStep {
                     arguments: args.into(),
                 },
             }],
-            delay_per_chunk_ms: 0,
-            fail_with: None,
+            finish_reason: Some("tool_calls".into()),
+            timings_present: Some(true),
+            ..Default::default()
+        }
+    }
+
+    pub fn reasoning_only(reasoning: impl Into<String>) -> Self {
+        Self {
+            reasoning: reasoning.into(),
+            finish_reason: Some("stop".into()),
+            timings_present: Some(true),
+            ..Default::default()
         }
     }
 }
@@ -1232,6 +1364,27 @@ impl InferenceBackend for MockInferenceBackend {
                 body: err,
             });
         }
+        if let Some(msg) = step.protocol_error {
+            return Err(BackendError::Protocol {
+                code: Some(500),
+                message: msg,
+            });
+        }
+        if let Some(reason) = step.incomplete_stream_error {
+            if !step.reasoning.is_empty() {
+                on_chunk(StreamChunk::Reasoning(step.reasoning.clone()));
+            }
+            let partial_content: String = step.chunks.join("");
+            if !partial_content.is_empty() {
+                on_chunk(StreamChunk::Content(partial_content.clone()));
+            }
+            return Err(BackendError::IncompleteStream {
+                reason,
+                finish_reason: step.finish_reason,
+                partial_reasoning: step.reasoning,
+                partial_content,
+            });
+        }
 
         if !step.reasoning.is_empty() {
             on_chunk(StreamChunk::Reasoning(step.reasoning.clone()));
@@ -1258,6 +1411,29 @@ impl InferenceBackend for MockInferenceBackend {
             .sum();
         let tools_chars = serde_json::to_string(tools).map(|s| s.len()).unwrap_or(0);
         let pred_n = (full.chars().count() / 3).max(1) as u64;
+        let eff_finish = step.finish_reason.or_else(|| {
+            Some(
+                if step.tool_calls.is_empty() {
+                    "stop"
+                } else {
+                    "tool_calls"
+                }
+                .to_string(),
+            )
+        });
+        let timings_present = step.timings_present.unwrap_or(true);
+        let incomplete_tc = step.incomplete_tool_calls
+            || step
+                .tool_calls
+                .iter()
+                .any(|tc| serde_json::from_str::<Value>(&tc.function.arguments).is_err())
+            || (eff_finish.as_deref() == Some("length") && !step.tool_calls.is_empty());
+        let unparsed_markup = step.unparsed_tool_markup
+            || (step.tool_calls.is_empty()
+                && (full.contains("<atem:function_calls>")
+                    || full.contains("<atem:invoke")
+                    || full.contains("<tool_call>")
+                    || full.contains("<|start|>assistant to=")));
 
         Ok(CompletionResult {
             content: full,
@@ -1265,14 +1441,20 @@ impl InferenceBackend for MockInferenceBackend {
             tool_calls: step.tool_calls,
             timings: TurnTimings {
                 prompt_n: ((prompt_chars + tools_chars) / 3) as u64,
-                predicted_n: pred_n,
-                prompt_per_second: 10_000.0,
-                predicted_per_second: 500.0,
+                predicted_n: if timings_present { pred_n } else { 0 },
+                prompt_per_second: if timings_present { 10_000.0 } else { 0.0 },
+                predicted_per_second: if timings_present { 500.0 } else { 0.0 },
                 draft_n: 0,
                 draft_n_accepted: 0,
                 ttft_ms: elapsed_ms.min(5.0),
                 total_ms: elapsed_ms,
+                finish_reason: eff_finish.clone(),
+                timings_present,
             },
+            finish_reason: eff_finish,
+            done_seen: true,
+            incomplete_tool_calls: incomplete_tc,
+            unparsed_tool_markup: unparsed_markup,
         })
     }
 
@@ -1348,7 +1530,11 @@ mod tests {
     fn sampling_fields_are_opt_in() {
         let mut cfg = ClientConfig::default();
         let original = LlmClient::new(cfg.clone()).unwrap().chat_body(vec![]);
-        assert!(original.get("top_p").is_none() && original.get("top_k").is_none());
+        assert!(
+            original.get("top_p").is_none()
+                && original.get("top_k").is_none()
+                && original.get("min_p").is_none()
+        );
         assert_eq!(original["temperature"], json!(0.15_f32));
         cfg.use_muse_sampling();
         cfg.reasoning_effort = "high".into();
@@ -1356,6 +1542,7 @@ mod tests {
         assert_eq!(body["temperature"], 1.0);
         assert_eq!(body["top_p"], 0.95);
         assert_eq!(body["top_k"], 64);
+        assert_eq!(body["min_p"], 0.0);
         assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "high");
         assert_eq!(body["max_tokens"], original["max_tokens"]);
     }
@@ -1376,10 +1563,8 @@ mod tests {
     async fn test_mock_backend_cancellation_aborts_stream() {
         let mock = MockInferenceBackend::new(vec![MockTurnStep {
             chunks: vec!["a".into(), "b".into(), "c".into(), "d".into()],
-            reasoning: String::new(),
-            tool_calls: Vec::new(),
             delay_per_chunk_ms: 80,
-            fail_with: None,
+            ..Default::default()
         }]);
         let cancel = CancellationToken::new();
         let c2 = cancel.clone();
@@ -1410,5 +1595,121 @@ mod tests {
         assert_eq!(pol.recommend_profile(&tel, 15_000), Some("LONG_CONTEXT"));
         // Immediate second call blocked by cooldown
         assert_eq!(pol.recommend_profile(&tel, 15_000), None);
+    }
+
+    async fn serve_raw_sse(chunks: Vec<Vec<u8>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf).await;
+            let header =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(header.as_bytes()).await;
+            for c in chunks {
+                let _ = sock.write_all(&c).await;
+                let _ = sock.flush().await;
+            }
+            let _ = sock.shutdown().await;
+        });
+        format!("http://127.0.0.1:{}/v1", addr.port())
+    }
+
+    #[tokio::test]
+    async fn test_sse_error_event_not_swallowed() {
+        let base = serve_raw_sse(vec![
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n".to_vec(),
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"stub\"}}]}\n\n".to_vec(),
+            b"data: {\"error\":{\"code\":500,\"message\":\"The model produced output that does not match the expected peg-native format\",\"type\":\"server_error\"}}\n\n".to_vec(),
+        ])
+        .await;
+        let client = LlmClient::new(ClientConfig {
+            api_base: base,
+            ..Default::default()
+        })
+        .unwrap();
+        let err = client
+            .chat_stream_cancellable(
+                &[ChatMessage::user("hi")],
+                &[],
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BackendError::Protocol {
+                code: Some(500),
+                ..
+            }
+        ));
+        assert!(err.is_peg_format_error());
+    }
+
+    #[tokio::test]
+    async fn test_sse_premature_eof_returns_incomplete_stream() {
+        let base = serve_raw_sse(vec![
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking...\"}}]}\n\n".to_vec(),
+        ])
+        .await;
+        let client = LlmClient::new(ClientConfig {
+            api_base: base,
+            ..Default::default()
+        })
+        .unwrap();
+        let err = client
+            .chat_stream_cancellable(
+                &[ChatMessage::user("hi")],
+                &[],
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BackendError::IncompleteStream {
+                finish_reason: None,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_sse_split_utf8_and_broken_tool_call_and_missing_timings() {
+        let ev =
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"日本語\"}}]}\n\n".as_bytes();
+        let mid = ev.iter().position(|&b| b >= 0x80).unwrap() + 1;
+        let base = serve_raw_sse(vec![
+            ev[..mid].to_vec(),
+            ev[mid..].to_vec(),
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"command\\\":\\\"unclosed\"}}]}}]}\n\n".to_vec(),
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n".to_vec(),
+            b"data: [DONE]\n\n".to_vec(),
+        ])
+        .await;
+        let client = LlmClient::new(ClientConfig {
+            api_base: base,
+            ..Default::default()
+        })
+        .unwrap();
+        let res = client
+            .chat_stream_cancellable(
+                &[ChatMessage::user("hi")],
+                &[],
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.content, "日本語");
+        assert_eq!(res.finish_reason.as_deref(), Some("length"));
+        assert!(res.done_seen);
+        assert!(res.incomplete_tool_calls);
+        assert!(!res.timings.timings_present);
     }
 }

@@ -18,6 +18,8 @@ let activeTurnId = null;
 let activeTurnState = "idle";
 let sessionBusy = false;
 let initialLoaded = false;
+let cachedSessionMessages = [];
+let ctxModalData = null;
 const clientId = `desktop-${Math.random().toString(36).slice(2, 8)}`;
 
 function escHtml(s) {
@@ -60,7 +62,7 @@ function setWsStatus(online, label) {
 }
 
 function isTurnActive(state) {
-  return ["queued", "running", "waiting_for_approval", "executing_tool", "compacting", "cancelling"].includes(state);
+  return ["queued", "running", "waiting_for_approval", "executing_tool", "tool_execution", "compacting", "retrying", "cancelling"].includes(state);
 }
 
 function updateTurnState(state, detail) {
@@ -69,8 +71,9 @@ function updateTurnState(state, detail) {
   if (badge) {
     badge.textContent = detail ? `${activeTurnState} (${detail})` : activeTurnState;
     if (isTurnActive(activeTurnState)) badge.className = "pill warn";
-    else if (activeTurnState === "failed" || activeTurnState === "interrupted") badge.className = "pill bad";
+    else if (activeTurnState === "failed" || activeTurnState === "interrupted" || activeTurnState === "incomplete_response") badge.className = "pill bad";
     else if (activeTurnState === "completed") badge.className = "pill ok";
+    else if (activeTurnState === "awaiting_user") badge.className = "pill warn";
     else badge.className = "pill muted";
   }
   const active = isTurnActive(activeTurnState);
@@ -491,11 +494,411 @@ function toggleAllToolCards() {
   if (btn) btn.textContent = anyClosed ? "📁 ツール折畳" : "📂 ツール展開";
 }
 
+async function copyTextToClipboard(text, label) {
+  const val = String(text ?? "");
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(val);
+    } else {
+      throw new Error("clipboard api unavailable");
+    }
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = val;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+  }
+  const st = document.getElementById("ctxStatus");
+  if (st && document.getElementById("contextModal")?.style.display === "flex") {
+    st.textContent = `✓ ${label || "テキスト"}をコピーしました (${val.length} 文字)`;
+  }
+  appendMsg("info", `📋 ${label || "テキスト"}をコピーしました (${val.length} 文字)`);
+}
+
+function formatMessagesAsMarkdown(messages, summaryObj) {
+  const parts = [];
+  if (summaryObj && typeof summaryObj === "object") {
+    parts.push("## Structured Summary\n```json\n" + JSON.stringify(summaryObj, null, 2) + "\n```");
+  }
+  (messages || []).forEach((m, i) => {
+    const head = `### [${i}] ${m.role}${m.name ? ` (${m.name})` : ""}`;
+    const body = [];
+    if (m.reasoning_content) body.push(`<details><summary>reasoning</summary>\n\n${m.reasoning_content}\n</details>`);
+    if (m.content) body.push(m.content);
+    if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+      body.push("```json\n" + JSON.stringify(m.tool_calls, null, 2) + "\n```");
+    }
+    parts.push(`${head}\n${body.join("\n\n")}`);
+  });
+  return parts.join("\n\n---\n\n");
+}
+
+function findPrevUserIndex(messages, idx) {
+  for (let i = idx - 1; i >= 0; i--) {
+    if (messages[i] && messages[i].role === "user") return i;
+  }
+  return -1;
+}
+
+function makeMsgActionBar(index, role, messages) {
+  const bar = document.createElement("div");
+  bar.className = "msg-actions";
+  const msg = messages[index] || {};
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "msg-act-btn";
+  copyBtn.textContent = "📋 コピー";
+  copyBtn.onclick = () => copyTextToClipboard(msg.content || "", `メッセージ[${index}]`);
+  bar.appendChild(copyBtn);
+
+  const editBtn = document.createElement("button");
+  editBtn.type = "button";
+  editBtn.className = "msg-act-btn";
+  editBtn.textContent = "✎ 編集";
+  editBtn.onclick = () => openInlineMessageEdit(bar.parentElement, index, role);
+  bar.appendChild(editBtn);
+
+  if (role === "user") {
+    const resendBtn = document.createElement("button");
+    resendBtn.type = "button";
+    resendBtn.className = "msg-act-btn resend";
+    resendBtn.textContent = "↻ 再送信";
+    resendBtn.title = "このメッセージから再送信（以降の履歴を置換）";
+    resendBtn.onclick = () => resendFromMessage(index, null);
+    bar.appendChild(resendBtn);
+  } else if (role === "assistant") {
+    const prevUser = findPrevUserIndex(messages, index);
+    if (prevUser >= 0) {
+      const regenBtn = document.createElement("button");
+      regenBtn.type = "button";
+      regenBtn.className = "msg-act-btn resend";
+      regenBtn.textContent = "↻ 再生成";
+      regenBtn.title = `直前の user[${prevUser}] から再送信`;
+      regenBtn.onclick = () => resendFromMessage(prevUser, null);
+      bar.appendChild(regenBtn);
+    }
+  }
+  return bar;
+}
+
+function openInlineMessageEdit(bubble, index, role) {
+  if (!bubble || bubble.querySelector(".msg-edit-box")) return;
+  if (isTurnActive(activeTurnState)) {
+    appendMsg("err", "ターン実行中は編集できません。中断してから編集してください。");
+    return;
+  }
+  const orig = cachedSessionMessages[index] || {};
+  const box = document.createElement("div");
+  box.className = "msg-edit-box";
+  const ta = document.createElement("textarea");
+  ta.value = orig.content || "";
+  const btns = document.createElement("div");
+  btns.className = "msg-edit-btns";
+
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.className = "btn xs ok";
+  saveBtn.textContent = "💾 保存";
+  saveBtn.onclick = async () => {
+    const ok = await saveSessionMessageEdit(index, ta.value);
+    if (ok) await reloadSessionSnapshot(activeSessionId, true);
+  };
+  btns.appendChild(saveBtn);
+
+  if (role === "user") {
+    const saveResendBtn = document.createElement("button");
+    saveResendBtn.type = "button";
+    saveResendBtn.className = "btn xs";
+    saveResendBtn.textContent = "↻ 保存して再送信";
+    saveResendBtn.onclick = async () => {
+      await resendFromMessage(index, ta.value);
+    };
+    btns.appendChild(saveResendBtn);
+  }
+
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "btn xs sec";
+  cancelBtn.textContent = "キャンセル";
+  cancelBtn.onclick = () => box.remove();
+  btns.appendChild(cancelBtn);
+
+  box.appendChild(ta);
+  box.appendChild(btns);
+  bubble.appendChild(box);
+  ta.focus();
+}
+
+async function saveSessionMessageEdit(index, content) {
+  if (!activeSessionId) return false;
+  try {
+    const r = await apiFetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/context/messages/${index}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content }),
+    });
+    const data = await r.json();
+    if (!r.ok || !data.ok) {
+      appendMsg("err", `コンテキスト編集失敗: ${data.error || r.status}`);
+      return false;
+    }
+    cachedSessionMessages = data.messages || [];
+    refreshState().catch(() => {});
+    return true;
+  } catch (e) {
+    appendMsg("err", `コンテキスト編集エラー: ${e.message || e}`);
+    return false;
+  }
+}
+
+async function resendFromMessage(index, overrideContent) {
+  if (!activeSessionId) return;
+  if (isTurnActive(activeTurnState)) {
+    appendMsg("err", "ターン実行中は再送信できません。先に中断してください。");
+    return;
+  }
+  const hasLaterTurns = cachedSessionMessages.slice(index + 1).some((m) => m.role === "user");
+  if (hasLaterTurns) {
+    if (!confirm(`メッセージ[${index}]から再送信します。これ以降の会話履歴は置換されます。よろしいですか？`)) {
+      return;
+    }
+  }
+  const body = { index, client_id: clientId };
+  if (overrideContent !== null && overrideContent !== undefined) body.content = overrideContent;
+  try {
+    const r = await apiFetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/context/resend`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await r.json();
+    if (!r.ok || !data.ok) {
+      appendMsg("err", `再送信失敗: ${data.error || r.status}`);
+      return;
+    }
+    closeContextModal();
+    updateTurnState("queued", "resending");
+    await reloadSessionSnapshot(activeSessionId, true);
+  } catch (e) {
+    appendMsg("err", `再送信エラー: ${e.message || e}`);
+  }
+}
+
+async function copyFullContext(fmt) {
+  if (!activeSessionId) return;
+  try {
+    const r = await apiFetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/context`).then((x) => x.json());
+    if (!r.ok) {
+      appendMsg("err", `コンテキスト取得失敗: ${r.error || "unknown"}`);
+      return;
+    }
+    const text = fmt === "json"
+      ? JSON.stringify({ session_id: r.session_id, title: r.title, summary: r.summary, messages: r.messages }, null, 2)
+      : formatMessagesAsMarkdown(r.messages, r.summary);
+    await copyTextToClipboard(text, fmt === "json" ? "コンテキストJSON" : "コンテキストMarkdown");
+  } catch (e) {
+    appendMsg("err", `コピー失敗: ${e.message || e}`);
+  }
+}
+
+function switchCtxTab(name) {
+  ["messages", "summary", "raw"].forEach((t) => {
+    const cap = t[0].toUpperCase() + t.slice(1);
+    document.getElementById(`ctxTabBtn${cap}`)?.classList.toggle("active", t === name);
+    document.getElementById(`ctxTab${cap}`)?.classList.toggle("active", t === name);
+  });
+}
+
+async function openContextModal() {
+  const modal = document.getElementById("contextModal");
+  if (!modal) return;
+  modal.style.display = "flex";
+  await loadContextModal();
+}
+
+function closeContextModal() {
+  const modal = document.getElementById("contextModal");
+  if (modal) modal.style.display = "none";
+}
+
+async function loadContextModal() {
+  if (!activeSessionId) return;
+  const stEl = document.getElementById("ctxStatus");
+  if (stEl) stEl.textContent = "読み込み中...";
+  try {
+    const data = await apiFetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/context`).then((r) => r.json());
+    if (!data.ok) {
+      if (stEl) stEl.textContent = `取得失敗: ${data.error || "unknown"}`;
+      return;
+    }
+    ctxModalData = data;
+    cachedSessionMessages = data.messages || [];
+    const b = data.budget || {};
+    const pill = document.getElementById("ctxBudgetPill");
+    if (pill) {
+      const pct = Math.round((b.usage_ratio || 0) * 100);
+      pill.textContent = `~${b.total_used_tokens || 0} / ${b.model_context_limit || 0} tok (${pct}%) • v${data.summary_version || 0}`;
+      pill.className = pct >= 75 ? "pill warn" : "pill ok";
+    }
+    renderCtxModalMessages(data.messages || []);
+    const sumJson = data.summary ? JSON.stringify(data.summary, null, 2) : "";
+    const sumArea = document.getElementById("ctxSummaryArea");
+    if (sumArea) sumArea.value = sumJson;
+    const sumMeta = document.getElementById("ctxSummaryMeta");
+    if (sumMeta) {
+      sumMeta.textContent = data.summary
+        ? `summary_version=${data.summary_version} • ${sumJson.length} chars`
+        : `要約なし (summary_version=${data.summary_version || 0})`;
+    }
+    const rawArea = document.getElementById("ctxRawArea");
+    if (rawArea) rawArea.value = JSON.stringify(data.messages || [], null, 2);
+    if (stEl) stEl.textContent = `セッション ${data.session_id} (${(data.messages || []).length} 件)`;
+  } catch (e) {
+    if (stEl) stEl.textContent = `エラー: ${e.message || e}`;
+  }
+}
+
+function renderCtxModalMessages(messages) {
+  const list = document.getElementById("ctxMsgList");
+  if (!list) return;
+  list.innerHTML = "";
+  if (!messages.length) {
+    list.innerHTML = `<div class="muted">メッセージはありません。</div>`;
+    return;
+  }
+  messages.forEach((m, i) => {
+    const card = document.createElement("div");
+    card.className = "ctx-msg-item";
+    const hdr = document.createElement("div");
+    hdr.className = "row-sm";
+    const meta = m.name ? ` • ${m.name}` : (m.tool_call_id ? ` • ${m.tool_call_id}` : "");
+    hdr.innerHTML = `<span><span class="ctx-role ${escHtml(m.role)}">${escHtml(m.role)}</span> <span class="mono muted">#${i}${escHtml(meta)}</span></span>`;
+    const btnRow = document.createElement("span");
+    btnRow.style.display = "flex";
+    btnRow.style.gap = "5px";
+
+    const ta = document.createElement("textarea");
+    ta.rows = Math.min(8, Math.max(2, String(m.content || "").split("\n").length));
+    ta.className = "ctx-textarea";
+    ta.style.minHeight = "54px";
+    ta.value = m.content || "";
+
+    const cp = document.createElement("button");
+    cp.type = "button";
+    cp.className = "btn xs sec";
+    cp.textContent = "📋 コピー";
+    cp.onclick = () => copyTextToClipboard(ta.value, `メッセージ[${i}]`);
+    btnRow.appendChild(cp);
+
+    const sv = document.createElement("button");
+    sv.type = "button";
+    sv.className = "btn xs ok";
+    sv.textContent = "💾 保存";
+    sv.onclick = async () => {
+      const ok = await saveSessionMessageEdit(i, ta.value);
+      if (ok) {
+        await reloadSessionSnapshot(activeSessionId, true);
+        await loadContextModal();
+      }
+    };
+    btnRow.appendChild(sv);
+
+    if (m.role === "user") {
+      const rs = document.createElement("button");
+      rs.type = "button";
+      rs.className = "btn xs";
+      rs.textContent = "↻ 再送信";
+      rs.onclick = () => resendFromMessage(i, ta.value);
+      btnRow.appendChild(rs);
+    }
+    hdr.appendChild(btnRow);
+    card.appendChild(hdr);
+    card.appendChild(ta);
+    if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+      const note = document.createElement("div");
+      note.className = "mono muted";
+      note.textContent = `tool_calls: ${m.tool_calls.map((tc) => tc.function?.name || "?").join(", ")}`;
+      card.appendChild(note);
+    }
+    list.appendChild(card);
+  });
+}
+
+async function copyCtxSummary() {
+  const v = document.getElementById("ctxSummaryArea")?.value || "";
+  await copyTextToClipboard(v, "構造化要約JSON");
+}
+
+async function saveCtxSummary() {
+  if (!activeSessionId) return;
+  const raw = (document.getElementById("ctxSummaryArea")?.value || "").trim();
+  let summary = null;
+  if (raw) {
+    try {
+      summary = JSON.parse(raw);
+    } catch (e) {
+      document.getElementById("ctxStatus").textContent = `JSON構文エラー: ${e.message}`;
+      return;
+    }
+  }
+  const r = await apiFetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/context/summary`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ summary }),
+  });
+  const d = await r.json();
+  if (!r.ok || !d.ok) {
+    document.getElementById("ctxStatus").textContent = `保存失敗: ${d.error || r.status}`;
+    return;
+  }
+  await loadContextModal();
+  refreshState().catch(() => {});
+  appendMsg("info", `🗜 構造化要約を更新しました (v${d.summary_version})`);
+}
+
+async function clearCtxSummary() {
+  if (!confirm("このセッションの構造化要約 (summary_json) をクリアしますか？")) return;
+  document.getElementById("ctxSummaryArea").value = "";
+  await saveCtxSummary();
+}
+
+async function saveCtxRawJson() {
+  if (!activeSessionId) return;
+  const raw = (document.getElementById("ctxRawArea")?.value || "").trim();
+  let messages;
+  try {
+    messages = JSON.parse(raw);
+    if (!Array.isArray(messages)) throw new Error("配列である必要があります");
+  } catch (e) {
+    document.getElementById("ctxStatus").textContent = `JSON構文エラー: ${e.message}`;
+    return;
+  }
+  const r = await apiFetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/context/messages`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages }),
+  });
+  const d = await r.json();
+  if (!r.ok || !d.ok) {
+    document.getElementById("ctxStatus").textContent = `保存失敗: ${d.error || r.status}`;
+    return;
+  }
+  cachedSessionMessages = d.messages || [];
+  await reloadSessionSnapshot(activeSessionId, true);
+  await loadContextModal();
+  appendMsg("info", `📄 メッセージコンテキスト JSON を保存しました (${cachedSessionMessages.length} 件)`);
+}
+
 function renderMessageHistory(messages) {
   const log = document.getElementById("chatLog");
   log.innerHTML = "";
   resetAssistantStream(false);
-  if (!Array.isArray(messages) || messages.length === 0) {
+  cachedSessionMessages = Array.isArray(messages) ? messages : [];
+  if (cachedSessionMessages.length === 0) {
     const sys = document.createElement("div");
     sys.className = "sys-msg";
     sys.textContent = "NINE-Agent v0.2.0 準備完了。指示を入力してください。";
@@ -503,13 +906,16 @@ function renderMessageHistory(messages) {
     return;
   }
   const toolCardsById = new Map();
-  for (const m of messages) {
+  cachedSessionMessages.forEach((m, idx) => {
     if (m.role === "user" && m.content) {
-      appendMsg("user", m.content);
+      const div = appendMsg("user", m.content);
+      div.dataset.msgIndex = String(idx);
+      div.appendChild(makeMsgActionBar(idx, "user", cachedSessionMessages));
     } else if (m.role === "assistant") {
       if (m.reasoning_content || m.content) {
         const div = document.createElement("div");
         div.className = "msg assistant";
+        div.dataset.msgIndex = String(idx);
         if (m.reasoning_content) {
           const det = document.createElement("details");
           det.innerHTML = `<summary class="muted" style="cursor:pointer;">💭 思考プロセス</summary><div class="rtxt muted">${escHtml(m.reasoning_content)}</div>`;
@@ -521,6 +927,7 @@ function renderMessageHistory(messages) {
           renderMarkdownInto(body, m.content);
           div.appendChild(body);
         }
+        div.appendChild(makeMsgActionBar(idx, "assistant", cachedSessionMessages));
         log.appendChild(div);
       }
       if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
@@ -566,7 +973,7 @@ function renderMessageHistory(messages) {
     } else if (m.role === "system" && m.content) {
       appendMsg("info", m.content);
     }
-  }
+  });
   log.scrollTop = log.scrollHeight;
 }
 
@@ -598,6 +1005,13 @@ function handleEvent(ev) {
   }
   if (ev.type === "session_updated") {
     loadSessions().catch(() => {});
+    if (
+      ev.session_id === activeSessionId &&
+      ["context_edited", "context_replaced", "summary_edited", "context_resent"].includes(ev.action) &&
+      !isTurnActive(activeTurnState)
+    ) {
+      reloadSessionSnapshot(activeSessionId, true).catch(() => {});
+    }
     return;
   }
 
@@ -641,7 +1055,7 @@ function handleEvent(ev) {
 
   // Strict session isolation: never mix another session's stream into the viewed chat!
   if (ev.session_id && activeSessionId && ev.session_id !== activeSessionId) {
-    if (["turn_started", "turn_completed", "turn_cancelled", "turn_state_changed"].includes(ev.type)) {
+    if (["turn_started", "turn_completed", "turn_incomplete", "turn_cancelled", "turn_state_changed"].includes(ev.type)) {
       loadSessions().catch(() => {});
     }
     return;
@@ -711,11 +1125,30 @@ function handleEvent(ev) {
       activeTurnId = null;
       updateTurnState("completed");
       const t = ev.timings || {};
+      const tpsLbl = t.timings_present === false ? "tok/s N/A" : `${(t.predicted_per_second || 0).toFixed(1)} tok/s`;
       const acc = t.draft_n > 0 ? ` | DFlash ${((t.draft_n_accepted / t.draft_n) * 100).toFixed(0)}%` : "";
-      appendMsg("info", `完了 (${ev.steps} step | ${(t.predicted_per_second || 0).toFixed(1)} tok/s | TTFT ${(t.ttft_ms || 0).toFixed(0)}ms${acc} | ctx ~${ev.estimated_context_tokens} tok)`);
+      const doneLine = `完了 (${ev.steps} step | ${tpsLbl} | TTFT ${(t.ttft_ms || 0).toFixed(0)}ms${acc} | ctx ~${ev.estimated_context_tokens} tok)`;
+      reloadSessionSnapshot(activeSessionId, true)
+        .catch(() => {})
+        .finally(() => appendMsg("info", doneLine));
       refreshState().catch(() => {});
       loadMemories().catch(() => {});
       loadRag().catch(() => {});
+      loadSessions().catch(() => {});
+      break;
+    }
+    case "turn_incomplete": {
+      resetAssistantStream(true);
+      activeTurnId = null;
+      updateTurnState("incomplete_response", ev.finish_reason || "incomplete");
+      const t = ev.timings || {};
+      const tpsLbl = t.timings_present ? `${(t.predicted_per_second || 0).toFixed(1)} tok/s` : "tok/s N/A";
+      const fin = ev.finish_reason || "none";
+      const warnLine = `⚠ 応答未完了 (${ev.reason} | finish=${fin} | ${ev.steps} step | ${tpsLbl} | TTFT ${(t.ttft_ms || 0).toFixed(0)}ms)`;
+      reloadSessionSnapshot(activeSessionId, true)
+        .catch(() => {})
+        .finally(() => appendMsg("err", warnLine));
+      refreshState().catch(() => {});
       loadSessions().catch(() => {});
       break;
     }
@@ -723,7 +1156,9 @@ function handleEvent(ev) {
       resetAssistantStream(true);
       activeTurnId = null;
       updateTurnState("cancelled");
-      appendMsg("info", `⏹ ターン中断: ${ev.reason || "cancelled"}`);
+      reloadSessionSnapshot(activeSessionId, true)
+        .catch(() => {})
+        .finally(() => appendMsg("info", `⏹ ターン中断: ${ev.reason || "cancelled"}`));
       refreshState().catch(() => {});
       loadSessions().catch(() => {});
       break;

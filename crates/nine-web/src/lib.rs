@@ -17,12 +17,12 @@ use axum::extract::{DefaultBodyLimit, Path as AxPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
 use chrono::{Local, Utc};
 use futures_util::{SinkExt, StreamExt};
-use nine_agent_core::{AgentRuntime, ReplayResult};
+use nine_agent_core::{AgentRuntime, ContextEditError, ReplayResult, StructuredSummary};
 use nine_memory::rag::normalize_collection;
 use nine_memory::{MemoryCreate, RagDocInput};
 use nine_protocol::{
@@ -333,6 +333,23 @@ pub fn build_router_with_state(state: AppState) -> Router {
         .route("/api/sessions/{id}/cancel", post(api_session_cancel))
         .route("/api/sessions/{id}/compact", post(api_session_compact))
         .route("/api/sessions/{id}/events", get(api_session_events))
+        .route("/api/sessions/{id}/context", get(api_session_context_get))
+        .route(
+            "/api/sessions/{id}/context/messages",
+            put(api_session_context_messages_replace),
+        )
+        .route(
+            "/api/sessions/{id}/context/messages/{index}",
+            put(api_session_context_message_update),
+        )
+        .route(
+            "/api/sessions/{id}/context/summary",
+            put(api_session_context_summary_update),
+        )
+        .route(
+            "/api/sessions/{id}/context/resend",
+            post(api_session_context_resend),
+        )
         .route("/api/artifacts/{filename}", get(api_artifact));
     let router = sept_routes::attach_sept_routes(router);
     router
@@ -2407,6 +2424,183 @@ async fn api_session_events(
     }
 }
 
+fn context_err_response(err: ContextEditError) -> (StatusCode, Json<Value>) {
+    let status = match &err {
+        ContextEditError::Busy => StatusCode::CONFLICT,
+        ContextEditError::NotFound(_) => StatusCode::NOT_FOUND,
+        ContextEditError::Invalid(_) => StatusCode::BAD_REQUEST,
+        ContextEditError::Persist(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        Json(json!({ "ok": false, "error": err.to_string() })),
+    )
+}
+
+async fn api_session_context_get(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<String>,
+) -> impl IntoResponse {
+    let rt = state.runtime;
+    match rt.get_session_context(&id).await {
+        Ok((sum, summary, messages, budget)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "session_id": sum.id,
+                "title": sum.title,
+                "turn_state": sum.turn_state,
+                "unsaved": sum.unsaved,
+                "summary_version": sum.summary_version,
+                "latest_seq": rt.latest_event_seq(),
+                "budget": budget,
+                "summary": summary,
+                "messages": messages,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ContextMessageEditReq {
+    content: String,
+}
+
+async fn api_session_context_message_update(
+    State(state): State<AppState>,
+    AxPath((id, index)): AxPath<(String, usize)>,
+    Json(req): Json<ContextMessageEditReq>,
+) -> impl IntoResponse {
+    let rt = state.runtime;
+    match rt.update_session_message(&id, index, req.content).await {
+        Ok(messages) => {
+            let budget = rt.budget_report_for(&id).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "session_id": id,
+                    "index": index,
+                    "budget": budget,
+                    "messages": messages,
+                })),
+            )
+        }
+        Err(e) => context_err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ContextMessagesReplaceReq {
+    messages: Vec<nine_protocol::ChatMessage>,
+}
+
+async fn api_session_context_messages_replace(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<String>,
+    Json(req): Json<ContextMessagesReplaceReq>,
+) -> impl IntoResponse {
+    let rt = state.runtime;
+    match rt.replace_session_messages(&id, req.messages).await {
+        Ok(messages) => {
+            let budget = rt.budget_report_for(&id).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "session_id": id,
+                    "budget": budget,
+                    "messages": messages,
+                })),
+            )
+        }
+        Err(e) => context_err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ContextSummaryUpdateReq {
+    summary: Option<StructuredSummary>,
+}
+
+async fn api_session_context_summary_update(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<String>,
+    Json(req): Json<ContextSummaryUpdateReq>,
+) -> impl IntoResponse {
+    let rt = state.runtime;
+    match rt.update_session_summary(&id, req.summary).await {
+        Ok((summary, summary_version)) => {
+            let budget = rt.budget_report_for(&id).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "session_id": id,
+                    "summary": summary,
+                    "summary_version": summary_version,
+                    "budget": budget,
+                })),
+            )
+        }
+        Err(e) => context_err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ContextResendReq {
+    index: usize,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    execution_mode: Option<String>,
+}
+
+async fn api_session_context_resend(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<String>,
+    Json(req): Json<ContextResendReq>,
+) -> impl IntoResponse {
+    let rt = state.runtime;
+    match rt
+        .prepare_resend_from_message(&id, req.index, req.content)
+        .await
+    {
+        Ok((prompt, attachments)) => {
+            let r = rt.clone();
+            let sid_spawn = id.clone();
+            let prompt_spawn = prompt.clone();
+            let client_id = req.client_id;
+            let exec_mode = req.execution_mode.as_deref().and_then(ExecutionMode::parse);
+            tokio::spawn(async move {
+                let mut turn_req = TurnRequest::new(sid_spawn.clone(), prompt_spawn);
+                turn_req.client_id = client_id;
+                turn_req.execution_mode = exec_mode;
+                turn_req.attachments = attachments;
+                if let Err(e) = r.run_turn_request(turn_req).await {
+                    warn!(session_id = %sid_spawn, error = %e, "context resend turn returned error");
+                }
+            });
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "ok": true,
+                    "session_id": id,
+                    "truncated_to_index": req.index,
+                    "prompt": prompt,
+                })),
+            )
+        }
+        Err(e) => context_err_response(e),
+    }
+}
+
 async fn api_artifact(
     State(state): State<AppState>,
     AxPath(filename): AxPath<String>,
@@ -3099,6 +3293,103 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), shutdown.notified())
             .await
             .expect("shutdown notify should fire");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_context_get_edit_summary_and_resend_api() {
+        use nine_agent_core::AgentConfig;
+        use nine_core_client::{MockInferenceBackend, MockTurnStep};
+
+        let tmp = std::env::temp_dir().join(format!("nine_web_ctx_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = AgentConfig::for_workspace(tmp.clone());
+        let mock = MockInferenceBackend::new(vec![
+            MockTurnStep::text("initial reply"),
+            MockTurnStep::text("resent reply"),
+        ]);
+        let rt = AgentRuntime::with_backend(cfg, Arc::new(mock)).unwrap();
+        let sid = rt.new_session().await;
+        rt.run_turn_request(TurnRequest::new(sid.clone(), "hello"))
+            .await
+            .unwrap();
+
+        let state = AppState::new(rt.clone(), Some("ctx-tok".to_string()));
+        let app = build_router_with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let auth = "Authorization: Bearer ctx-tok\r\n";
+        let unauth = http_req(addr, "GET", &format!("/api/sessions/{sid}/context"), "", "").await;
+        assert!(unauth.starts_with("HTTP/1.1 401"));
+
+        let get_r = http_req(
+            addr,
+            "GET",
+            &format!("/api/sessions/{sid}/context"),
+            auth,
+            "",
+        )
+        .await;
+        assert!(get_r.starts_with("HTTP/1.1 200 OK") && get_r.contains("initial reply"));
+
+        let edit_r = http_req(
+            addr,
+            "PUT",
+            &format!("/api/sessions/{sid}/context/messages/1"),
+            auth,
+            r#"{"content":"updated reply"}"#,
+        )
+        .await;
+        assert!(edit_r.starts_with("HTTP/1.1 200 OK") && edit_r.contains("updated reply"));
+
+        let bad_replace = http_req(
+            addr,
+            "PUT",
+            &format!("/api/sessions/{sid}/context/messages"),
+            auth,
+            r#"{"messages":[{"role":"tool","tool_call_id":"orphan","content":"bad"}]}"#,
+        )
+        .await;
+        assert!(bad_replace.starts_with("HTTP/1.1 400"));
+
+        let sum_r = http_req(
+            addr,
+            "PUT",
+            &format!("/api/sessions/{sid}/context/summary"),
+            auth,
+            r#"{"summary":{"version":1,"current_objective":"ship ctx ui","completed_tasks":[],"pending_tasks":[],"confirmed_decisions":[],"rejected_alternatives":[],"spec_revisions":[],"user_requirements":[],"technical_constraints":[],"modified_files":[],"important_parameters":{},"known_issues":[],"verification_results":[],"next_actions":[],"source_message_refs":[]}}"#,
+        )
+        .await;
+        assert!(sum_r.starts_with("HTTP/1.1 200 OK") && sum_r.contains("ship ctx ui"));
+
+        let resend_r = http_req(
+            addr,
+            "POST",
+            &format!("/api/sessions/{sid}/context/resend"),
+            auth,
+            r#"{"index":0,"content":"hello again"}"#,
+        )
+        .await;
+        assert!(resend_r.starts_with("HTTP/1.1 202"));
+
+        // Wait for async resent turn to finish cleanly
+        for _ in 0..40 {
+            let msgs = rt.messages_for(&sid).await;
+            if msgs.len() == 2 && msgs[1].content.as_deref() == Some("resent reply") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let final_msgs = rt.messages_for(&sid).await;
+        assert_eq!(final_msgs.len(), 2);
+        assert_eq!(final_msgs[0].content.as_deref(), Some("hello again"));
+        assert_eq!(final_msgs[1].content.as_deref(), Some("resent reply"));
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);

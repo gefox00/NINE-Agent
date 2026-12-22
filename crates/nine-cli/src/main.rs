@@ -69,13 +69,17 @@ struct Cli {
     )]
     model: String,
 
-    /// Use Muse Glimmer 1.5 sampling (temperature 1, top_p 0.95, top_k 64)
+    /// Use Muse Glimmer 1.5 sampling (temperature 1, top_p 0.95, top_k 64, min_p 0)
     #[arg(long, global = true)]
     muse_sampling: bool,
 
     /// Set reasoning effort in chat_template_kwargs independently of sampling
     #[arg(long, global = true, value_parser = ["low", "medium", "high", "xhigh"])]
     reasoning_effort: Option<String>,
+
+    /// Override completion max_tokens (recommended >= 8192 for --reasoning-effort high|xhigh)
+    #[arg(long, global = true, env = "NINE_AGENT_MAX_TOKENS")]
+    max_tokens: Option<u32>,
 
     /// Approval policy: suggest | auto-edit | full-auto
     #[arg(long, global = true, default_value = "auto-edit")]
@@ -329,6 +333,9 @@ fn build_config(cli: &Cli) -> Result<AgentConfig> {
     if let Some(effort) = &cli.reasoning_effort {
         cfg.client.reasoning_effort.clone_from(effort);
     }
+    if let Some(max_toks) = cli.max_tokens {
+        cfg.client.max_tokens = max_toks.max(64);
+    }
     cfg.approval_mode = ApprovalMode::parse(&cli.mode).unwrap_or(ApprovalMode::AutoEdit);
     cfg.execution_mode = ExecutionMode::parse(&cli.exec_mode).unwrap_or(ExecutionMode::Auto);
     Ok(cfg)
@@ -414,9 +421,32 @@ async fn main() -> Result<()> {
                                 eprintln!("\n[PERSISTENCE ERROR:{operation}] {message}");
                             }
                             AgentEvent::TurnCompleted { timings, steps, .. } => {
+                                let tps_lbl = if timings.timings_present {
+                                    format!("{:.1} tok/s", timings.predicted_per_second)
+                                } else {
+                                    "tok/s N/A".into()
+                                };
                                 eprintln!(
-                                    "\n--- completed in {steps} step(s) | {:.1} tok/s | TTFT {:.0}ms ---",
-                                    timings.predicted_per_second, timings.ttft_ms
+                                    "\n--- completed in {steps} step(s) | {tps_lbl} | TTFT {:.0}ms ---",
+                                    timings.ttft_ms
+                                );
+                            }
+                            AgentEvent::TurnIncomplete {
+                                reason,
+                                finish_reason,
+                                timings,
+                                steps,
+                                ..
+                            } => {
+                                let fin = finish_reason.as_deref().unwrap_or("none");
+                                let tps_lbl = if timings.timings_present {
+                                    format!("{:.1} tok/s", timings.predicted_per_second)
+                                } else {
+                                    "tok/s N/A".into()
+                                };
+                                eprintln!(
+                                    "\n[INCOMPLETE] {reason} (steps={steps} | finish={fin} | {tps_lbl} | TTFT {:.0}ms)",
+                                    timings.ttft_ms
                                 );
                             }
                             AgentEvent::TurnCancelled { reason, .. } => {
@@ -641,10 +671,19 @@ mod tests {
         assert_eq!(default.reasoning_effort, "low");
         let sampling = parse(&["nine-agent", "web", "--muse-sampling"]);
         assert_eq!(sampling.temperature, 1.0);
+        assert_eq!(sampling.min_p, Some(0.0));
         assert_eq!(sampling.reasoning_effort, "low");
-        let effort = parse(&["nine-agent", "--reasoning-effort", "xhigh", "web"]);
+        let effort = parse(&[
+            "nine-agent",
+            "--reasoning-effort",
+            "xhigh",
+            "--max-tokens",
+            "8192",
+            "web",
+        ]);
         assert_eq!(effort.temperature, default.temperature);
         assert_eq!(effort.reasoning_effort, "xhigh");
+        assert_eq!(effort.max_tokens, 8192);
         assert!(Cli::try_parse_from(["nine-agent", "--reasoning-effort", "max", "web"]).is_err());
     }
 

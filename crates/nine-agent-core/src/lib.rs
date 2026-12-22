@@ -12,13 +12,14 @@
 //! - `InferenceBackend` abstraction (`NineCoreBackend`, `OpenAICompatibleBackend`, `MockInferenceBackend`)
 
 pub mod sept;
+pub use nine_context::StructuredSummary;
 pub use sept::{SeptPreferences, SeptProfile};
 
 use anyhow::{anyhow, Result};
 use chrono::{Duration as ChronoDuration, Utc};
 use nine_context::{
     estimate_message_tokens, estimate_text_tokens, verify_tool_call_integrity, BudgetAction,
-    ContextBudgetConfig, ContextManager, StructuredSummary,
+    ContextBudgetConfig, ContextManager,
 };
 use nine_core_client::{
     BackendError, ClientConfig, InferenceBackend, InferencePolicy, LlmClient, NineCoreBackend,
@@ -255,6 +256,28 @@ impl SessionState {
     }
 }
 
+/// Typed errors for context inspection, editing, and turn resend operations.
+#[derive(Debug, Clone)]
+pub enum ContextEditError {
+    Busy,
+    NotFound(String),
+    Invalid(String),
+    Persist(String),
+}
+
+impl std::fmt::Display for ContextEditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => write!(f, "Cannot edit or resend context while a turn is active"),
+            Self::NotFound(m) => write!(f, "{m}"),
+            Self::Invalid(m) => write!(f, "{m}"),
+            Self::Persist(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for ContextEditError {}
+
 fn new_session_id() -> String {
     format!("sess_{}", &uuid::Uuid::new_v4().simple().to_string()[..10])
 }
@@ -422,6 +445,7 @@ impl AgentRuntime {
             let parsed_summary = sum_json
                 .as_deref()
                 .and_then(|j| serde_json::from_str::<StructuredSummary>(j).ok());
+            let inferred_cats = self.infer_categories_from_messages(&msgs);
             map.insert(
                 id.to_string(),
                 SessionState {
@@ -433,7 +457,7 @@ impl AgentRuntime {
                     turn_state: sum.turn_state,
                     active_turn_id: None,
                     unsaved: false,
-                    enabled_categories: BTreeSet::new(),
+                    enabled_categories: inferred_cats,
                     version: 1,
                     created_at: sum.created_at,
                     updated_at: sum.updated_at,
@@ -616,6 +640,348 @@ impl AgentRuntime {
         Ok((sum, st.messages, pending))
     }
 
+    /// Pure read-only snapshot of a session's full context (summary, messages, token budget).
+    pub async fn get_session_context(
+        &self,
+        id: &str,
+    ) -> Result<(
+        SessionSummary,
+        Option<StructuredSummary>,
+        Vec<ChatMessage>,
+        TokenBudgetReport,
+    )> {
+        self.ensure_session_loaded(id).await?;
+        let st = self.session_state(id).await;
+        let sum = st.to_summary(self.config.workspace.to_string_lossy().as_ref());
+        let budget = self.budget_report_for(id).await;
+        Ok((sum, st.summary, st.messages, budget))
+    }
+
+    /// Edits the text content of a single message without altering tool-call pairing metadata.
+    pub async fn update_session_message(
+        &self,
+        id: &str,
+        index: usize,
+        new_content: String,
+    ) -> std::result::Result<Vec<ChatMessage>, ContextEditError> {
+        if self.is_deleted(id).await {
+            return Err(ContextEditError::NotFound(format!(
+                "Session '{id}' was deleted"
+            )));
+        }
+        self.ensure_session_loaded(id)
+            .await
+            .map_err(|e| ContextEditError::NotFound(e.to_string()))?;
+
+        let lock = self.turn_lock_for(id).await;
+        let _guard = lock.try_lock().map_err(|_| ContextEditError::Busy)?;
+
+        let (prev_msg, updated_title, messages) = {
+            let mut map = self.sessions.write().await;
+            let st = map
+                .get_mut(id)
+                .ok_or_else(|| ContextEditError::NotFound(format!("Session '{id}' not found")))?;
+            if st.turn_state.is_active() {
+                return Err(ContextEditError::Busy);
+            }
+            if index >= st.messages.len() {
+                return Err(ContextEditError::Invalid(format!(
+                    "Message index {index} out of range (len={})",
+                    st.messages.len()
+                )));
+            }
+            let target = &mut st.messages[index];
+            if target.role == nine_protocol::Role::User && new_content.trim().is_empty() {
+                return Err(ContextEditError::Invalid(
+                    "User message content cannot be empty".into(),
+                ));
+            }
+            if target.role == nine_protocol::Role::Assistant
+                && new_content.trim().is_empty()
+                && target
+                    .tool_calls
+                    .as_ref()
+                    .map(|v| v.is_empty())
+                    .unwrap_or(true)
+                && target
+                    .reasoning_content
+                    .as_ref()
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+            {
+                return Err(ContextEditError::Invalid(
+                    "Assistant message cannot be completely empty".into(),
+                ));
+            }
+            let prev = target.clone();
+            target.content = Some(new_content);
+            if index == 0 && target.role == nine_protocol::Role::User {
+                st.title = target
+                    .content
+                    .as_deref()
+                    .unwrap_or("New Session")
+                    .chars()
+                    .take(48)
+                    .collect();
+            }
+            st.version = st.version.saturating_add(1);
+            st.updated_at = Utc::now().to_rfc3339();
+            (prev, st.title.clone(), st.messages.clone())
+        };
+
+        if let Err(e) = self.persist_session(id).await {
+            let mut map = self.sessions.write().await;
+            if let Some(st) = map.get_mut(id) {
+                if index < st.messages.len() {
+                    st.messages[index] = prev_msg;
+                }
+            }
+            return Err(ContextEditError::Persist(e.to_string()));
+        }
+
+        self.emit(AgentEvent::SessionUpdated {
+            session_id: id.to_string(),
+            action: "context_edited".into(),
+            title: updated_title,
+        });
+        Ok(messages)
+    }
+
+    /// Replaces the entire message list after verifying tool-call pairing integrity.
+    pub async fn replace_session_messages(
+        &self,
+        id: &str,
+        new_messages: Vec<ChatMessage>,
+    ) -> std::result::Result<Vec<ChatMessage>, ContextEditError> {
+        if self.is_deleted(id).await {
+            return Err(ContextEditError::NotFound(format!(
+                "Session '{id}' was deleted"
+            )));
+        }
+        if !verify_tool_call_integrity(&new_messages) {
+            return Err(ContextEditError::Invalid(
+                "Message list violates tool_call/tool response pairing integrity".into(),
+            ));
+        }
+        self.ensure_session_loaded(id)
+            .await
+            .map_err(|e| ContextEditError::NotFound(e.to_string()))?;
+
+        let lock = self.turn_lock_for(id).await;
+        let _guard = lock.try_lock().map_err(|_| ContextEditError::Busy)?;
+
+        let inferred_cats = self.infer_categories_from_messages(&new_messages);
+        let (prev_messages, prev_cats, prev_title, title) = {
+            let mut map = self.sessions.write().await;
+            let st = map
+                .get_mut(id)
+                .ok_or_else(|| ContextEditError::NotFound(format!("Session '{id}' not found")))?;
+            if st.turn_state.is_active() {
+                return Err(ContextEditError::Busy);
+            }
+            let prev_msgs = std::mem::replace(&mut st.messages, new_messages);
+            let prev_cats = std::mem::replace(&mut st.enabled_categories, inferred_cats);
+            let prev_title = st.title.clone();
+            if st.title == "New Session" {
+                if let Some(first_user) = st
+                    .messages
+                    .iter()
+                    .find(|m| m.role == nine_protocol::Role::User)
+                    .and_then(|m| m.content.as_deref())
+                {
+                    st.title = first_user.chars().take(48).collect();
+                }
+            }
+            st.turn_state = TurnState::Idle;
+            st.version = st.version.saturating_add(1);
+            st.updated_at = Utc::now().to_rfc3339();
+            (prev_msgs, prev_cats, prev_title, st.title.clone())
+        };
+
+        if let Err(e) = self.persist_session(id).await {
+            let mut map = self.sessions.write().await;
+            if let Some(st) = map.get_mut(id) {
+                st.messages = prev_messages;
+                st.enabled_categories = prev_cats;
+                st.title = prev_title;
+            }
+            return Err(ContextEditError::Persist(e.to_string()));
+        }
+
+        self.emit(AgentEvent::SessionUpdated {
+            session_id: id.to_string(),
+            action: "context_replaced".into(),
+            title,
+        });
+        Ok(self.session_state(id).await.messages)
+    }
+
+    /// Updates or clears the structured session summary (`summary_json`).
+    pub async fn update_session_summary(
+        &self,
+        id: &str,
+        summary: Option<StructuredSummary>,
+    ) -> std::result::Result<(Option<StructuredSummary>, u32), ContextEditError> {
+        if self.is_deleted(id).await {
+            return Err(ContextEditError::NotFound(format!(
+                "Session '{id}' was deleted"
+            )));
+        }
+        self.ensure_session_loaded(id)
+            .await
+            .map_err(|e| ContextEditError::NotFound(e.to_string()))?;
+
+        let lock = self.turn_lock_for(id).await;
+        let _guard = lock.try_lock().map_err(|_| ContextEditError::Busy)?;
+
+        let (prev_sum, prev_ver, new_ver, title) = {
+            let mut map = self.sessions.write().await;
+            let st = map
+                .get_mut(id)
+                .ok_or_else(|| ContextEditError::NotFound(format!("Session '{id}' not found")))?;
+            if st.turn_state.is_active() {
+                return Err(ContextEditError::Busy);
+            }
+            let prev_sum = st.summary.clone();
+            let prev_ver = st.summary_version;
+            let next_ver = st.summary_version.saturating_add(1);
+            st.summary = summary.map(|mut s| {
+                s.version = next_ver;
+                s
+            });
+            st.summary_version = next_ver;
+            st.version = st.version.saturating_add(1);
+            st.updated_at = Utc::now().to_rfc3339();
+            (prev_sum, prev_ver, next_ver, st.title.clone())
+        };
+
+        if let Err(e) = self.persist_session(id).await {
+            let mut map = self.sessions.write().await;
+            if let Some(st) = map.get_mut(id) {
+                st.summary = prev_sum;
+                st.summary_version = prev_ver;
+            }
+            return Err(ContextEditError::Persist(e.to_string()));
+        }
+
+        let saved = self.session_state(id).await.summary;
+        self.emit(AgentEvent::SessionUpdated {
+            session_id: id.to_string(),
+            action: "summary_edited".into(),
+            title,
+        });
+        Ok((saved, new_ver))
+    }
+
+    /// Truncates a session back to the target user message (preserving any attached image URLs)
+    /// and persists before returning the prompt text for async re-execution via `run_turn_request`.
+    pub async fn prepare_resend_from_message(
+        &self,
+        id: &str,
+        index: usize,
+        override_content: Option<String>,
+    ) -> std::result::Result<(String, Vec<nine_protocol::FileAttachment>), ContextEditError> {
+        if self.is_deleted(id).await {
+            return Err(ContextEditError::NotFound(format!(
+                "Session '{id}' was deleted"
+            )));
+        }
+        self.ensure_session_loaded(id)
+            .await
+            .map_err(|e| ContextEditError::NotFound(e.to_string()))?;
+
+        let lock = self.turn_lock_for(id).await;
+        let _guard = lock.try_lock().map_err(|_| ContextEditError::Busy)?;
+
+        let (prev_messages, prev_cats, prev_state, prompt_text, attachments, title) = {
+            let mut map = self.sessions.write().await;
+            let st = map
+                .get_mut(id)
+                .ok_or_else(|| ContextEditError::NotFound(format!("Session '{id}' not found")))?;
+            if st.turn_state.is_active() {
+                return Err(ContextEditError::Busy);
+            }
+            let target = st.messages.get(index).ok_or_else(|| {
+                ContextEditError::Invalid(format!(
+                    "Message index {index} out of range (len={})",
+                    st.messages.len()
+                ))
+            })?;
+            if target.role != nine_protocol::Role::User {
+                return Err(ContextEditError::Invalid(
+                    "Resend target must be a user message".into(),
+                ));
+            }
+            let prompt = override_content
+                .unwrap_or_else(|| target.content.clone().unwrap_or_default())
+                .trim()
+                .to_string();
+            if prompt.is_empty() {
+                return Err(ContextEditError::Invalid(
+                    "Resend prompt cannot be empty".into(),
+                ));
+            }
+            let attachments: Vec<nine_protocol::FileAttachment> = target
+                .image_urls
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .enumerate()
+                .map(|(i, url)| nine_protocol::FileAttachment {
+                    id: format!("resent_img_{i}"),
+                    filename: format!("resent_image_{i}.png"),
+                    mime_type: "image/png".into(),
+                    size_bytes: url.len(),
+                    kind: "image".into(),
+                    saved_name: None,
+                    analysis_summary: None,
+                    extracted_text: None,
+                    image_data_url: Some(url.clone()),
+                    learned_doc_id: None,
+                })
+                .collect();
+
+            let truncated = st.messages[..index].to_vec();
+            if !verify_tool_call_integrity(&truncated) {
+                return Err(ContextEditError::Invalid(
+                    "Truncated history violates tool_call pairing integrity".into(),
+                ));
+            }
+            let prev_msgs = std::mem::replace(&mut st.messages, truncated);
+            let inferred_cats = self.infer_categories_from_messages(&st.messages);
+            let prev_cats = std::mem::replace(&mut st.enabled_categories, inferred_cats);
+            let prev_state = st.turn_state;
+            st.turn_state = TurnState::Idle;
+            st.version = st.version.saturating_add(1);
+            st.updated_at = Utc::now().to_rfc3339();
+            (
+                prev_msgs,
+                prev_cats,
+                prev_state,
+                prompt,
+                attachments,
+                st.title.clone(),
+            )
+        };
+
+        if let Err(e) = self.persist_session(id).await {
+            let mut map = self.sessions.write().await;
+            if let Some(st) = map.get_mut(id) {
+                st.messages = prev_messages;
+                st.enabled_categories = prev_cats;
+                st.turn_state = prev_state;
+            }
+            return Err(ContextEditError::Persist(e.to_string()));
+        }
+
+        self.emit(AgentEvent::SessionUpdated {
+            session_id: id.to_string(),
+            action: "context_resent".into(),
+            title,
+        });
+        Ok((prompt_text, attachments))
+    }
+
     pub async fn session_summaries(&self) -> Vec<SessionSummary> {
         let ws = self.config.workspace.to_string_lossy().to_string();
         let mut by_id: HashMap<String, SessionSummary> = HashMap::new();
@@ -777,6 +1143,12 @@ impl AgentRuntime {
             let st = self.session_state(sid).await;
             (st.messages, st.summary)
         };
+        let prev_sum_bytes = prev_sum
+            .as_ref()
+            .and_then(|s| serde_json::to_string(s).ok())
+            .map(|j| j.len())
+            .unwrap_or(0);
+        let had_prev_sum = prev_sum.is_some();
 
         // First tidy huge tool outputs non-destructively
         let _ = ctx_mgr.tidy_large_tool_outputs(sid, &mut msgs, &self.tool_ctx.store)?;
@@ -825,6 +1197,37 @@ impl AgentRuntime {
         };
 
         if !outcome.compacted {
+            // Even when message count is already small, persist normalized/shrunk summary_json!
+            if had_prev_sum && outcome.summary_json.len() < prev_sum_bytes {
+                if let Some(first) = msgs.first_mut() {
+                    if first
+                        .content
+                        .as_deref()
+                        .map(|c| c.starts_with("[Structured Context Summary v"))
+                        .unwrap_or(false)
+                    {
+                        first.content = Some(outcome.summary.to_prompt_block());
+                    }
+                }
+                self.with_session(sid, |st| {
+                    st.messages = msgs;
+                    st.summary = Some(outcome.summary.clone());
+                    st.summary_version = outcome.summary.version;
+                })
+                .await;
+                self.persist_session(sid).await?;
+                self.emit(AgentEvent::SessionUpdated {
+                    session_id: sid.to_string(),
+                    action: "compacted".into(),
+                    title: self.session_state(sid).await.title,
+                });
+                return Ok(format!(
+                    "Normalized bloated summary ({} -> {} bytes, {} messages remaining).",
+                    prev_sum_bytes,
+                    outcome.summary_json.len(),
+                    outcome.remaining_messages
+                ));
+            }
             return Ok(format!(
                 "History is already compact ({} messages).",
                 outcome.remaining_messages
@@ -1208,6 +1611,54 @@ impl AgentRuntime {
             prompt.push('\n');
             prompt.push_str(&rules);
             prompt.push('\n');
+        }
+        prompt
+    }
+
+    fn infer_categories_from_messages(&self, messages: &[ChatMessage]) -> BTreeSet<ToolCategory> {
+        let mut cats = BTreeSet::new();
+        for m in messages {
+            if let Some(tcs) = &m.tool_calls {
+                for tc in tcs {
+                    if let Some(tool) = self.registry.get(&tc.function.name) {
+                        cats.insert(tool.category());
+                    }
+                }
+            }
+            if let Some(name) = m.name.as_deref() {
+                if let Some(tool) = self.registry.get(name) {
+                    cats.insert(tool.category());
+                }
+            }
+        }
+        if !cats.is_empty() {
+            cats.insert(ToolCategory::Core);
+        }
+        cats
+    }
+
+    fn build_system_prompt_for_tools(
+        &self,
+        query: &str,
+        tool_defs: &[nine_protocol::ToolDefinition],
+    ) -> String {
+        let mut prompt = self.build_system_prompt_for_query(query);
+        if tool_defs.is_empty() {
+            prompt.push_str(
+                "\n### Active Tool Access (This Turn)\n\
+                 No tools are attached to this turn. Answer directly in plain text. \
+                 Do NOT emit tool recipient headers (such as `to=run_command`, `to=list_dir`, or `<atem:function_calls>`). \
+                 If live workspace inspection is needed, clearly explain what action or command is required.\n",
+            );
+        } else {
+            let names: Vec<&str> = tool_defs.iter().map(|t| t.function.name.as_str()).collect();
+            prompt.push_str(&format!(
+                "\n### Active Tool Access (This Turn: {} tool(s))\n\
+                 ONLY invoke tools listed here: {}.\n\
+                 Never invent or call an unloaded tool name directly; use `tool_enable_category` if another category is needed.\n",
+                names.len(),
+                names.join(", ")
+            ));
         }
         prompt
     }
@@ -1763,11 +2214,18 @@ impl AgentRuntime {
         let ctx_mgr = ContextManager::new(self.config.context_budget.clone())
             .with_context_limit(caps.max_context_tokens);
 
+        const MAX_INCOMPLETE_RETRIES: usize = 2;
         let mut final_text = String::new();
         let mut last_timings = TurnTimings::default();
         let mut steps = 0usize;
         let mut final_state = TurnState::Completed;
         let mut error_out: Option<String> = None;
+        let mut last_finish_reason: Option<String> = None;
+        let mut incomplete_retries = 0usize;
+        let mut pending_incomplete_reason: Option<String> = None;
+        let mut tool_retry_escalated = false;
+        let mut recovery_note: Option<String> = None;
+        let mut executed_call_ids: BTreeSet<String> = BTreeSet::new();
 
         for step in 0..max_steps {
             if cancel.is_cancelled() || self.is_deleted(&sid).await {
@@ -1775,11 +2233,27 @@ impl AgentRuntime {
                 break;
             }
             steps = step + 1;
-            self.set_turn_state(&sid, &turn_id, TurnState::Running, true, None)
-                .await;
+            if incomplete_retries == 0 {
+                self.set_turn_state(&sid, &turn_id, TurnState::Running, true, None)
+                    .await;
+            }
 
-            // Dynamic tool selection (cached, deterministic order)
-            let extra_cats = self.session_state(&sid).await.enabled_categories;
+            // Recover tool categories from session history so follow-ups ("報告して", "続けて") never drop tools!
+            let inferred_cats = {
+                let st_snap = self.session_state(&sid).await;
+                self.infer_categories_from_messages(&st_snap.messages)
+            };
+            let extra_cats = {
+                let mut merged = self.session_state(&sid).await.enabled_categories;
+                if !inferred_cats.is_empty() && exec_mode != ExecutionMode::Chat {
+                    merged.extend(inferred_cats.iter().copied());
+                    self.with_session(&sid, |st| {
+                        st.enabled_categories.extend(inferred_cats.iter().copied());
+                    })
+                    .await;
+                }
+                merged
+            };
             let selected_cats =
                 ToolRegistry::select_categories(exec_mode, &req.user_input, &extra_cats);
             let tool_defs = self.registry.definitions_for_categories(&selected_cats);
@@ -1865,7 +2339,10 @@ impl AgentRuntime {
                 BudgetAction::None => {}
             }
 
-            let system_prompt = self.build_system_prompt_for_query(&req.user_input);
+            let mut system_prompt = self.build_system_prompt_for_tools(&req.user_input, &tool_defs);
+            if let Some(note) = recovery_note.take() {
+                system_prompt.push_str(&format!("\n### Recovery Instruction\n{note}\n"));
+            }
             let mut request_msgs = vec![ChatMessage::system(system_prompt)];
             request_msgs.extend(self.session_state(&sid).await.messages.iter().cloned());
 
@@ -1905,6 +2382,69 @@ impl AgentRuntime {
                     final_state = TurnState::Cancelled;
                     break;
                 }
+                Err(err)
+                    if err.is_peg_format_error()
+                        && incomplete_retries < MAX_INCOMPLETE_RETRIES
+                        && step + 1 < max_steps =>
+                {
+                    incomplete_retries += 1;
+                    pending_incomplete_reason = Some(format!("peg_format_error: {err}"));
+                    let escalated = !tool_retry_escalated && exec_mode != ExecutionMode::Chat;
+                    if escalated {
+                        tool_retry_escalated = true;
+                        self.with_session(&sid, |st| {
+                            st.enabled_categories.extend([
+                                ToolCategory::Core,
+                                ToolCategory::Filesystem,
+                                ToolCategory::Git,
+                                ToolCategory::Shell,
+                            ]);
+                        })
+                        .await;
+                    }
+                    let reason = format!(
+                        "Model emitted invalid/unmatched tool format ({err}); retry {incomplete_retries}/{MAX_INCOMPLETE_RETRIES}{}",
+                        if escalated { " (escalated coding tool categories)" } else { "" }
+                    );
+                    warn!(session_id = %sid, turn_id = %turn_id, retry = incomplete_retries, escalated = escalated, error = %err, "retrying after peg-native format error");
+                    self.set_turn_state(&sid, &turn_id, TurnState::Retrying, true, Some(reason))
+                        .await;
+                    recovery_note = Some(if escalated {
+                        "Your previous output attempted to call a tool that was not attached, causing a parser error. Coding tools are now attached. Invoke ONLY an attached tool or answer directly to the user.".into()
+                    } else {
+                        "Your previous output did not match the expected message/tool format. Emit either a valid attached tool call or a direct final answer.".into()
+                    });
+                    continue;
+                }
+                Err(BackendError::IncompleteStream {
+                    reason,
+                    finish_reason,
+                    partial_reasoning,
+                    partial_content,
+                }) => {
+                    last_finish_reason = finish_reason.clone();
+                    if incomplete_retries < MAX_INCOMPLETE_RETRIES && step + 1 < max_steps {
+                        incomplete_retries += 1;
+                        pending_incomplete_reason = Some(format!("incomplete_stream: {reason}"));
+                        let r = format!(
+                            "Incomplete SSE stream ({reason}); retry {incomplete_retries}/{MAX_INCOMPLETE_RETRIES}"
+                        );
+                        warn!(session_id = %sid, turn_id = %turn_id, retry = incomplete_retries, rlen = partial_reasoning.len(), clen = partial_content.len(), error = %reason, "retrying after incomplete stream");
+                        self.set_turn_state(&sid, &turn_id, TurnState::Retrying, true, Some(r))
+                            .await;
+                        recovery_note = Some(
+                            "The previous response stream ended prematurely before finishing. Provide a concise final answer or a valid tool call.".into(),
+                        );
+                        continue;
+                    }
+                    final_state = TurnState::IncompleteResponse;
+                    error_out = Some(format!(
+                        "incomplete_stream: {reason} (partial_reasoning={} chars, partial_content={} chars)",
+                        partial_reasoning.len(),
+                        partial_content.len()
+                    ));
+                    break;
+                }
                 Err(e) => {
                     let msg = format!("LLM error: {e}");
                     final_state = TurnState::Failed;
@@ -1918,6 +2458,131 @@ impl AgentRuntime {
             };
 
             last_timings = comp.timings.clone();
+            last_finish_reason = comp.finish_reason.clone();
+
+            let content_empty = comp.content.trim().is_empty();
+            let reasoning_present = !comp.reasoning.trim().is_empty();
+            let finish_length = comp.finish_reason.as_deref() == Some("length");
+
+            // Detect abnormal completions BEFORE ever transitioning to Completed or running broken tool calls!
+            let abnormal_reason: Option<String> = if comp.incomplete_tool_calls {
+                Some(if finish_length {
+                    "incomplete_tool_call_truncated_at_length".into()
+                } else {
+                    "incomplete_or_invalid_tool_call".into()
+                })
+            } else if comp.unparsed_tool_markup {
+                Some("unparsed_tool_call_markup".into())
+            } else if comp.tool_calls.is_empty() && content_empty && reasoning_present {
+                Some(if finish_length {
+                    "reasoning_only_token_limit".into()
+                } else {
+                    "reasoning_only_no_final_or_tool".into()
+                })
+            } else if comp.tool_calls.is_empty() && content_empty && !reasoning_present {
+                Some("empty_response".into())
+            } else if comp.tool_calls.is_empty() && finish_length {
+                Some("truncated_at_token_or_context_limit".into())
+            } else {
+                None
+            };
+
+            if let Some(reason_code) = abnormal_reason {
+                warn!(
+                    session_id = %sid,
+                    turn_id = %turn_id,
+                    step = steps,
+                    reason = %reason_code,
+                    finish_reason = ?comp.finish_reason,
+                    rlen = comp.reasoning.len(),
+                    clen = comp.content.len(),
+                    tc_len = comp.tool_calls.len(),
+                    timings_present = comp.timings.timings_present,
+                    retries = incomplete_retries,
+                    "detected incomplete model response; refusing Completed transition"
+                );
+                // Do not execute broken/truncated tool calls. Retry only LLM completion (zero side-effect replay).
+                if incomplete_retries < MAX_INCOMPLETE_RETRIES
+                    && step + 1 < max_steps
+                    && reason_code != "truncated_at_token_or_context_limit"
+                    && reason_code != "reasoning_only_token_limit"
+                {
+                    incomplete_retries += 1;
+                    pending_incomplete_reason = Some(reason_code.clone());
+                    if reason_code == "unparsed_tool_call_markup"
+                        && !tool_retry_escalated
+                        && exec_mode != ExecutionMode::Chat
+                    {
+                        tool_retry_escalated = true;
+                        self.with_session(&sid, |st| {
+                            st.enabled_categories.extend([
+                                ToolCategory::Core,
+                                ToolCategory::Filesystem,
+                                ToolCategory::Git,
+                                ToolCategory::Shell,
+                            ]);
+                        })
+                        .await;
+                    }
+                    self.set_turn_state(
+                        &sid,
+                        &turn_id,
+                        TurnState::Retrying,
+                        true,
+                        Some(format!(
+                            "{reason_code} (retry {incomplete_retries}/{MAX_INCOMPLETE_RETRIES})"
+                        )),
+                    )
+                    .await;
+                    recovery_note = Some(format!(
+                        "Your previous step ended in `{reason_code}` (finish_reason={:?}) without a complete answer or valid tool call. Do NOT stop after reasoning alone; emit either valid attached tool call(s) or a complete final answer to the user.",
+                        comp.finish_reason
+                    ));
+                    continue;
+                }
+                if !comp.content.is_empty() || !comp.reasoning.is_empty() {
+                    let partial_msg = ChatMessage::assistant(
+                        if comp.content.is_empty() {
+                            None
+                        } else {
+                            Some(comp.content.clone())
+                        },
+                        if comp.reasoning.is_empty() {
+                            None
+                        } else {
+                            Some(comp.reasoning.clone())
+                        },
+                        None,
+                    );
+                    self.with_session(&sid, |st| st.messages.push(partial_msg))
+                        .await;
+                }
+                final_text = comp.content;
+                final_state = TurnState::IncompleteResponse;
+                error_out = Some(reason_code);
+                break;
+            }
+
+            // Reset retry counter after obtaining a valid step response
+            incomplete_retries = 0;
+            pending_incomplete_reason = None;
+
+            let mut unique_tool_calls = Vec::with_capacity(comp.tool_calls.len());
+            let mut seen_in_step: BTreeSet<String> = BTreeSet::new();
+            for tc in comp.tool_calls {
+                if seen_in_step.insert(tc.id.clone()) {
+                    unique_tool_calls.push(tc);
+                } else {
+                    warn!(
+                        session_id = %sid,
+                        turn_id = %turn_id,
+                        call_id = %tc.id,
+                        tool = %tc.function.name,
+                        "dropped duplicate tool_call id within the same assistant step"
+                    );
+                }
+            }
+
             let assistant_msg = ChatMessage::assistant(
                 if comp.content.is_empty() {
                     None
@@ -1929,17 +2594,18 @@ impl AgentRuntime {
                 } else {
                     Some(comp.reasoning.clone())
                 },
-                if comp.tool_calls.is_empty() {
+                if unique_tool_calls.is_empty() {
                     None
                 } else {
-                    Some(comp.tool_calls.clone())
+                    Some(unique_tool_calls.clone())
                 },
             );
 
-            if comp.tool_calls.is_empty() {
+            if unique_tool_calls.is_empty() {
                 self.with_session(&sid, |st| st.messages.push(assistant_msg))
                     .await;
                 final_text = comp.content;
+                final_state = TurnState::Completed;
                 break;
             }
 
@@ -1949,9 +2615,20 @@ impl AgentRuntime {
                 .await;
 
             let mut cancelled_mid_tools = false;
-            for tc in comp.tool_calls {
+            for tc in unique_tool_calls {
                 let tname = tc.function.name.clone();
                 let targs_raw = tc.function.arguments.clone();
+
+                // Guard against duplicate execution of identical call IDs across retries/steps
+                if !executed_call_ids.insert(tc.id.clone()) {
+                    let dup_msg = format!("Skipped duplicate tool call id '{}'", tc.id);
+                    warn!(session_id = %sid, turn_id = %turn_id, call_id = %tc.id, tool = %tname, "prevented duplicate tool execution");
+                    self.with_session(&sid, |st| {
+                        st.messages.push(ChatMessage::tool(tc.id, tname, dup_msg))
+                    })
+                    .await;
+                    continue;
+                }
 
                 if cancel.is_cancelled() || self.is_deleted(&sid).await {
                     cancelled_mid_tools = true;
@@ -2121,6 +2798,13 @@ impl AgentRuntime {
             }
         }
 
+        if final_state == TurnState::Completed {
+            if let Some(reason) = pending_incomplete_reason {
+                final_state = TurnState::IncompleteResponse;
+                error_out = Some(reason);
+            }
+        }
+
         // Cleanup cancellation handle
         self.active_cancels.lock().await.remove(&sid);
 
@@ -2166,6 +2850,27 @@ impl AgentRuntime {
                 let msg = error_out.unwrap_or_else(|| "Turn failed".into());
                 Err(anyhow!(msg))
             }
+            TurnState::IncompleteResponse => {
+                let reason = error_out.unwrap_or_else(|| "incomplete_response".into());
+                self.emit(AgentEvent::TurnIncomplete {
+                    session_id: sid.clone(),
+                    turn_id: turn_id.clone(),
+                    reason,
+                    finish_reason: last_finish_reason,
+                    timings: last_timings.clone(),
+                    steps,
+                    estimated_context_tokens: est_ctx,
+                });
+                Ok(TurnOutcome {
+                    session_id: sid,
+                    turn_id,
+                    state: TurnState::IncompleteResponse,
+                    final_text,
+                    steps,
+                    timings: last_timings,
+                    estimated_context_tokens: est_ctx,
+                })
+            }
             _ => {
                 self.emit(AgentEvent::TurnCompleted {
                     session_id: sid.clone(),
@@ -2210,6 +2915,7 @@ pub fn estimate_tool_schema_tokens(tools: &[nine_protocol::ToolDefinition]) -> u
 mod tests {
     use super::*;
     use nine_core_client::{MockInferenceBackend, MockTurnStep};
+    use nine_protocol::{ToolCall, ToolCallFunction};
 
     fn make_runtime_with_mock(
         tag: &str,
@@ -2280,10 +2986,8 @@ mod tests {
         let mock = MockInferenceBackend::new(vec![
             MockTurnStep {
                 chunks: vec!["chunk1".into(), "chunk2".into(), "chunk3".into()],
-                reasoning: String::new(),
-                tool_calls: Vec::new(),
                 delay_per_chunk_ms: 40,
-                fail_with: None,
+                ..Default::default()
             },
             MockTurnStep {
                 chunks: vec![
@@ -2292,10 +2996,8 @@ mod tests {
                     "slow3".into(),
                     "slow4".into(),
                 ],
-                reasoning: String::new(),
-                tool_calls: Vec::new(),
                 delay_per_chunk_ms: 80,
-                fail_with: None,
+                ..Default::default()
             },
         ]);
         let (dir, rt) = make_runtime_with_mock("switch_del", mock, ApprovalMode::FullAuto);
@@ -2414,10 +3116,8 @@ mod tests {
                 "t4".into(),
                 "t5".into(),
             ],
-            reasoning: String::new(),
-            tool_calls: Vec::new(),
             delay_per_chunk_ms: 80,
-            fail_with: None,
+            ..Default::default()
         }]);
         let (dir, rt) = make_runtime_with_mock("cancel", mock, ApprovalMode::FullAuto);
         let sid = rt.new_session().await;
@@ -2495,10 +3195,8 @@ mod tests {
     async fn test_p0_compaction_during_active_turn_and_persistence_error_notification() {
         let mock = MockInferenceBackend::new(vec![MockTurnStep {
             chunks: vec!["working...".into(), "done!".into()],
-            reasoning: String::new(),
-            tool_calls: Vec::new(),
             delay_per_chunk_ms: 40,
-            fail_with: None,
+            ..Default::default()
         }]);
         let (dir, rt) = make_runtime_with_mock("compact_race", mock, ApprovalMode::FullAuto);
         let sid = rt.new_session().await;
@@ -2641,6 +3339,403 @@ mod tests {
         )
         .unwrap();
         assert!(rt3.recovered_interrupted.is_empty());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_regression_reasoning_only_and_empty_and_length_never_complete() {
+        // 1. Reasoning-only response exhausts bounded retries -> IncompleteResponse (NEVER Completed)
+        let mock = MockInferenceBackend::new(vec![
+            MockTurnStep::reasoning_only("step1 think"),
+            MockTurnStep::reasoning_only("step2 think"),
+            MockTurnStep::reasoning_only("step3 think"),
+        ]);
+        let (dir, rt) = make_runtime_with_mock("reas_only", mock, ApprovalMode::FullAuto);
+        let sid = rt.new_session().await;
+        let mut rx = rt.subscribe();
+        let out = rt
+            .run_turn_request(TurnRequest::new(sid.clone(), "check status"))
+            .await
+            .unwrap();
+        assert_eq!(out.state, TurnState::IncompleteResponse);
+        assert_eq!(
+            rt.session_state(&sid).await.turn_state,
+            TurnState::IncompleteResponse
+        );
+        let mut saw_incomplete = false;
+        let mut saw_completed = false;
+        let mut saw_retrying = false;
+        while let Ok(env) = rx.try_recv() {
+            match env.event {
+                AgentEvent::TurnIncomplete { reason, .. } => {
+                    assert!(reason.contains("reasoning_only"));
+                    saw_incomplete = true;
+                }
+                AgentEvent::TurnCompleted { .. } => saw_completed = true,
+                AgentEvent::TurnStateChanged {
+                    state: TurnState::Retrying,
+                    ..
+                } => saw_retrying = true,
+                _ => {}
+            }
+        }
+        assert!(saw_incomplete && saw_retrying && !saw_completed);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // 2. Empty response -> IncompleteResponse
+        let mock_empty = MockInferenceBackend::new(vec![
+            MockTurnStep::default(),
+            MockTurnStep::default(),
+            MockTurnStep::default(),
+        ]);
+        let (dir2, rt2) = make_runtime_with_mock("empty_resp", mock_empty, ApprovalMode::FullAuto);
+        let sid2 = rt2.new_session().await;
+        let out2 = rt2
+            .run_turn_request(TurnRequest::new(sid2, "hi"))
+            .await
+            .unwrap();
+        assert_eq!(out2.state, TurnState::IncompleteResponse);
+        let _ = std::fs::remove_dir_all(dir2);
+
+        // 3. Context/token limit (finish_reason=length) -> IncompleteResponse immediately
+        let mock_len = MockInferenceBackend::new(vec![MockTurnStep {
+            chunks: vec!["partial answer...".into()],
+            finish_reason: Some("length".into()),
+            ..Default::default()
+        }]);
+        let (dir3, rt3) = make_runtime_with_mock("len_limit", mock_len, ApprovalMode::FullAuto);
+        let sid3 = rt3.new_session().await;
+        let out3 = rt3
+            .run_turn_request(TurnRequest::new(sid3, "long task"))
+            .await
+            .unwrap();
+        assert_eq!(out3.state, TurnState::IncompleteResponse);
+        let _ = std::fs::remove_dir_all(dir3);
+
+        // 4. max_steps == 1 with reasoning-only -> must still be IncompleteResponse (never Completed)
+        let mock_one =
+            MockInferenceBackend::new(vec![MockTurnStep::reasoning_only("only thought")]);
+        let (dir4, rt4) = make_runtime_with_mock("reas_max1", mock_one, ApprovalMode::FullAuto);
+        let sid4 = rt4.new_session().await;
+        let mut req4 = TurnRequest::new(sid4, "hi");
+        req4.max_steps = Some(1);
+        let out4 = rt4.run_turn_request(req4).await.unwrap();
+        assert_eq!(out4.state, TurnState::IncompleteResponse);
+        let _ = std::fs::remove_dir_all(dir4);
+    }
+
+    #[tokio::test]
+    async fn test_regression_content_reasoning_multitool_incomplete_tool_and_stream_cut() {
+        // Final content only -> Completed
+        let (d1, rt1) = make_runtime_with_mock(
+            "final_only",
+            MockInferenceBackend::new(vec![MockTurnStep::text("done")]),
+            ApprovalMode::FullAuto,
+        );
+        let s1 = rt1.new_session().await;
+        assert_eq!(
+            rt1.run_turn_request(TurnRequest::new(s1, "hi"))
+                .await
+                .unwrap()
+                .state,
+            TurnState::Completed
+        );
+        let _ = std::fs::remove_dir_all(d1);
+
+        // Reasoning + Final content -> Completed
+        let (d2, rt2) = make_runtime_with_mock(
+            "reas_final",
+            MockInferenceBackend::new(vec![MockTurnStep {
+                reasoning: "thinking".into(),
+                chunks: vec!["final reply".into()],
+                finish_reason: Some("stop".into()),
+                ..Default::default()
+            }]),
+            ApprovalMode::FullAuto,
+        );
+        let s2 = rt2.new_session().await;
+        let out2 = rt2
+            .run_turn_request(TurnRequest::new(s2, "hi"))
+            .await
+            .unwrap();
+        assert_eq!(out2.state, TurnState::Completed);
+        assert_eq!(out2.final_text, "final reply");
+        let _ = std::fs::remove_dir_all(d2);
+
+        // Reasoning + Multiple tool calls (multi-step) + duplicate call_id guard -> Completed
+        let (d3, rt3) = make_runtime_with_mock(
+            "multi_tool",
+            MockInferenceBackend::new(vec![
+                MockTurnStep {
+                    reasoning: "read both".into(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "tc_1".into(),
+                            kind: "function".into(),
+                            function: ToolCallFunction {
+                                name: "list_dir".into(),
+                                arguments: r#"{"path":"."}"#.into(),
+                            },
+                        },
+                        ToolCall {
+                            id: "tc_2".into(),
+                            kind: "function".into(),
+                            function: ToolCallFunction {
+                                name: "read_file".into(),
+                                arguments: r#"{"path":"a.txt"}"#.into(),
+                            },
+                        },
+                        ToolCall {
+                            id: "tc_1".into(),
+                            kind: "function".into(),
+                            function: ToolCallFunction {
+                                name: "list_dir".into(),
+                                arguments: r#"{"path":"."}"#.into(),
+                            },
+                        },
+                    ],
+                    finish_reason: Some("tool_calls".into()),
+                    ..Default::default()
+                },
+                MockTurnStep {
+                    reasoning: "re-emit duplicate from prior step".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc_1".into(),
+                        kind: "function".into(),
+                        function: ToolCallFunction {
+                            name: "list_dir".into(),
+                            arguments: r#"{"path":"."}"#.into(),
+                        },
+                    }],
+                    finish_reason: Some("tool_calls".into()),
+                    ..Default::default()
+                },
+                MockTurnStep::text("alpha=123"),
+            ]),
+            ApprovalMode::FullAuto,
+        );
+        std::fs::write(d3.join("a.txt"), "alpha=123").unwrap();
+        let s3 = rt3.new_session().await;
+        let out3 = rt3
+            .run_turn_request(TurnRequest::new(s3.clone(), "read files"))
+            .await
+            .unwrap();
+        assert_eq!(out3.state, TurnState::Completed);
+        assert_eq!(out3.steps, 3);
+        let msgs3 = rt3.session_state(&s3).await.messages;
+        assert!(verify_tool_call_integrity(&msgs3));
+        assert!(msgs3.iter().any(|m| m
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("Skipped duplicate")));
+        let _ = std::fs::remove_dir_all(d3);
+
+        // Incomplete tool call (broken JSON) -> NOT executed, retried -> Completed when fixed
+        let (d4, rt4) = make_runtime_with_mock(
+            "broken_tc",
+            MockInferenceBackend::new(vec![
+                MockTurnStep {
+                    tool_calls: vec![ToolCall {
+                        id: "bad_1".into(),
+                        kind: "function".into(),
+                        function: ToolCallFunction {
+                            name: "write_file".into(),
+                            arguments: "{\"path\":\"pwn.txt\",\"content\":\"x".into(),
+                        },
+                    }],
+                    finish_reason: Some("tool_calls".into()),
+                    ..Default::default()
+                },
+                MockTurnStep::text("recovered cleanly"),
+            ]),
+            ApprovalMode::FullAuto,
+        );
+        let s4 = rt4.new_session().await;
+        let out4 = rt4
+            .run_turn_request(TurnRequest::new(s4, "write"))
+            .await
+            .unwrap();
+        assert_eq!(out4.state, TurnState::Completed);
+        assert!(
+            !d4.join("pwn.txt").exists(),
+            "broken tool call must NOT execute"
+        );
+        let _ = std::fs::remove_dir_all(d4);
+
+        // Mid-stream cut (IncompleteStream) -> retried -> IncompleteResponse if exhausted
+        let (d5, rt5) = make_runtime_with_mock(
+            "mid_cut",
+            MockInferenceBackend::new(vec![
+                MockTurnStep {
+                    incomplete_stream_error: Some("eof".into()),
+                    reasoning: "partial".into(),
+                    ..Default::default()
+                },
+                MockTurnStep {
+                    incomplete_stream_error: Some("eof".into()),
+                    ..Default::default()
+                },
+                MockTurnStep {
+                    incomplete_stream_error: Some("eof".into()),
+                    ..Default::default()
+                },
+            ]),
+            ApprovalMode::FullAuto,
+        );
+        let s5 = rt5.new_session().await;
+        let out5 = rt5
+            .run_turn_request(TurnRequest::new(s5, "hi"))
+            .await
+            .unwrap();
+        assert_eq!(out5.state, TurnState::IncompleteResponse);
+        let _ = std::fs::remove_dir_all(d5);
+    }
+
+    #[tokio::test]
+    async fn test_regression_peg_error_escalates_tools_and_history_recovers_categories() {
+        let mock = MockInferenceBackend::new(vec![
+            MockTurnStep {
+                protocol_error: Some(
+                    "The model produced output that does not match the expected peg-native format"
+                        .into(),
+                ),
+                ..Default::default()
+            },
+            MockTurnStep::tool_call("c1", "list_dir", r#"{"path":"."}"#),
+            MockTurnStep::text("reported with tools"),
+        ]);
+        let handle = mock.clone();
+        let (dir, rt) = make_runtime_with_mock("peg_esc", mock, ApprovalMode::FullAuto);
+        let sid = rt.new_session().await;
+        // Short Japanese prompt ("報告して") previously got 0 tools in Auto mode!
+        let out = rt
+            .run_turn_request(TurnRequest::new(sid.clone(), "報告して"))
+            .await
+            .unwrap();
+        assert_eq!(out.state, TurnState::Completed);
+        assert_eq!(out.final_text, "reported with tools");
+        let calls = handle.recorded_calls();
+        assert!(
+            calls[0].tool_names.is_empty(),
+            "first call had 0 tools on fresh greet/report"
+        );
+        assert!(
+            calls[0].messages[0]
+                .content
+                .as_deref()
+                .unwrap_or("")
+                .contains("No tools are attached"),
+            "system prompt must inform model when 0 tools are attached"
+        );
+        assert!(
+            calls[1].tool_names.iter().any(|n| n == "run_command")
+                && calls[1].tool_names.iter().any(|n| n == "list_dir"),
+            "after peg-native error, coding tool categories must be escalated"
+        );
+
+        // Simulate restart: cold-load session from SQLite and verify tools are RECOVERED from history
+        let mock2 = MockInferenceBackend::new(vec![MockTurnStep::text("still has tools")]);
+        let h2 = mock2.clone();
+        let rt2 =
+            AgentRuntime::with_backend(AgentConfig::for_workspace(dir.clone()), Arc::new(mock2))
+                .unwrap();
+        let out2 = rt2
+            .run_turn_request(TurnRequest::new(sid, "報告して"))
+            .await
+            .unwrap();
+        assert_eq!(out2.state, TurnState::Completed);
+        let calls2 = h2.recorded_calls();
+        assert!(
+            calls2[0].tool_names.iter().any(|n| n == "list_dir"),
+            "short follow-up in existing session must retain tool categories inferred from history"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_context_edit_summary_replace_and_resend() {
+        let mock = MockInferenceBackend::new(vec![
+            MockTurnStep::text("first reply"),
+            MockTurnStep::text("second reply"),
+            MockTurnStep::text("resent reply"),
+        ]);
+        let handle = mock.clone();
+        let (dir, rt) = make_runtime_with_mock("ctx_edit", mock, ApprovalMode::FullAuto);
+        let sid = rt.new_session().await;
+
+        rt.run_turn_request(TurnRequest::new(sid.clone(), "orig prompt"))
+            .await
+            .unwrap();
+        rt.run_turn_request(TurnRequest::new(sid.clone(), "follow up"))
+            .await
+            .unwrap();
+        assert_eq!(rt.messages_for(&sid).await.len(), 4);
+
+        // Edit assistant message [1] and user message [0]
+        let msgs = rt
+            .update_session_message(&sid, 1, "edited assistant".into())
+            .await
+            .unwrap();
+        assert_eq!(msgs[1].content.as_deref(), Some("edited assistant"));
+        // Reject empty user edit
+        assert!(matches!(
+            rt.update_session_message(&sid, 0, "   ".into()).await,
+            Err(ContextEditError::Invalid(_))
+        ));
+
+        // Summary update & clear
+        let sum = StructuredSummary {
+            current_objective: "test obj".into(),
+            ..Default::default()
+        };
+        let (saved_sum, ver1) = rt.update_session_summary(&sid, Some(sum)).await.unwrap();
+        assert!(saved_sum.is_some() && ver1 >= 1);
+        let (cleared, ver2) = rt.update_session_summary(&sid, None).await.unwrap();
+        assert!(cleared.is_none() && ver2 > ver1);
+
+        // Replace messages: reject broken tool-call pairing
+        let broken = vec![ChatMessage::tool("orphan", "read_file", "oops")];
+        assert!(matches!(
+            rt.replace_session_messages(&sid, broken).await,
+            Err(ContextEditError::Invalid(_))
+        ));
+
+        // Busy turn lock rejects edits with ContextEditError::Busy
+        {
+            let lock = rt.turn_lock_for(&sid).await;
+            let _held = lock.lock().await;
+            assert!(matches!(
+                rt.update_session_message(&sid, 0, "blocked".into()).await,
+                Err(ContextEditError::Busy)
+            ));
+            assert!(matches!(
+                rt.prepare_resend_from_message(&sid, 0, None).await,
+                Err(ContextEditError::Busy)
+            ));
+        }
+
+        // Resend from index 0 with edited text -> truncates prior turns & re-runs cleanly
+        let (prompt, atts) = rt
+            .prepare_resend_from_message(&sid, 0, Some("edited resend prompt".into()))
+            .await
+            .unwrap();
+        assert_eq!(prompt, "edited resend prompt");
+        assert!(atts.is_empty());
+        assert_eq!(rt.messages_for(&sid).await.len(), 0);
+
+        let mut req = TurnRequest::new(sid.clone(), prompt);
+        req.attachments = atts;
+        let out = rt.run_turn_request(req).await.unwrap();
+        assert_eq!(out.state, TurnState::Completed);
+        assert_eq!(out.final_text, "resent reply");
+        assert_eq!(rt.messages_for(&sid).await.len(), 2);
+        let last_call = handle.recorded_calls().pop().unwrap();
+        assert_eq!(
+            last_call.messages.last().unwrap().content.as_deref(),
+            Some("edited resend prompt")
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

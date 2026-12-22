@@ -179,3 +179,25 @@ select, input, textarea { background: var(--panel); color: var(--text); border: 
 .attach-chip img { width: 22px; height: 22px; object-fit: cover; border-radius: 4px; }
 .attach-chip button { padding: 1px 5px; font-size: 0.68rem; }
 .center-pane.drop-active { outline: 2px dashed var(--accent); outline-offset: -4px; background: rgba(56, 189, 248, 0.05); }
+
+/* --- Message Actions & Context Modal --- */
+.msg-actions { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; margin-top: 6px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,0.06); opacity: 0.8; }
+.msg:hover .msg-actions { opacity: 1; }
+.msg-act-btn { padding: 2px 7px; border-radius: 5px; border: 1px solid rgba(140,162,196,0.28); background: rgba(8,12,20,0.45); color: var(--muted); font-size: 0.71rem; cursor: pointer; font-family: inherit; }
+.msg-act-btn:hover { border-color: var(--accent); color: var(--text); }
+.msg-act-btn.resend:hover { border-color: var(--ok); color: var(--ok); }
+.msg-edit-box { display: grid; gap: 6px; margin-top: 4px; min-width: min(460px, 72vw); }
+.msg-edit-box textarea { width: 100%; font-family: var(--mono); font-size: 0.8rem; min-height: 76px; resize: vertical; }
+.msg-edit-btns { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.ctx-modal-card { width: min(880px, 96vw); max-height: 88vh; display: flex; flex-direction: column; gap: 8px; text-align: left; }
+.ctx-tabs { display: flex; border-bottom: 1px solid var(--border); gap: 2px; }
+.ctx-tab-body { display: none; flex-direction: column; gap: 8px; min-height: 0; flex: 1 1 auto; }
+.ctx-tab-body.active { display: flex; }
+.ctx-scroll-list { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; max-height: 56vh; padding-right: 2px; }
+.ctx-msg-item { background: #0d1526; border: 1px solid var(--border); border-radius: 8px; padding: 8px; display: grid; gap: 6px; }
+.ctx-textarea { width: 100%; min-height: 180px; max-height: 54vh; font-family: var(--mono); font-size: 0.78rem; line-height: 1.45; resize: vertical; }
+.ctx-role { font-family: var(--mono); font-size: 0.72rem; font-weight: 700; padding: 2px 6px; border-radius: 4px; background: var(--panel); border: 1px solid var(--border); }
+.ctx-role.user { color: #7dd3fc; border-color: rgba(56,189,248,0.4); }
+.ctx-role.assistant { color: #a7f3d0; border-color: rgba(52,211,153,0.35); }
+.ctx-role.tool { color: #fde68a; border-color: rgba(251,191,36,0.35); }
+.ctx-role.system { color: #c4b5fd; border-color: rgba(129,140,248,0.4); }

@@ -12,8 +12,8 @@ All figures distinguish **mock/unit** tests from **real hardware** executions. Z
 | `NINE-Agent` | `cargo fmt --all -- --check` | Formatting | **PASS** |
 | `NINE-Agent` | `cargo check --workspace --all-targets` | Compilation | **PASS** |
 | `NINE-Agent` | `cargo clippy --workspace --all-targets -- -D warnings` | Static lint (zero `#[allow]` hacks) | **PASS** (0 warnings) |
-| `NINE-Agent` | `cargo test --workspace` | Unit + integration + **real Kohaku `.blend` & HIVE tests** | **83 passed, 0 failed, 2 ignored** (`nine-agent-core` 24 [incl. 12 HIVE], `nine-cli` 2, `nine-context` 5, `nine-core-client` 7, `nine-memory` 6, `nine-protocol` 2, `nine-tools` 27, `nine-tui` 1, `nine-web` 9) |
-| `NINE-Agent` | `cargo build --workspace --release` | Production binary build | **PASS** (`22.09s`, `21.38 MB`) |
+| `NINE-Agent` | `cargo test --workspace` | Unit + integration + **real Kohaku `.blend`, HIVE & modeling_router tests** | **86 passed, 0 failed, 2 ignored** (`nine-agent-core` 24 [incl. 12 HIVE], `nine-cli` 2, `nine-context` 5, `nine-core-client` 7, `nine-memory` 6, `nine-protocol` 2, `nine-tools` 30 [incl. 3 `modeling_router`], `nine-tui` 1, `nine-web` 9) |
+| `NINE-Agent` | `cargo build --workspace --release` | Production binary build | **PASS** (`39.83s`, `21.41 MB`) |
 | `NINE-Agent` | `node --check crates/nine-web/assets/{app,mobile}.js` | JS syntax validation | **PASS** |
 | `NINE-Agent` | `python skills/procedural-character-modeling/tests/test_presets.py` | Skill preset contract check | **PASS** (`OK`) |
 
@@ -64,3 +64,10 @@ Measured against live `NINE-Core 1.1.0` (`Muse-Glimmer-1.5-30B-INT4-Q4_K`, `BALA
 - **D (3× Ez-8 GLB QA, seq → parallel Blender)**: `2,547 ms → 1,673 ms` (**1.52× speedup**).
 - **E (`team` + live cancel)**: `cancelled` cleanly (`inflight=0`, `active_agents=0`) after 2× `REVISE` uncovered `HR-HIVE-01`.
 - **F (`review`, Unity/VRChat audit)**: `completed`, `164,339 ms`, `72,469` tokens; independently caught fail-open VCC guard (`HR-HIVE-03`).
+
+## 7. Organic Modeling Backends (`SEPT-B005`)
+
+See full comparison tables and Hard Roast review in [docs/modeling/BENCHMARK_REPORT.md](modeling/BENCHMARK_REPORT.md).
+- **BAB `0.5.6` minimal suite**: `11/11 PASS` (`nm=0, bd=0`); **`sand3d 1.8.0` minimal suite**: `8/8 PASS` (`nm=0, bd=0`).
+- **B005-A (5 organic basics)**: `sand3d` uses **2.1×–3.9× fewer est. tokens**; Native `animal_tail`/`limb` left `40`/`32` open edges while BAB & `sand3d` achieved **`0 / 0`** on all 10 runs.
+- **B005-B (Clean Room fox base mesh, no fur)**: Mode B BAB `uniform res=56` (`5.91s`, `10,504` tris, `0/0`), Mode C `sand3d` (`45.58s`, `629` est. tok, `371,202` tris, `0/0`), Mode D Hybrid (`10.72s`, `25,772` tris, `0/0`).

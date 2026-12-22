@@ -14,3 +14,6 @@ docker/searxng/.env
 /research/
 /imoduru/
 /imozuru/
+/benchmarks/
+__pycache__/
+*.pyc

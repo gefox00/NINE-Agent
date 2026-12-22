@@ -44,3 +44,9 @@ This document intentionally lists verified limitations and trade-offs rather tha
    - **Unverified live integrations**: Interactive `unity-mcp` Editor plugins, live VRChat SDK / NDMF compilation, and live VRChat OSC client reception are not yet verified (Unity runs via isolated `-batchmode`).
    - **Raw GLB accessor bounds**: `pipeline_validate_asset` reports raw local accessor bounds without folding node world transforms; use `scripts/ez8_readonly_qa.py --blender-mode` for world-space checks.
    - **WSL2 mirrored Docker loopback**: On WSL2 `networkingMode=mirrored`, `nine-searxng` host port `127.0.0.1:18080` may time out; `web_search.rs` automatically falls back to `docker exec`.
+
+12. **Organic Modeling Backends (`docs/modeling/BENCHMARK_REPORT.md`)**:
+   - **Live LLM run pending (`HR-MODEL-01`)**: `NINE-Core` (`:9191`) was stopped during backend integration; live `Muse-Glimmer-1.5` tool-selection/retry rates with the 3 new `modeling_*` tools remain unmeasured.
+   - **`sand3d` `bpy` isolation & voxel count (`HR-MODEL-02`)**: Direct import inside Steam Blender `5.3.1` emits `SRNA 'Object'` errors, so `sand3d==1.8.0` runs inside `.nine-agent/venvs/sand3d/` (`bpy 5.2.6 LTS`). Tight `blend(r=12)` voxelization produces `371,202` tris on a full fox mesh without decimation.
+   - **Mode D tail polish bug (`HR-MODEL-03`)**: Workbench rendered the Hybrid tail all-white due to GLB re-import material-index handling.
+   - **Out-of-tree GPL-3.0 prerequisite (`HR-MODEL-06`)**: `blender-agent-bridge` is gitignored; users clone it per `docs/modeling/INSTALLATION.md`.

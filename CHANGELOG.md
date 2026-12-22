@@ -2,6 +2,17 @@
 
 All notable changes to Project NINE-Agent are documented in this file.
 
+## [Unreleased] — `feat/organic-modeling-backends` (branched from `main` @ `0a17f6a`)
+
+### Added — SEPT Organic Modeling Backend Integration
+- **Out-of-Tree Backends & MIT stdio MCP Adapters**:
+  - `scripts/bab_shape_mcp.py` (MIT, 6 tools) wrapping out-of-tree `CallMeJones/blender-agent-bridge` v`0.5.6` (`GPL-3.0-or-later`, zero GPL code bundled) inside headless Blender `5.3.1`.
+  - `scripts/sand3d_mcp.py` (MIT, 4 tools) wrapping isolated `Sandflow-ai/sand3d` v`1.8.0` (`Apache-2.0`, `bpy 5.2.6 LTS` venv, 94 public verbs).
+  - `scripts/render_glb_workbench.py` shared 5-angle Workbench renderer + welded/raw `bmesh` manifold QA checker.
+- **Modeling Backend Router & Clean Room Contract (`crates/nine-tools/src/modeling_router.rs`, `.ael/spec/modeling.k`)**: Added `modeling_backend_status`, `modeling_route_task`, and `modeling_compile_semantic` (total tools: **104**), enforcing `generate`/`reference`/`modify`/`assemble`/`reuse` Clean Room rules and 180s cancellable subprocess execution.
+- **Dynamic Skills & RAG Technical Docs**: Added 4 active skills (`organic-modeling`, `procedural-modeling-sand3d`, `modeling-backend-selection`, `mesh-qa`; total: **19** skills, `14` active / `4` validated / `1` draft) and `scripts/ingest_modeling_docs_rag.py` (`collection='modeling_docs'`, 9 docs / 42 chunks).
+- **Benchmarks & Docs**: Added `scripts/run_b005_benchmarks.py` and `docs/modeling/{BACKEND_RESEARCH,INSTALLATION,BACKEND_ARCHITECTURE,TOOL_REFERENCE,BENCHMARK_REPORT}.md` + `docs/modeling/mcp.example.json`. Updated `THIRD_PARTY_NOTICES.md`.
+
 ## [Unreleased] — `main` (merged from `feat/hive-v1`)
 
 ### Added — PROJECT SEPT — HIVE v1 Collaborative Multi-Agent Architecture

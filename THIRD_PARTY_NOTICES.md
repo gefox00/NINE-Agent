@@ -14,6 +14,10 @@ Project NINE-Agent was designed from scratch in Rust after directly inspecting t
    - Reference areas: Automatic file checkpoints & one-click rollback (`/undo`), inline visual screenshot/diff inspection in the UI, and explicit tool-risk approval flows.
 5. **Blender Agent (`huggingface.co/spaces/suvadityamuk/blender-agent`)** — GPL-3.0 (workflow reference only; zero code copied)
    - Reference areas: High-level headless Blender 3D scene agent workflow concepts (persistent `.blend` scenes across turns, evaluated `bmesh` manifold/geometry QA & automated repair loop, orbit-camera still/MP4 rendering, and `.glb`/`.stl`/`.ply`/`.blend` export). NINE-Agent's `crates/nine-tools/src/blender_tools.rs` is an original MIT-licensed clean-room Rust implementation that invokes the user's separately installed Blender CLI executable as an external subprocess.
+6. **Blender Agent Bridge (`CallMeJones/blender-agent-bridge`, v0.5.6)** — GPL-3.0-or-later (out-of-tree only; zero code copied)
+   - Installed separately by the user into gitignored `.nine-agent/backends/blender-agent-bridge/`. `scripts/bab_shape_mcp.py` is an original MIT-licensed stdio MCP adapter that invokes `claude_blender.shape_program*` strictly in headless external Blender subprocesses.
+7. **sand3d (`Sandflow-ai/sand3d`, v1.8.0)** — Apache-2.0
+   - Installed into an isolated Python 3.13 virtual environment (`.nine-agent/venvs/sand3d/`, `bpy 5.2.6 LTS`) and wrapped via `scripts/sand3d_mcp.py` (MIT).
 
 No GPL-licensed source code was copied into this repository.
 

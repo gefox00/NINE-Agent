@@ -1,7 +1,7 @@
 # Project Status — `NINE-Agent` (Sept)
 
-**Updated**: 2026-12-23 (Post HIVE v1 Merge & Cleanup)
-**Branch**: `main` (merged from `feat/hive-v1`; `main` is mainline)
+**Updated**: 2026-12-23 (Post Organic Modeling Backend Integration)
+**Branch**: `feat/organic-modeling-backends` (branched from `main` @ `0a17f6a`)
 
 Classification key:
 - **Implemented and Verified**: code complete and verified by automated tests and/or live hardware run.
@@ -13,9 +13,10 @@ Classification key:
 
 | Area | Status | Evidence / Notes |
 |---|---|---|
-| Session isolation, ContextManager, SQLite v4 reliability, WebSocket replay, cancellation/recovery | **Implemented and Verified** | **83 passed, 0 failed, 2 ignored**, strict clippy 0 warnings |
+| Session isolation, ContextManager, SQLite v4 reliability, WebSocket replay, cancellation/recovery | **Implemented and Verified** | **86 passed, 0 failed, 2 ignored**, strict clippy 0 warnings |
 | Free Keyless Web Search Infrastructure (Option C) | **Implemented and Verified** | `14/16` free keyless providers healthy (`nine-searxng` Docker + `docker exec` WSL2 mirrored fallback + 13 public APIs); `brave`/`tavily` optional unconfigured |
-| Creative Engineering Toolchain Expansion (`creative_tools.rs`, upgraded `mcp_client.rs`) | **Implemented and Verified** | **`101` native tools**, **`15` skills (`10` active / `5` non-active)**, Streamable HTTP/SSE + HF MCP, Unity `2022.3.22f1` & `6000.3.7f1` detected, Blender `5.3.1`; live VCC compile/OSC client untested |
+| Creative Engineering Toolchain Expansion (`creative_tools.rs`, upgraded `mcp_client.rs`) | **Implemented and Verified** | **`104` native tools** (incl. 3 `modeling_*` tools), **`19` skills (`14` active / `4` validated / `1` draft)**, Streamable HTTP/SSE + HF/BAB/`sand3d` MCP, Unity `2022.3.22f1` & `6000.3.7f1` detected, Blender `5.3.1`; live VCC compile/OSC client untested |
+| Organic Modeling Backends (`BAB 0.5.6` out-of-tree + `sand3d 1.8.0` venv + `modeling_router.rs`) | **Implemented and Verified** (open P1/P2s tracked) | BAB **11/11 PASS**, `sand3d` **8/8 PASS**, B005-A/B completed (Mode B uniform `5.91s` / `10.5k` tris, Mode D hybrid `10.72s`, Mode C `629` est. tok / `371k` tris), RAG `modeling_docs` (9 docs / 42 chunks). Live `Muse-Glimmer-1.5` routing test pending (`HR-MODEL-01`) |
 | Inline Chat Image Rendering (`markdown.js`, `/api/workspace-media`) | **Implemented and Verified** | Desktop + Mobile inline image display with traversal guard unit test PASS |
 | **PROJECT SEPT — HIVE v1** (`crates/nine-agent-core/src/hive/`, `hive_routes.rs`, `.ael/spec/hive.k`) | **Implemented and Verified** (open P1s tracked) | 12/12 HIVE tests + live Benchmarks A–F (`single` 0ms, `assisted` PASS, `research` overlapped, Blender 1.52×, `review` caught fail-open VCC bug, live cancel verified). See `docs/hive/HARD_ROAST_REVIEW.md` (`HR-HIVE-01..06`) |
 | VCC user project protection (`creative_tools.rs`) | **Partially Implemented** (P1 defect found) | Bench F caught fail-open when `LOCALAPPDATA`/VCC settings are unreadable (`HR-HIVE-03`); fix pending |

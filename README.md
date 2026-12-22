@@ -2,7 +2,7 @@
 
 **Project NINE-Core**（Windows 11 + NVIDIA デュアル GPU 向けローカル推論エンジン）および任意の OpenAI 互換 API と連携する、**Windows ネイティブ Rust 製ローカル AI エージェント環境（Sept / セプト）**です。
 
-単一ネイティブバイナリ `nine-agent.exe`（9 Crate Cargo Workspace）で、Desktop Web IDE・スマホ対応 PWA・Ratatui TUI・ヘッドレス CLI・永続記憶・ハイブリッド RAG（RRF）・API 不要の無料 Web 検索（14/16 プロバイダ稼働）・ファイル添付/解析/知識登録（モデル重み未更新）・構造化コンテキスト管理・Blender/Unity/VRChat/Hugging Face 連携・**HIVE 協調マルチエージェント（13 役割 / 単一フライト推論共有）**・**101 種の組み込みツール**・**15 スキル（10 active）**を提供します。
+単一ネイティブバイナリ `nine-agent.exe`（9 Crate Cargo Workspace）で、Desktop Web IDE・スマホ対応 PWA・Ratatui TUI・ヘッドレス CLI・永続記憶・ハイブリッド RAG（RRF）・API 不要の無料 Web 検索（14/16 プロバイダ稼働）・ファイル添付/解析/知識登録（モデル重み未更新）・構造化コンテキスト管理・Blender/Unity/VRChat/Hugging Face/BAB SDF/`sand3d` 連携・**HIVE 協調マルチエージェント（13 役割 / 単一フライト推論共有）**・**104 種の組み込みツール**・**19 スキル（14 active / 4 validated / 1 draft）**を提供します。
 
 ---
 
@@ -38,17 +38,23 @@
 - **ストリーミング分割アップロード & 専門解析基盤**（`sept_routes.rs`, `analyzers.rs`）：4 MiB チャンク・最大 128 MiB 再開可能アップロード、ストリーミング SHA-256、マジックバイト実行ファイル拒否、ZIP-Slip/爆弾防御、コードシンボルチャンキング、隔離読取専用 Blender 解析 (`--factory-startup --disable-autoexec`)、`trimesh` CAD/3D 解析（実測/推定分離）、`ffprobe` メディア解析、画像 RGB/EXIF/正直 OCR 判定。
 - **Knowledge Base v4 & RRF Hybrid RAG**（`knowledge.rs`）：スキーマ `v3 → v4` 自動バックアップ付きマイグレーション、FTS5 + CJK 256 次元 + OpenVINO NPU 384 次元ニューラル埋め込み（`NINE-Core /nine/embeddings`）+ エンティティの RRF (`k=60`) 融合、必須 `Citation` 出典、`<untrusted_reference>` XML 隔離、ワークスペース分離、完全カスケード削除。
 - **記憶階層 & 経験学習**（`experience.rs`）：6 認知記憶層、`memory_update` / `memory_forget` / `memory_conflicts`、正規化エラー署名による反復エラー検知と検証済み修正の検索。
-- **Dynamic Skill System & 自己検証ループ**（`skills.rs`, `evaluation.rs`）：`skills/<id>/` 階層・段階的開示（概要検索→必要時のみ `SKILL.md` 読込）・`draft → active` ライフサイクル・権限昇格拒否・`.revisions/` ロールバック、`Plan→Execute→Observe→Evaluate→Diagnose→Repair→Verify→Record` 評価ループ、**15 スキル（10 `active` / 5 非 `active`）**。
+- **Dynamic Skill System & 自己検証ループ**（`skills.rs`, `evaluation.rs`）：`skills/<id>/` 階層・段階的開示（概要検索→必要時のみ `SKILL.md` 読込）・`draft → active` ライフサイクル・権限昇格拒否・`.revisions/` ロールバック、`Plan→Execute→Observe→Evaluate→Diagnose→Repair→Verify→Record` 評価ループ、**19 スキル（14 `active` / 4 `validated` / 1 `draft`）**。
 - **Desktop / Mobile / TUI 管理UI**：スキル管理・経験学習・記憶矛盾・KB v4 ステータス・検索プロバイダ状態・Creative/MCP 統合・HIVE 協調パネルを統合（スラッシュコマンド `/sept`, `/skills`, `/exp`, `/kb`, `/attach`, `/hive` 対応）。
 
 ### Free Keyless Web Search Infrastructure（Option C）
 - **16 プロバイダ登録 / 14 無料キーレス有効（正常稼働確認済み）**（`crates/nine-tools/src/web_search.rs`）：ローカル Docker `nine-searxng`（`127.0.0.1:18080`、WSL2 `mirrored` 時は自動で `docker exec` フォールバック）＋ `qiita`, `zenn`, `hacker_news`, `stackoverflow`, `mdn`, `huggingface`, `github`, `arxiv`, `openalex`, `wikipedia`, `wikimedia_commons`, `wikipedia_images`, `duckduckgo_html`。`brave` / `tavily` は任意設定（未設定時は無効）。
 - **耐障害ルーター**：URL 正規化・重複排除、サーキットブレーカー、指数バックオフ、`<untrusted_reference>` XML 隔離、Bot チャレンジ検知、全プロバイダ失敗時の明示エラー（成功偽装禁止）。
 
-### Creative Engineering Toolchain Expansion（101 ツール / 15 スキル）
+### Creative Engineering Toolchain Expansion（101 → 104 ツール / 19 スキル）
 - **MCP Manager 拡張**（`crates/nine-tools/src/mcp_client.rs`）：`stdio` に加えて **Streamable HTTP / SSE**、`"mcpServers"` エイリアス、公式匿名読取専用 Hugging Face MCP 対応。
 - **Unity / VRChat / HF / Vision / Pipeline / Mech / OSC**（`crates/nine-tools/src/creative_tools.rs`）：Unity 2022.3/6.x 検出・隔離 `-batchmode` 実行、VCC 49 プロジェクト読取専用保護（※fail-open 改善課題あり、`HARD_ROAST_REVIEW.md` 参照）、VRChat アバター監査・アップロード禁止ガード、HF Space 機能探索・ローカル実行性判定、機械的画像評価（VLM 無効時は正直に `evaluated: false`）、OSC ループバック限定。
 - **インライン画像レンダリング**：チャット回答や成果物に含まれるワークスペース画像を `GET /api/workspace-media` 経由で Desktop/Mobile チャットへ安全に表示（ディレクトリトラバーサル拒否）。
+
+### Organic Modeling Backends（`feat/organic-modeling-backends`）
+- **Blender Agent Bridge `0.5.6`**（`GPL-3.0-or-later`, アウトオブツリー隔離）：`scripts/bab_shape_mcp.py`（MIT）経由で Implicit Shape Programs（SDF `uniform` / `adaptive_dual`、8 プリミティブ、6 ツール）をヘッドレス Blender 5.3.1 で実行。
+- **`sand3d 1.8.0`（Sandflow）**（`Apache-2.0`, 専用 Python 3.13 / `bpy 5.2.6 LTS` venv 隔離）：`scripts/sand3d_mcp.py`（MIT）経由で `loft` / `station` / `spline` / `sweep` / `blend` / `branches`（94 verbs, 4 ツール）を実行。
+- **Modeling Backend Router**（`crates/nine-tools/src/modeling_router.rs`, +3 ツール）：`modeling_backend_status` / `modeling_route_task` / `modeling_compile_semantic`、Clean Room 契約（`.ael/spec/modeling.k`）、技術文書 RAG `modeling_docs`（9 文書 / 42 チャンク）、4 スキル（`organic-modeling`, `procedural-modeling-sand3d`, `modeling-backend-selection`, `mesh-qa`）。
+- 詳細：[BACKEND_RESEARCH.md](docs/modeling/BACKEND_RESEARCH.md) / [INSTALLATION.md](docs/modeling/INSTALLATION.md) / [BACKEND_ARCHITECTURE.md](docs/modeling/BACKEND_ARCHITECTURE.md) / [TOOL_REFERENCE.md](docs/modeling/TOOL_REFERENCE.md) / [BENCHMARK_REPORT.md](docs/modeling/BENCHMARK_REPORT.md)
 
 ### PROJECT SEPT — HIVE v1（協調マルチエージェント）
 - **単一モデル共有・単一フライト推論**（`crates/nine-agent-core/src/hive/`）：`AgentRuntime` と同一の `Arc<dyn InferenceBackend>` を全サブエージェントで共有し（モデル重複ロード 0 回）、`NINE-Core parallel=1` 下で優先度付き `InferenceScheduler` により調停。外部ツール実行前に必ず推論スロットを解放し、Web 検索やヘッドレス Blender 等の I/O を並列オーバーラップ。
@@ -84,9 +90,9 @@
 | 機能 | ステータス | 補足 |
 |---|---|---|
 | Desktop Web IDE (`127.0.0.1:9195`) / Mobile PWA (`0.0.0.0:9196`) / Ratatui TUI / Headless `exec` | **実装・検証済み** | 4 インターフェースすべて最新機能対応 |
-| セッション分離・構造化要約・SQLite v4 保護・WS 再同期・中断/復旧・動的ツール選択 | **実装・検証済み** | 83 自動テスト合格（B01–B10 ベンチマークは v0.2.0 時点計測） |
+| セッション分離・構造化要約・SQLite v4 保護・WS 再同期・中断/復旧・動的ツール選択 | **実装・検証済み** | **86 passed, 0 failed, 2 ignored**（B01–B10 ベンチマークは v0.2.0 時点計測） |
 | クロスデバイス承認 UI・GFM Markdown・折りたたみログ・インライン画像表示 | **実装・検証済み** | `node --check`・HTTP 承認 / `workspace-media` 統合テスト合格 |
-| **101 種のネイティブ Rust ツール**（FS/Patch/Git/Shell/Win32 PC-Use/CDP Browser/Research・Web 検索・RAG・知識登録/Memory/Context/MCP/NINE-Core/Blender 3D/Unity・VRChat・HF・Vision・OSC/Sept・Skills・Experience・Eval） | **実装・検証済み** | **83 passed, 0 failed, 2 ignored**（実データ `Kohaku_*.blend` 読取専用検証含む）。Win32 画面撮影は `WinDisc` 時に明示エラー返却。Blender/Unity ツールはローカル実行ファイル必須 |
+| **104 種のネイティブ Rust ツール**（FS/Patch/Git/Shell/Win32 PC-Use/CDP Browser/Research・Web 検索・RAG・知識登録/Memory/Context/MCP/NINE-Core/Blender 3D/Unity・VRChat・HF・Vision・OSC/BAB SDF・`sand3d` ルーター/Sept・Skills・Experience・Eval） | **実装・検証済み** | **86 passed, 0 failed, 2 ignored**（実データ `Kohaku_*.blend`・BAB 11/11・`sand3d` 8/8 検証含む）。Blender/Unity/BAB/`sand3d` はローカル実行環境必須 |
 | 無料キーレス Web 検索（14/16 プロバイダ稼働） | **実装・検証済み** | `nine-searxng` Docker + 13 公開 API。`brave`/`tavily` は任意キー未設定 |
 | **HIVE v1 協調マルチエージェント**（`single`/`assisted`/`research`/`review`/`team`） | **実装・検証済み（課題あり）** | 実機 Bench A–F 実施済み。レビューバリア競合等の P1 課題は [docs/hive/HARD_ROAST_REVIEW.md](docs/hive/HARD_ROAST_REVIEW.md) に記録 |
 | ローカルファースト SQLite v4 ハイブリッド RRF RAG | **実装・検証済み** | 256 次元特徴ハッシュはオフライン軽量フォールバック（日英クロスリンガル R@5 `0.08`）。`NINE-Core` OpenVINO NPU `all-MiniLM-L6-v2`＋適応型再ランク時は 100 クエリで R@5 `0.88`（クロスリンガル `0.80`、同義語 `1.00`、CUDA VRAM `0 MiB`） |
@@ -96,7 +102,7 @@
 
 ---
 
-## 101 種類のネイティブ Rust ツール（11 カテゴリ）
+## 104 種類のネイティブ Rust ツール（11 カテゴリ）
 
 - **Core メタツール (3)**: `tool_search`, `tool_enable_category`, `context_retrieve`（アーカイブ済み原文の再取得）
 - **ファイル操作・パッチ・Undo・解析 (8)**: `read_file`, `write_file`, `edit_file`, `apply_patch`, `list_dir`, `find_files`, `grep_search`, `analyze_file`（編集前に SQLite 永続チェックポイントを自動保存し `/undo` で復元可能。ワークスペース外書き込みは常に拒否）
@@ -108,10 +114,10 @@
 - **永続記憶 (7)**: `memory_store`, `memory_search`, `memory_list`, `memory_delete`, `memory_update`, `memory_forget`, `memory_conflicts`
 - **NINE-Core 制御 (2)**: `nine_core_status`, `nine_core_switch_profile`
 - **MCP クライアント (5)**: `mcp_list_tools`, `mcp_call_tool`, `mcp_status`, `mcp_discover`, `mcp_health_check`（`stdio` / Streamable HTTP / SSE、`"mcpServers"` 互換）
-- **Maker / Blender 3D・Unity・VRChat・Vision・Pipeline・Mech・OSC (18)**: `blender_info`, `blender_execute`, `blender_validate_geometry`, `blender_repair_geometry`, `blender_render`, `blender_export`, `blender_scene_reset`, `unity_detect_env`, `unity_batch_run`, `vcc_list_projects`, `vrc_avatar_audit`, `vrc_world_scaffold`, `vrc_upload_guard`, `vision_eval_image`, `pipeline_validate_asset`, `mech_validate_joints`, `osc_send_state`, `osc_listen_once`
+- **Maker / Blender 3D・Unity・VRChat・Vision・Pipeline・Mech・OSC・Organic Modeling (21)**: `blender_info`, `blender_execute`, `blender_validate_geometry`, `blender_repair_geometry`, `blender_render`, `blender_export`, `blender_scene_reset`, `unity_detect_env`, `unity_batch_run`, `vcc_list_projects`, `vrc_avatar_audit`, `vrc_world_scaffold`, `vrc_upload_guard`, `vision_eval_image`, `pipeline_validate_asset`, `mech_validate_joints`, `osc_send_state`, `osc_listen_once`, `modeling_backend_status`, `modeling_route_task`, `modeling_compile_semantic`
 - **Sept / 添付・KB v4・スキル・経験・評価 (27)**: `attachment_{inspect,extract,preview,list}` (4), `knowledge_{ingest,search,fetch,collections,stats,update,reindex}` (7), `skill_{search,inspect,load,create,update,validate,test,rollback}` (8), `experience_{search,record,verify,compare}` (4), `artifact_{inspect,validate,compare}` (3), `render_compare` (1)
 
-合計: `3 + 8 + 3 + 1 + 7 + 10 + 10 + 7 + 2 + 5 + 18 + 27 = 101`（`GET /api/tools` 実測と一致）。
+合計: `3 + 8 + 3 + 1 + 7 + 10 + 10 + 7 + 2 + 5 + 21 + 27 = 104`（`ToolRegistry::with_default_tools()` およびユニットテストと一致）。
 
 ---
 
@@ -125,16 +131,16 @@ NINE-Agent/
 │   ├── nine-memory/            # SQLite WAL+FTS5, v1->v2->v3->v4 マイグレーション+バックアップ, 記憶/KB v4 RAG/経験/セッション/アーカイブ/チェックポイント
 │   ├── nine-context/           # StructuredSummary, 60/75/90% トークン予算, 動的予算配分, ツール呼び出し不可分グループ, 原文アーカイブ
 │   ├── nine-core-client/       # InferenceBackend (NineCore / OpenAI / Mock), キャンセル対応 SSE, InferencePolicy, aux capabilities
-│   ├── nine-tools/             # 101 ツール (web_search / creative_tools / mcp_client HTTP+SSE / Blender 3D / file_intel / analyzers / skills / eval)
+│   ├── nine-tools/             # 104 ツール (web_search / creative_tools / modeling_router / mcp_client HTTP+SSE / Blender 3D / file_intel / analyzers / skills / eval)
 │   ├── nine-agent-core/        # AgentRuntime, sept.rs, hive/{types,governor,scheduler,dag,workspace,protocol,runtime}.rs, EventHub, 承認TTL, /rag /hive
 │   ├── nine-tui/               # Ratatui TUI (RAII 端末復元, Lag 復旧, Ctrl+X 中断)
 │   ├── nine-web/               # Axum Desktop IDE & Mobile PWA (markdown.js, インライン画像, sept_routes.rs, hive_routes.rs, 承認/RAG/検索/統合/HIVE UI)
 │   └── nine-cli/               # 統一バイナリ `nine-agent.exe` + シークレットマスク付き JSON ログ + doctor
-├── .ael/spec/                  # AEL 設計仕様（hive.k ほか。ael CLI 未導入のため手動照合）
+├── .ael/spec/                  # AEL 設計仕様（hive.k, modeling.k ほか。ael CLI 未導入のため手動照合）
 ├── docker/searxng/             # ローカル SearXNG compose + 設定テンプレート（settings.yml は gitignore）
-├── skills/                     # 15 スキル（10 active / 5 非 active）
-├── docs/                       # 設計書・監査・ベンチマーク・hive/・integrations/
-├── scripts/                    # build.ps1, check.ps1, run_tests.ps1, start_searxng.ps1 ほか
+├── skills/                     # 19 スキル（14 active / 4 validated / 1 draft）
+├── docs/                       # 設計書・監査・ベンチマーク・hive/・integrations/・modeling/
+├── scripts/                    # build.ps1, check.ps1, bab_shape_mcp.py, sand3d_mcp.py, render_glb_workbench.py, ingest_modeling_docs_rag.py ほか
 └── .github/workflows/ci.yml    # Windows & Linux 自動品質ゲート
 ```
 
@@ -216,6 +222,8 @@ cargo build --workspace --release
 - [HIVE Hard Roast レビュー (`docs/hive/HARD_ROAST_REVIEW.md`)](docs/hive/HARD_ROAST_REVIEW.md)
 - [Creative / MCP 統合調査 (`docs/integrations/RESEARCH.md`)](docs/integrations/RESEARCH.md)
 - [Creative / MCP Hard Roast レビュー (`docs/integrations/HARD_ROAST_REVIEW.md`)](docs/integrations/HARD_ROAST_REVIEW.md)
+- [有機造形バックエンド調査 (`docs/modeling/BACKEND_RESEARCH.md`)](docs/modeling/BACKEND_RESEARCH.md)
+- [有機造形ベンチマーク B005-A/B (`docs/modeling/BENCHMARK_REPORT.md`)](docs/modeling/BENCHMARK_REPORT.md)
 - [次期アクション (`docs/NEXT_ACTION.md`)](docs/NEXT_ACTION.md)
 - [ステータス一覧 (`STATUS.md`)](STATUS.md)
 - [変更履歴 (`CHANGELOG.md`)](CHANGELOG.md)

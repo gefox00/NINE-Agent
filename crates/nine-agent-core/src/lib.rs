@@ -11,6 +11,7 @@
 //! - Dynamic tool selection (`ExecutionMode` + mid-turn `tool_enable_category`) without weakening approvals
 //! - `InferenceBackend` abstraction (`NineCoreBackend`, `OpenAICompatibleBackend`, `MockInferenceBackend`)
 
+pub mod hive;
 pub mod sept;
 pub use nine_context::StructuredSummary;
 pub use sept::{SeptPreferences, SeptProfile};

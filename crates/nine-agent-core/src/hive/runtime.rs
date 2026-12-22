@@ -1121,9 +1121,10 @@ impl HiveRuntime {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        let total_steps = max_steps.max(1);
         let sys_prompt = format!(
-            "{}\n\nOutput contract: {}\nNever alter locked acceptance criteria.",
-            profile.system_instructions, profile.output_contract
+            "{}\n\nOutput contract: {}\nStep budget: {} steps max (do NOT run unnecessary workspace/shell probes when the objective can be answered or completed directly). Never alter locked acceptance criteria.",
+            profile.system_instructions, profile.output_contract, total_steps
         );
         let user_prompt = format!(
             "Task ID: {}\nObjective: {}\n\nLocked Acceptance Criteria:\n{}\n\nDependency Context (compact):\n{}",
@@ -1152,8 +1153,15 @@ impl HiveRuntime {
         let mut empty_nudges = 0usize;
         let mut evidence = Vec::new();
         let mut artifact_ids = Vec::new();
+        let mut tools_called: Vec<String> = Vec::new();
 
-        for step in 0..max_steps.max(1) {
+        for step in 0..total_steps {
+            let is_final_step = step + 1 == total_steps && total_steps > 1;
+            if is_final_step && !tools_called.is_empty() {
+                messages.push(ChatMessage::user(
+                    "Final step reached: do NOT call any more tools. Deliver your final grounded answer now based strictly on the evidence collected above.",
+                ));
+            }
             handle.wait_if_paused().await;
             if cancel.is_cancelled() {
                 let _ = handle.record_agent_state(
@@ -1197,10 +1205,15 @@ impl HiveRuntime {
             };
             inf_wait_ms = inf_wait_ms.saturating_add(permit.wait_ms);
 
+            let active_tools: &[ToolDefinition] = if is_final_step && !tools_called.is_empty() {
+                &[]
+            } else {
+                &tool_defs
+            };
             let stream_cb: Box<dyn FnMut(StreamChunk) + Send> = Box::new(|_chunk| {});
             let call_res = self
                 .backend
-                .chat_stream_boxed(&messages, &tool_defs, cancel.clone(), stream_cb)
+                .chat_stream_boxed(&messages, active_tools, cancel.clone(), stream_cb)
                 .await;
             // Release single-flight inference permit IMMEDIATELY before any tool execution!
             drop(permit);
@@ -1295,6 +1308,9 @@ impl HiveRuntime {
                 ));
                 let _ = handle.record_agent_state(&aid, AgentState::WaitingForTool, None);
                 let t_tool = Instant::now();
+                for tc in &completion.tool_calls {
+                    tools_called.push(tc.function.name.clone());
+                }
                 let (tool_msgs, step_ev, step_arts) = self
                     .execute_tool_batch(
                         &handle,
@@ -1308,6 +1324,11 @@ impl HiveRuntime {
                 evidence.extend(step_ev);
                 artifact_ids.extend(step_arts);
                 messages.extend(tool_msgs);
+                if let Ok(mut g) = handle.agents.lock() {
+                    if let Some(snap) = g.get_mut(&aid) {
+                        snap.metadata = json!({ "tools_called": tools_called });
+                    }
+                }
                 let _ = handle.record_agent_state(&aid, AgentState::Running, None);
                 handle.update_agent_metrics(
                     &aid,
@@ -1364,9 +1385,26 @@ impl HiveRuntime {
             };
         }
 
-        let err = format!("max_steps_per_agent ({max_steps}) reached without final output");
+        let err = format!("max_steps_per_agent ({total_steps}) reached without final output");
         let _ = handle.record_agent_state(&aid, AgentState::Failed, Some(err.clone()));
-        AgentResult::failed(&profile, err, t_start.elapsed().as_millis() as u64)
+        AgentResult {
+            agent_id: aid,
+            role: profile.role,
+            task_id: node.task_id,
+            state: AgentState::Failed,
+            summary: format!("Failed: {err}"),
+            evidence,
+            changed_files: vec![],
+            open_issues: vec![err.clone()],
+            artifact_ids,
+            prompt_tokens,
+            completion_tokens,
+            inference_wait_ms: inf_wait_ms,
+            tool_wait_ms,
+            total_ms: t_start.elapsed().as_millis() as u64,
+            error: Some(err),
+            finished_at: Utc::now().to_rfc3339(),
+        }
     }
 
     async fn execute_tool_batch(

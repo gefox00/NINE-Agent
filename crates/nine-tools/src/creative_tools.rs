@@ -1117,12 +1117,14 @@ impl AgentTool for VisionEvalImageTool {
             .map_err(|e| anyhow!("Could not decode PNG '{}': {e}", img_path.display()))?
             .to_rgba8();
         let metrics = compute_image_mechanical_metrics(&img);
+        let mut ref_bytes: Option<Vec<u8>> = None;
 
         let ref_iou =
             if let Some(ref_raw) = args.get("reference_image_path").and_then(|v| v.as_str()) {
                 let rp = ctx.resolve_path(ref_raw, false)?;
                 let rbytes = std::fs::read(&rp)?;
                 let rimg = image::load_from_memory(&rbytes)?.to_rgba8();
+                ref_bytes = Some(rbytes);
                 Some(compute_silhouette_iou(&img, &rimg))
             } else {
                 None
@@ -1148,27 +1150,37 @@ impl AgentTool for VisionEvalImageTool {
 
         if use_vlm && caps.vision_active {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            let prompt = args
+            let mut content: Vec<Value> = Vec::new();
+            let mut prompt = args
                 .get("prompt")
                 .and_then(|v| v.as_str())
-                .unwrap_or("Evaluate silhouette, proportions, symmetry, materials, and visible modeling defects concisely in Japanese.");
+                .unwrap_or("Evaluate silhouette, proportions, symmetry, materials, and visible modeling defects concisely in Japanese.")
+                .to_string();
+            if let Some(rb) = &ref_bytes {
+                let rb64 = base64::engine::general_purpose::STANDARD.encode(rb);
+                prompt = format!(
+                    "{prompt}\n\nTwo images are attached: the FIRST is the reference (target design), the SECOND is the candidate render. Compare the candidate against the reference and judge whether it matches the intended gray fox: large upright ears, narrow muzzle, orange eyes, cream chest/muzzle, black paws and tail tip, sitting posture. Do not call it a rabbit or other animal if it matches the reference fox."
+                );
+                content.push(json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{rb64}") } }));
+            }
+            content.push(json!({ "type": "text", "text": prompt }));
+            content.push(json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{b64}") } }));
             let req_body = json!({
                 "model": ctx.llm_client.config.model,
-                "max_tokens": 1024,
-                "messages": [{
-                    "role": "user",
-                    "content": [
-                        { "type": "text", "text": prompt },
-                        { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{b64}") } }
-                    ]
-                }]
+                "max_tokens": 2048,
+                // Muse-Glimmer (Qwen3-style) defaults to thinking mode: the
+                // whole budget is consumed by reasoning_content and `content`
+                // comes back empty. Disable thinking so the critique lands in
+                // `content` (verified live 2026-12-28 against NINE-Core).
+                "chat_template_kwargs": { "enable_thinking": false },
+                "messages": [{ "role": "user", "content": content }],
             });
             let url = format!(
                 "{}/chat/completions",
                 ctx.llm_client.config.api_base.trim_end_matches('/')
             );
             let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(90))
+                .timeout(Duration::from_secs(180))
                 .build()?;
             match client.post(&url).json(&req_body).send().await {
                 Ok(r) if r.status().is_success() => {
@@ -1176,19 +1188,46 @@ impl AgentTool for VisionEvalImageTool {
                         let txt = v
                             .pointer("/choices/0/message/content")
                             .and_then(|x| x.as_str())
-                            .unwrap_or("");
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if txt.is_empty() {
+                            vlm_status = json!({
+                                "vision_active": true,
+                                "evaluated": false,
+                                "reason": "VLM returned empty critique (HTTP 200 but no content); do not treat as visual evaluation",
+                                "llm_state": caps.llm_state,
+                                "llm_active_model": caps.llm_active_model,
+                                "llm_active_ctx": caps.llm_active_ctx,
+                                "llm_active_profile": caps.llm_active_profile,
+                            });
+                        } else {
+                            vlm_status = json!({
+                                "vision_active": true,
+                                "evaluated": true,
+                                "critique": txt,
+                                "llm_state": caps.llm_state,
+                                "llm_active_model": caps.llm_active_model,
+                                "llm_active_ctx": caps.llm_active_ctx,
+                                "llm_active_profile": caps.llm_active_profile,
+                            });
+                        }
+                    } else {
                         vlm_status = json!({
                             "vision_active": true,
-                            "evaluated": true,
-                            "critique": txt,
+                            "evaluated": false,
+                            "reason": "VLM HTTP 200 but response body was not valid JSON",
                         });
                     }
                 }
                 Ok(r) => {
+                    let status = r.status();
+                    let body_excerpt = r.text().await.unwrap_or_default();
+                    let body_excerpt: String = body_excerpt.chars().take(400).collect();
                     vlm_status = json!({
                         "vision_active": true,
                         "evaluated": false,
-                        "reason": format!("VLM HTTP {}", r.status()),
+                        "reason": format!("VLM HTTP {status}: {body_excerpt}"),
                     });
                 }
                 Err(e) => {

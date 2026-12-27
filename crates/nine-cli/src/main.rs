@@ -73,8 +73,15 @@ struct Cli {
     #[arg(long, global = true)]
     muse_sampling: bool,
 
-    /// Set reasoning effort in chat_template_kwargs independently of sampling
-    #[arg(long, global = true, value_parser = ["low", "medium", "high", "xhigh"])]
+    /// Set reasoning effort in chat_template_kwargs independently of sampling.
+    /// Mirrors NINE-Core's VALID_REASONING_EFFORTS (engine_config.py):
+    /// `none`/`off` disable reasoning, `default` defers to the Core profile
+    /// default, `low`..`xhigh` set the template reasoning strength.
+    #[arg(
+        long,
+        global = true,
+        value_parser = ["default", "none", "off", "low", "medium", "high", "xhigh"]
+    )]
     reasoning_effort: Option<String>,
 
     /// Override completion max_tokens (recommended >= 8192 for --reasoning-effort high|xhigh)
@@ -685,6 +692,16 @@ mod tests {
         assert_eq!(effort.reasoning_effort, "xhigh");
         assert_eq!(effort.max_tokens, 8192);
         assert!(Cli::try_parse_from(["nine-agent", "--reasoning-effort", "max", "web"]).is_err());
+        // Core-valid aliases (engine_config.py VALID_REASONING_EFFORTS) must be accepted
+        // and forwarded verbatim; unknown values stay rejected.
+        for value in ["default", "none", "off", "low", "medium", "high", "xhigh"] {
+            let cfg = parse(&["nine-agent", "--reasoning-effort", value, "web"]);
+            assert_eq!(
+                cfg.reasoning_effort, value,
+                "effort {value} must be forwarded verbatim"
+            );
+        }
+        assert!(Cli::try_parse_from(["nine-agent", "--reasoning-effort", "ultra", "web"]).is_err());
     }
 
     #[test]

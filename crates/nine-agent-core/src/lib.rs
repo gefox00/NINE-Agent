@@ -73,7 +73,7 @@ impl AgentConfig {
             client: ClientConfig::default(),
             approval_mode: ApprovalMode::AutoEdit,
             execution_mode: ExecutionMode::Auto,
-            max_steps: 20,
+            max_steps: 60,
             approval_ttl_secs: 300,
             pinned_memory_token_budget: 1_200,
             context_budget: ContextBudgetConfig::default(),
@@ -2267,6 +2267,7 @@ impl AgentRuntime {
         let mut last_timings = TurnTimings::default();
         let mut steps = 0usize;
         let mut final_state = TurnState::Completed;
+        let mut completed_normally = false;
         let mut error_out: Option<String> = None;
         let mut last_finish_reason: Option<String> = None;
         let mut incomplete_retries = 0usize;
@@ -2654,6 +2655,7 @@ impl AgentRuntime {
                     .await;
                 final_text = comp.content;
                 final_state = TurnState::Completed;
+                completed_normally = true;
                 break;
             }
 
@@ -2844,6 +2846,11 @@ impl AgentRuntime {
                 final_state = TurnState::Cancelled;
                 break;
             }
+        }
+
+        if final_state == TurnState::Completed && !completed_normally {
+            final_state = TurnState::IncompleteResponse;
+            error_out = Some(format!("max_steps_exceeded: {max_steps}"));
         }
 
         if final_state == TurnState::Completed {

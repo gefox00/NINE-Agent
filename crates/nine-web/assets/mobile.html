@@ -227,114 +227,134 @@
       <section id="view-approvals" class="m-view">
         <div class="m-scroll">
           <!-- Pending Approvals Queue -->
+          <div class="m-subtabs">
+          <button class="m-stab active" type="button" onclick="mShowSub('view-approvals', 'queue', this)">承認待ち</button>
+          <button class="m-stab" type="button" onclick="mShowSub('view-approvals', 'policy', this)">ポリシー</button>
+          <button class="m-stab" type="button" onclick="mShowSub('view-approvals', 'prefs', this)">通知</button>
+          <button class="m-stab" type="button" onclick="mShowSub('view-approvals', 'always', this)">常時許可</button>
+          <button class="m-stab" type="button" onclick="mShowSub('view-approvals', 'history', this)">履歴</button>
+        </div>
+        <div id="sub-view-approvals-queue" class="m-subpane active">
           <div class="m-card m-appr-center-card">
-            <div class="m-card-head">
-              <span>🛡 承認待ちキュー <span id="mApprQueueBadge" class="m-pill">0件</span></span>
-              <button class="m-btn xs sec" type="button" onclick="mSyncApprovals(true)">🔄 更新</button>
-            </div>
-            <div id="mApprQueueList" class="m-stack">
-              <div class="m-empty-appr">
-                <div class="m-empty-ico">✅</div>
-                <div class="m-empty-title">現在、承認待ちの操作はありません</div>
-                <div id="mApprPolicyHint" class="m-muted">PC 側またはスマホ側で承認が必要なツールが呼ばれると、ここに即時表示されます。</div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Quick Approval Policy Switcher -->
+                      <div class="m-card-head">
+                        <span>🛡 承認待ちキュー <span id="mApprQueueBadge" class="m-pill">0件</span></span>
+                        <button class="m-btn xs sec" type="button" onclick="mSyncApprovals(true)">🔄 更新</button>
+                      </div>
+                      <div id="mApprQueueList" class="m-stack">
+                        <div class="m-empty-appr">
+                          <div class="m-empty-ico">✅</div>
+                          <div class="m-empty-title">現在、承認待ちの操作はありません</div>
+                          <div id="mApprPolicyHint" class="m-muted">PC 側またはスマホ側で承認が必要なツールが呼ばれると、ここに即時表示されます。</div>
+                        </div>
+                      </div>
+                    </div>
+        </div>
+        <div id="sub-view-approvals-policy" class="m-subpane">
           <div class="m-card">
-            <div class="m-card-head">
-              <span>🔐 承認ポリシー</span>
-              <span id="mPolicyBadge" class="m-pill">auto-edit</span>
-            </div>
-            <div class="m-policy-grid" id="mPolicyGrid">
-              <button class="m-policy-btn" data-mode="suggest" type="button" onclick="mChangeMode('suggest')">
-                <b>suggest</b>
-                <span>都度確認（編集・コマンド・PC操作すべて）</span>
-              </button>
-              <button class="m-policy-btn" data-mode="auto-edit" type="button" onclick="mChangeMode('auto-edit')">
-                <b>auto-edit</b>
-                <span>ファイル編集は自動・コマンド/PC操作は確認</span>
-              </button>
-              <button class="m-policy-btn" data-mode="full-auto" type="button" onclick="mChangeMode('full-auto')">
-                <b>full-auto</b>
-                <span>自律実行（承認プロンプトなし）</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- Mobile Alert Preferences -->
+                      <div class="m-card-head">
+                        <span>🔐 承認ポリシー</span>
+                        <span id="mPolicyBadge" class="m-pill">auto-edit</span>
+                      </div>
+                      <div class="m-policy-grid" id="mPolicyGrid">
+                        <button class="m-policy-btn" data-mode="suggest" type="button" onclick="mChangeMode('suggest')">
+                          <b>suggest</b>
+                          <span>都度確認（編集・コマンド・PC操作すべて）</span>
+                        </button>
+                        <button class="m-policy-btn" data-mode="auto-edit" type="button" onclick="mChangeMode('auto-edit')">
+                          <b>auto-edit</b>
+                          <span>ファイル編集は自動・コマンド/PC操作は確認</span>
+                        </button>
+                        <button class="m-policy-btn" data-mode="full-auto" type="button" onclick="mChangeMode('full-auto')">
+                          <b>full-auto</b>
+                          <span>自律実行（承認プロンプトなし）</span>
+                        </button>
+                      </div>
+                    </div>
+        </div>
+        <div id="sub-view-approvals-prefs" class="m-subpane">
           <div class="m-card">
-            <div class="m-card-head"><span>🔔 スマホ通知・割り込み設定</span></div>
-            <div class="m-pref-list">
-              <label class="m-pref-row">
-                <span>承認到着時にポップアップを自動表示</span>
-                <input id="mPrefAutoPopup" type="checkbox" checked onchange="mSaveApprPrefs()" />
-              </label>
-              <label class="m-pref-row">
-                <span>バイブレーション通知（対応端末）</span>
-                <input id="mPrefVibrate" type="checkbox" checked onchange="mSaveApprPrefs()" />
-              </label>
-              <label class="m-pref-row">
-                <span>通知音（ブラウザ内ビープ）</span>
-                <input id="mPrefSound" type="checkbox" onchange="mSaveApprPrefs(true)" />
-              </label>
-            </div>
-          </div>
-
-          <!-- Always-Approved Tools Management -->
+                      <div class="m-card-head"><span>🔔 スマホ通知・割り込み設定</span></div>
+                      <div class="m-pref-list">
+                        <label class="m-pref-row">
+                          <span>承認到着時にポップアップを自動表示</span>
+                          <input id="mPrefAutoPopup" type="checkbox" checked onchange="mSaveApprPrefs()" />
+                        </label>
+                        <label class="m-pref-row">
+                          <span>バイブレーション通知（対応端末）</span>
+                          <input id="mPrefVibrate" type="checkbox" checked onchange="mSaveApprPrefs()" />
+                        </label>
+                        <label class="m-pref-row">
+                          <span>通知音（ブラウザ内ビープ）</span>
+                          <input id="mPrefSound" type="checkbox" onchange="mSaveApprPrefs(true)" />
+                        </label>
+                      </div>
+                    </div>
+        </div>
+        <div id="sub-view-approvals-always" class="m-subpane">
           <div class="m-card">
-            <div class="m-card-head">
-              <span>★ 常時許可済みツール</span>
-              <button id="mRevokeAllBtn" class="m-btn xs bad" type="button" style="display:none;" onclick="mRevokeAlways('*')">すべて解除</button>
-            </div>
-            <div id="mAlwaysToolsList" class="m-list">
-              <div class="m-muted">常時許可に登録されたツールはありません。</div>
-            </div>
-          </div>
-
-          <!-- Recent Approval History -->
+                      <div class="m-card-head">
+                        <span>★ 常時許可済みツール</span>
+                        <button id="mRevokeAllBtn" class="m-btn xs bad" type="button" style="display:none;" onclick="mRevokeAlways('*')">すべて解除</button>
+                      </div>
+                      <div id="mAlwaysToolsList" class="m-list">
+                        <div class="m-muted">常時許可に登録されたツールはありません。</div>
+                      </div>
+                    </div>
+        </div>
+        <div id="sub-view-approvals-history" class="m-subpane">
           <div class="m-card">
-            <div class="m-card-head"><span>📜 直近の承認ログ</span></div>
-            <div id="mApprHistoryList" class="m-list">
-              <div class="m-muted">まだ承認履歴はありません。</div>
-            </div>
-          </div>
+                      <div class="m-card-head"><span>📜 直近の承認ログ</span></div>
+                      <div id="mApprHistoryList" class="m-list">
+                        <div class="m-muted">まだ承認履歴はありません。</div>
+                      </div>
+                    </div>
+        </div>
+
         </div>
       </section>
 
       <!-- TAB 3: PC REMOTE SCREEN -->
       <section id="view-pc" class="m-view">
         <div class="m-scroll">
+          <div class="m-subtabs">
+          <button class="m-stab active" type="button" onclick="mShowSub('view-pc', 'shot', this)">画面</button>
+          <button class="m-stab" type="button" onclick="mShowSub('view-pc', 'windows', this)">ウィンドウ</button>
+          <button class="m-stab" type="button" onclick="mShowSub('view-pc', 'quick', this)">クイック</button>
+        </div>
+        <div id="sub-view-pc-shot" class="m-subpane active">
           <div class="m-card">
-            <div class="m-card-head">
-              <span>🖥 PC ライブ画面キャプチャ</span>
-              <button id="mShotBtn" class="m-btn sm primary" type="button" onclick="mCapturePc()">📷 今すぐ撮影</button>
-            </div>
-            <div id="mShotMeta" class="m-muted">タップすると LLM を消費せずに現在の PC 画面を PNG 撮影します。</div>
-            <div id="mShotWrap" class="m-shot-wrap" style="display:none;">
-              <img id="mShotImg" src="" alt="PC Screen" onclick="openImgModal(this.src)" />
-              <div class="m-muted" style="text-align:center;margin-top:4px;">画像をタップして全画面拡大</div>
-            </div>
-          </div>
+                      <div class="m-card-head">
+                        <span>🖥 PC ライブ画面キャプチャ</span>
+                        <button id="mShotBtn" class="m-btn sm primary" type="button" onclick="mCapturePc()">📷 今すぐ撮影</button>
+                      </div>
+                      <div id="mShotMeta" class="m-muted">タップすると LLM を消費せずに現在の PC 画面を PNG 撮影します。</div>
+                      <div id="mShotWrap" class="m-shot-wrap" style="display:none;">
+                        <img id="mShotImg" src="" alt="PC Screen" onclick="openImgModal(this.src)" />
+                        <div class="m-muted" style="text-align:center;margin-top:4px;">画像をタップして全画面拡大</div>
+                      </div>
+                    </div>
+        </div>
+        <div id="sub-view-pc-windows" class="m-subpane">
+          <div class="m-card">
+                      <div class="m-card-head">
+                        <span>🪟 開いているウィンドウ</span>
+                        <button class="m-btn sm sec" type="button" onclick="mLoadWindows()">更新</button>
+                      </div>
+                      <pre id="mWinList" class="m-code">「更新」を押すとウィンドウ一覧を取得します。</pre>
+                    </div>
+        </div>
+        <div id="sub-view-pc-quick" class="m-subpane">
+          <div class="m-card">
+                      <div class="m-card-head"><span>⚡ クイック操作（チャットへ送信）</span></div>
+                      <div class="m-grid-2">
+                        <button class="m-btn sec" type="button" onclick="mQuickSwitch('pc_screenshot を撮って開いている画面の内容を要約して')">🖼 画面を解析</button>
+                        <button class="m-btn sec" type="button" onclick="mQuickSwitch('pc_clipboard でクリップボードの中身を確認して')">📋 クリップボード</button>
+                        <button class="m-btn sec" type="button" onclick="mQuickSwitch('git_status と git_diff を確認して変更点を要約して')">🔀 Git 変更確認</button>
+                        <button class="m-btn sec" type="button" onclick="mQuickSwitch('run_command でテストを実行して結果を報告して')">🧪 テスト実行</button>
+                      </div>
+                    </div>
+        </div>
 
-          <div class="m-card">
-            <div class="m-card-head">
-              <span>🪟 開いているウィンドウ</span>
-              <button class="m-btn sm sec" type="button" onclick="mLoadWindows()">更新</button>
-            </div>
-            <pre id="mWinList" class="m-code">「更新」を押すとウィンドウ一覧を取得します。</pre>
-          </div>
-
-          <div class="m-card">
-            <div class="m-card-head"><span>⚡ クイック操作（チャットへ送信）</span></div>
-            <div class="m-grid-2">
-              <button class="m-btn sec" type="button" onclick="mQuickSwitch('pc_screenshot を撮って開いている画面の内容を要約して')">🖼 画面を解析</button>
-              <button class="m-btn sec" type="button" onclick="mQuickSwitch('pc_clipboard でクリップボードの中身を確認して')">📋 クリップボード</button>
-              <button class="m-btn sec" type="button" onclick="mQuickSwitch('git_status と git_diff を確認して変更点を要約して')">🔀 Git 変更確認</button>
-              <button class="m-btn sec" type="button" onclick="mQuickSwitch('run_command でテストを実行して結果を報告して')">🧪 テスト実行</button>
-            </div>
-          </div>
         </div>
       </section>
 
@@ -389,195 +409,208 @@
       <section id="view-control" class="m-view">
         <div class="m-scroll">
           <!-- NINE-Core Live Card -->
+          <div class="m-subtabs">
+          <button class="m-stab active" type="button" onclick="mShowSub('view-control', 'engine', this)">推論</button>
+          <button class="m-stab" type="button" onclick="mShowSub('view-control', 'memory', this)">記憶</button>
+          <button class="m-stab" type="button" onclick="mShowSub('view-control', 'rag', this)">RAG</button>
+          <button class="m-stab" type="button" onclick="mShowSub('view-control', 'quality', this)">品質</button>
+          <button class="m-stab" type="button" onclick="mShowSub('view-control', 'hive', this)">HIVE</button>
+          <button class="m-stab" type="button" onclick="mShowSub('view-control', 'sept', this)">スキル</button>
+          <button class="m-stab" type="button" onclick="mShowSub('view-control', 'sessions', this)">履歴</button>
+          <button class="m-stab" type="button" onclick="mShowSub('view-control', 'kill', this)">停止</button>
+          <button class="m-stab" type="button" onclick="mShowSub('view-control', 'mobile', this)">接続</button>
+        </div>
+        <div id="sub-view-control-engine" class="m-subpane active">
           <div class="m-card">
-            <div class="m-card-head">
-              <span>⚡ NINE-Core 推論エンジン</span>
-              <button class="m-btn xs sec" type="button" onclick="mRefreshState()">更新</button>
-            </div>
-            <div id="mTelBody" class="m-mono m-muted">接続確認中...</div>
-            <div class="m-bars" id="mGpuBars"></div>
-            <div class="m-row" style="margin-top:10px;">
-              <select id="mProfileSel" style="flex:1;">
-                <option value="BALANCED">BALANCED</option>
-                <option value="FAST_DECODE">FAST_DECODE</option>
-                <option value="FAST_PREFILL">FAST_PREFILL</option>
-                <option value="CODING">CODING</option>
-                <option value="AGENTIC">AGENTIC</option>
-                <option value="LONG_CONTEXT">LONG_CONTEXT</option>
-                <option value="LOW_POWER">LOW_POWER</option>
-                <option value="LOW_VRAM">LOW_VRAM</option>
-                <option value="VISION">VISION</option>
-              </select>
-              <button class="m-btn sm primary" type="button" onclick="mSwitchProfile()">切替</button>
-            </div>
-            <div class="m-row" style="margin-top:8px;">
-              <span class="m-muted">実行モード</span>
-              <select id="mExecModeSel" onchange="mChangeExecMode(this.value)" style="flex:1;">
-                <option value="auto">auto (動的ツール選択)</option>
-                <option value="chat">chat (ツールなし)</option>
-                <option value="coding">coding</option>
-                <option value="research">research</option>
-                <option value="desktop">desktop (PC操作)</option>
-                <option value="maker">maker (CAD/製作)</option>
-                <option value="maintenance">maintenance</option>
-                <option value="all_tools">all_tools (全ツール)</option>
-              </select>
-            </div>
-            <div class="m-row" style="margin-top:8px;">
-              <span class="m-muted">承認モード</span>
-              <select id="mModeSel" onchange="mChangeMode(this.value)" style="flex:1;">
-                <option value="suggest">suggest (都度確認)</option>
-                <option value="auto-edit">auto-edit (編集自動)</option>
-                <option value="full-auto">full-auto (自律実行)</option>
-              </select>
-            </div>
-          </div>
-
-          <!-- Memory Bank -->
+                      <div class="m-card-head">
+                        <span>⚡ NINE-Core 推論エンジン</span>
+                        <button class="m-btn xs sec" type="button" onclick="mRefreshState()">更新</button>
+                      </div>
+                      <div id="mTelBody" class="m-mono m-muted">接続確認中...</div>
+                      <div class="m-bars" id="mGpuBars"></div>
+                      <div class="m-row" style="margin-top:10px;">
+                        <select id="mProfileSel" style="flex:1;">
+                          <option value="BALANCED">BALANCED</option>
+                          <option value="FAST_DECODE">FAST_DECODE</option>
+                          <option value="FAST_PREFILL">FAST_PREFILL</option>
+                          <option value="CODING">CODING</option>
+                          <option value="AGENTIC">AGENTIC</option>
+                          <option value="LONG_CONTEXT">LONG_CONTEXT</option>
+                          <option value="LOW_POWER">LOW_POWER</option>
+                          <option value="LOW_VRAM">LOW_VRAM</option>
+                          <option value="VISION">VISION</option>
+                        </select>
+                        <button class="m-btn sm primary" type="button" onclick="mSwitchProfile()">切替</button>
+                      </div>
+                      <div class="m-row" style="margin-top:8px;">
+                        <span class="m-muted">実行モード</span>
+                        <select id="mExecModeSel" onchange="mChangeExecMode(this.value)" style="flex:1;">
+                          <option value="auto">auto (動的ツール選択)</option>
+                          <option value="chat">chat (ツールなし)</option>
+                          <option value="coding">coding</option>
+                          <option value="research">research</option>
+                          <option value="desktop">desktop (PC操作)</option>
+                          <option value="maker">maker (CAD/製作)</option>
+                          <option value="maintenance">maintenance</option>
+                          <option value="all_tools">all_tools (全ツール)</option>
+                        </select>
+                      </div>
+                      <div class="m-row" style="margin-top:8px;">
+                        <span class="m-muted">承認モード</span>
+                        <select id="mModeSel" onchange="mChangeMode(this.value)" style="flex:1;">
+                          <option value="suggest">suggest (都度確認)</option>
+                          <option value="auto-edit">auto-edit (編集自動)</option>
+                          <option value="full-auto">full-auto (自律実行)</option>
+                        </select>
+                      </div>
+                    </div>
+        </div>
+        <div id="sub-view-control-memory" class="m-subpane">
           <div class="m-card">
-            <div class="m-card-head"><span>🧠 永続記憶 (SQLite FTS5)</span></div>
-            <input id="mMemSearch" type="search" placeholder="記憶を検索..." oninput="mLoadMemories()" style="width:100%;margin-bottom:8px;" />
-            <details style="margin-bottom:8px;">
-              <summary class="m-muted" style="cursor:pointer;">＋ 新しい記憶を追加</summary>
-              <div class="m-stack" style="margin-top:8px;">
-                <input id="mMemTitle" type="text" placeholder="タイトル" />
-                <textarea id="mMemContent" rows="2" placeholder="内容（設計ルール・設定・メモなど）"></textarea>
-                <div class="m-row">
-                  <select id="mMemCat" style="flex:1;">
-                    <option value="decision">decision</option>
-                    <option value="fact">fact</option>
-                    <option value="preference">preference</option>
-                    <option value="codebase">codebase</option>
-                    <option value="error_fix">error_fix</option>
-                  </select>
-                  <label class="m-muted"><input id="mMemPin" type="checkbox" checked /> 常時注入</label>
-                  <button class="m-btn sm ok" type="button" onclick="mAddMemory()">保存</button>
-                </div>
-              </div>
-            </details>
-            <div id="mMemList" class="m-list"></div>
-          </div>
-
-          <!-- RAG Knowledge Base -->
+                      <div class="m-card-head"><span>🧠 永続記憶 (SQLite FTS5)</span></div>
+                      <input id="mMemSearch" type="search" placeholder="記憶を検索..." oninput="mLoadMemories()" style="width:100%;margin-bottom:8px;" />
+                      <details style="margin-bottom:8px;">
+                        <summary class="m-muted" style="cursor:pointer;">＋ 新しい記憶を追加</summary>
+                        <div class="m-stack" style="margin-top:8px;">
+                          <input id="mMemTitle" type="text" placeholder="タイトル" />
+                          <textarea id="mMemContent" rows="2" placeholder="内容（設計ルール・設定・メモなど）"></textarea>
+                          <div class="m-row">
+                            <select id="mMemCat" style="flex:1;">
+                              <option value="decision">decision</option>
+                              <option value="fact">fact</option>
+                              <option value="preference">preference</option>
+                              <option value="codebase">codebase</option>
+                              <option value="error_fix">error_fix</option>
+                            </select>
+                            <label class="m-muted"><input id="mMemPin" type="checkbox" checked /> 常時注入</label>
+                            <button class="m-btn sm ok" type="button" onclick="mAddMemory()">保存</button>
+                          </div>
+                        </div>
+                      </details>
+                      <div id="mMemList" class="m-list"></div>
+                    </div>
+        </div>
+        <div id="sub-view-control-rag" class="m-subpane">
           <div class="m-card">
-            <div class="m-card-head">
-              <span>📚 RAG ナレッジベース</span>
-              <span id="mRagCountPill" class="m-pill">0 docs</span>
-            </div>
-            <div class="m-row" style="margin-bottom:8px;">
-              <input id="mRagSearch" type="search" placeholder="RAG を検索..." oninput="mLoadRag()" style="flex:1;" />
-              <select id="mRagColSel" onchange="mLoadRag()" style="max-width:120px;">
-                <option value="">すべて</option>
-              </select>
-            </div>
-            <details style="margin-bottom:8px;">
-              <summary class="m-muted" style="cursor:pointer;">＋ ローカル / Web をRAGへ取込</summary>
-              <div class="m-stack" style="margin-top:8px;">
-                <input id="mRagCol" type="text" placeholder="コレクション名 (既定: default)" />
-                <div class="m-row">
-                  <input id="mRagLocalPath" type="text" placeholder="ローカルパス (例: docs)" style="flex:1;" />
-                  <button class="m-btn sm ok" type="button" onclick="mIngestRagLocal()">📁 取込</button>
-                </div>
-                <div class="m-row">
-                  <input id="mRagWebUrl" type="url" placeholder="Web URL (https://...)" style="flex:1;" />
-                  <button class="m-btn sm primary" type="button" onclick="mIngestRagWeb()">🌐 取込</button>
-                </div>
-                <div class="m-row">
-                  <input id="mRagFileInput" type="file" multiple style="display:none;" onchange="mLearnRagUploadedFiles(this.files); this.value='';" />
-                  <button class="m-btn sm ok" type="button" onclick="document.getElementById('mRagFileInput').click()" style="flex:1;" title="RAG知識ベースへ登録（モデル重みは更新しません）">📚 知識登録</button>
-                  <a class="m-btn sm sec" href="/api/rag/export" style="text-decoration:none;" title="外部LoRA学習用JSONL出力">📤 学習用JSONL</a>
-                </div>
-              </div>
-            </details>
-            <div id="mRagList" class="m-list"></div>
-          </div>
-
-          <!-- Web Search Providers -->
+                      <div class="m-card-head">
+                        <span>📚 RAG ナレッジベース</span>
+                        <span id="mRagCountPill" class="m-pill">0 docs</span>
+                      </div>
+                      <div class="m-row" style="margin-bottom:8px;">
+                        <input id="mRagSearch" type="search" placeholder="RAG を検索..." oninput="mLoadRag()" style="flex:1;" />
+                        <select id="mRagColSel" onchange="mLoadRag()" style="max-width:120px;">
+                          <option value="">すべて</option>
+                        </select>
+                      </div>
+                      <details style="margin-bottom:8px;">
+                        <summary class="m-muted" style="cursor:pointer;">＋ ローカル / Web をRAGへ取込</summary>
+                        <div class="m-stack" style="margin-top:8px;">
+                          <input id="mRagCol" type="text" placeholder="コレクション名 (既定: default)" />
+                          <div class="m-row">
+                            <input id="mRagLocalPath" type="text" placeholder="ローカルパス (例: docs)" style="flex:1;" />
+                            <button class="m-btn sm ok" type="button" onclick="mIngestRagLocal()">📁 取込</button>
+                          </div>
+                          <div class="m-row">
+                            <input id="mRagWebUrl" type="url" placeholder="Web URL (https://...)" style="flex:1;" />
+                            <button class="m-btn sm primary" type="button" onclick="mIngestRagWeb()">🌐 取込</button>
+                          </div>
+                          <div class="m-row">
+                            <input id="mRagFileInput" type="file" multiple style="display:none;" onchange="mLearnRagUploadedFiles(this.files); this.value='';" />
+                            <button class="m-btn sm ok" type="button" onclick="document.getElementById('mRagFileInput').click()" style="flex:1;" title="RAG知識ベースへ登録（モデル重みは更新しません）">📚 知識登録</button>
+                            <a class="m-btn sm sec" href="/api/rag/export" style="text-decoration:none;" title="外部LoRA学習用JSONL出力">📤 学習用JSONL</a>
+                          </div>
+                        </div>
+                      </details>
+                      <div id="mRagList" class="m-list"></div>
+                    </div>
+        </div>
+        <div id="sub-view-control-quality" class="m-subpane">
           <div class="m-card">
-            <div class="m-card-head">
-              <span>🌐 Web 検索プロバイダ</span>
-              <button class="m-btn xs sec" type="button" onclick="mLoadSearchStatus()">更新</button>
-            </div>
-            <div id="mSearchStatusSummary" class="m-muted" style="margin-bottom:6px;">状態取得待ち...</div>
-            <div id="mSearchStatusList" class="m-list"></div>
-          </div>
-
-          <!-- Creative & MCP Integrations -->
+                      <div class="m-card-head">
+                        <span>🌐 Web 検索プロバイダ</span>
+                        <button class="m-btn xs sec" type="button" onclick="mLoadSearchStatus()">更新</button>
+                      </div>
+                      <div id="mSearchStatusSummary" class="m-muted" style="margin-bottom:6px;">状態取得待ち...</div>
+                      <div id="mSearchStatusList" class="m-list"></div>
+                    </div>
           <div class="m-card">
-            <div class="m-card-head">
-              <span>🎛 Creative / MCP 統合</span>
-              <button class="m-btn xs sec" type="button" onclick="mLoadIntegrationsStatus()">更新</button>
-            </div>
-            <div id="mIntegrationsBox" class="m-muted">状態取得待ち...</div>
-          </div>
-
-          <!-- HIVE Multi-Agent -->
+                      <div class="m-card-head">
+                        <span>🎛 Creative / MCP 統合</span>
+                        <button class="m-btn xs sec" type="button" onclick="mLoadIntegrationsStatus()">更新</button>
+                      </div>
+                      <div id="mIntegrationsBox" class="m-muted">状態取得待ち...</div>
+                    </div>
+        </div>
+        <div id="sub-view-control-hive" class="m-subpane">
           <div class="m-card">
-            <div class="m-card-head">
-              <span>🐝 HIVE 協調エージェント</span>
-              <button class="m-btn xs sec" type="button" onclick="mLoadHiveStatus()">更新</button>
-            </div>
-            <div class="m-row" style="gap:6px;margin-bottom:6px;">
-              <select id="mHiveModeSelect" style="flex:1;" onchange="mSetHiveMode(this.value)">
-                <option value="single">single (既定)</option>
-                <option value="assisted">assisted</option>
-                <option value="research">research</option>
-                <option value="review">review</option>
-                <option value="team">team</option>
-              </select>
-              <button class="m-btn xs" type="button" onclick="mRunHiveGoal()">実行</button>
-            </div>
-            <input id="mHiveGoalInput" type="text" placeholder="HIVEゴールを入力..." style="width:100%;margin-bottom:6px;" />
-            <div id="mHiveStatusBox" class="m-muted">状態取得待ち...</div>
-          </div>
-
-          <!-- Sessions -->
+                      <div class="m-card-head">
+                        <span>🐝 HIVE 協調エージェント</span>
+                        <button class="m-btn xs sec" type="button" onclick="mLoadHiveStatus()">更新</button>
+                      </div>
+                      <div class="m-row" style="gap:6px;margin-bottom:6px;">
+                        <select id="mHiveModeSelect" style="flex:1;" onchange="mSetHiveMode(this.value)">
+                          <option value="single">single (既定)</option>
+                          <option value="assisted">assisted</option>
+                          <option value="research">research</option>
+                          <option value="review">review</option>
+                          <option value="team">team</option>
+                        </select>
+                        <button class="m-btn xs" type="button" onclick="mRunHiveGoal()">実行</button>
+                      </div>
+                      <input id="mHiveGoalInput" type="text" placeholder="HIVEゴールを入力..." style="width:100%;margin-bottom:6px;" />
+                      <div id="mHiveStatusBox" class="m-muted">状態取得待ち...</div>
+                    </div>
+        </div>
+        <div id="sub-view-control-sept" class="m-subpane">
           <div class="m-card">
-            <div class="m-card-head">
-              <span>🧩 スキル & 経験 (Sept)</span>
-              <button class="m-btn xs sec" type="button" onclick="mLoadSeptManagers()">更新</button>
-            </div>
-            <div id="mSkillList" class="m-list"></div>
-            <div id="mExpList" class="m-list" style="margin-top:8px;"></div>
-          </div>
-
+                      <div class="m-card-head">
+                        <span>🧩 スキル & 経験 (Sept)</span>
+                        <button class="m-btn xs sec" type="button" onclick="mLoadSeptManagers()">更新</button>
+                      </div>
+                      <div id="mSkillList" class="m-list"></div>
+                      <div id="mExpList" class="m-list" style="margin-top:8px;"></div>
+                    </div>
+        </div>
+        <div id="sub-view-control-sessions" class="m-subpane">
           <div class="m-card">
-            <div class="m-card-head">
-              <span>🕘 セッション履歴</span>
-              <div class="m-row">
-                <button class="m-btn xs sec" type="button" onclick="mClearSession()">新規会話</button>
-                <button class="m-btn xs sec" type="button" onclick="mLoadSessions()">更新</button>
-              </div>
-            </div>
-            <div id="mSessList" class="m-list"></div>
-          </div>
-
-          <!-- Kill Switch Card -->
+                      <div class="m-card-head">
+                        <span>🕘 セッション履歴</span>
+                        <div class="m-row">
+                          <button class="m-btn xs sec" type="button" onclick="mClearSession()">新規会話</button>
+                          <button class="m-btn xs sec" type="button" onclick="mLoadSessions()">更新</button>
+                        </div>
+                      </div>
+                      <div id="mSessList" class="m-list"></div>
+                    </div>
+        </div>
+        <div id="sub-view-control-kill" class="m-subpane">
           <div class="m-card" style="border-color:rgba(248,113,113,.45);">
-            <div class="m-card-head">
-              <span style="color:#fecdd3;">⏻ キルスイッチ（緊急停止・終了）</span>
-            </div>
-            <div class="m-stack" style="gap:8px;">
-              <button class="m-btn warn-btn" type="button" onclick="mEmergencyCancelAll()">⏹ 実行中ターンをすべて即中断</button>
-              <div class="m-grid-2">
-                <button class="m-btn bad" type="button" onclick="mTriggerKill('agent_only')">⏻ Agent 停止</button>
-                <button class="m-btn kill" type="button" onclick="mOpenKillModal()">🛑 全停止...</button>
-              </div>
-            </div>
-          </div>
-
-          <!-- Mobile Access Info / QR / Logout -->
+                      <div class="m-card-head">
+                        <span style="color:#fecdd3;">⏻ キルスイッチ（緊急停止・終了）</span>
+                      </div>
+                      <div class="m-stack" style="gap:8px;">
+                        <button class="m-btn warn-btn" type="button" onclick="mEmergencyCancelAll()">⏹ 実行中ターンをすべて即中断</button>
+                        <div class="m-grid-2">
+                          <button class="m-btn bad" type="button" onclick="mTriggerKill('agent_only')">⏻ Agent 停止</button>
+                          <button class="m-btn kill" type="button" onclick="mOpenKillModal()">🛑 全停止...</button>
+                        </div>
+                      </div>
+                    </div>
+        </div>
+        <div id="sub-view-control-mobile" class="m-subpane">
           <div class="m-card">
-            <div class="m-card-head">
-              <span>📱 スマホ接続・管理</span>
-              <a class="m-btn xs sec" href="/desktop" style="text-decoration:none;">PC版UI</a>
-            </div>
-            <div id="mMobileInfoBox" class="m-muted">読込中...</div>
-            <div id="mQrWrap" class="m-qr-wrap"></div>
-            <div class="m-row" style="margin-top:8px;">
-              <button class="m-btn sm bad" type="button" onclick="mLogout()" style="width:100%;">ログアウト</button>
-            </div>
-          </div>
+                      <div class="m-card-head">
+                        <span>📱 スマホ接続・管理</span>
+                        <a class="m-btn xs sec" href="/desktop" style="text-decoration:none;">PC版UI</a>
+                      </div>
+                      <div id="mMobileInfoBox" class="m-muted">読込中...</div>
+                      <div id="mQrWrap" class="m-qr-wrap"></div>
+                      <div class="m-row" style="margin-top:8px;">
+                        <button class="m-btn sm bad" type="button" onclick="mLogout()" style="width:100%;">ログアウト</button>
+                      </div>
+                    </div>
+        </div>
+
         </div>
       </section>
     </main>

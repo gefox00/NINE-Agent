@@ -2163,11 +2163,27 @@ function mTab(name, btn) {
   }
 }
 
-function mShowCodeSub(name, btn) {
-  document.querySelectorAll(".m-stab").forEach((b) => b.classList.remove("active"));
-  document.querySelectorAll(".m-subpane").forEach((p) => p.classList.remove("active"));
+function mShowSub(view, name, btn) {
+  const prefix = `sub-${view}-`;
+  document.querySelectorAll(`[id^="${prefix}"]`).forEach((p) => p.classList.remove("active"));
+  document.querySelectorAll(".m-stab").forEach((b) => {
+    if (b.closest(`#${view}`)) b.classList.remove("active");
+  });
   if (btn) btn.classList.add("active");
-  document.getElementById(`sub-${name}`).classList.add("active");
+  const pane = document.getElementById(`${prefix}${name}`);
+  if (pane) pane.classList.add("active");
+  if (view === "view-approvals" && name === "queue") mSyncApprovals(false).catch(() => {});
+  if (view === "view-pc" && name === "windows") mLoadWindows();
+}
+
+function mShowCodeSub(name, btn) {
+  const view = btn ? btn.closest(".m-view") : null;
+  const scope = view || document;
+  scope.querySelectorAll(".m-stab").forEach((b) => b.classList.remove("active"));
+  scope.querySelectorAll(".m-subpane").forEach((p) => p.classList.remove("active"));
+  if (btn) btn.classList.add("active");
+  const pane = document.getElementById(`sub-${name}`);
+  if (pane) pane.classList.add("active");
   if (name === "diff") mLoadGitDiff();
   if (name === "undo") mRefreshState();
 }

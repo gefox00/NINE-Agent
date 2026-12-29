@@ -14,7 +14,7 @@ pub const DEFAULT_JAPANESE_NAME: &str = "セプト";
 pub const DEFAULT_AGENT_ID: &str = "sept";
 pub const DEFAULT_ROLE: &str = "Local Autonomous Engineering Agent";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeptPreferences {
     #[serde(default = "default_display_name")]
     pub display_name: String,
@@ -133,6 +133,17 @@ impl SeptProfile {
         }
     }
 
+    /// In-memory default profile (no disk I/O). Used by AgentProfile::sept().
+    pub fn default_profile() -> Self {
+        Self {
+            profile_dir: PathBuf::new(),
+            identity: DEFAULT_IDENTITY_MD.trim().to_string(),
+            personality: DEFAULT_PERSONALITY_MD.trim().to_string(),
+            instructions: DEFAULT_INSTRUCTIONS_MD.trim().to_string(),
+            preferences: SeptPreferences::default(),
+        }
+    }
+
     /// Formats the explicit prompt precedence block.
     /// Precedence (highest to lowest):
     /// 1. System Safety & Approval Policy (enforced in Rust code, immutable by profile)
@@ -164,6 +175,53 @@ impl SeptProfile {
         } else {
             combined
         }
+    }
+}
+
+/// Generic agent profile (P1 generalization of `SeptProfile`).
+/// `SeptProfile` remains the file-backed profile; `AgentProfile` is the
+/// in-memory, id-keyed view used by the Jane self-improvement loop.
+/// Safety invariant (same as `SeptProfile`): a profile NEVER grants tool
+/// permissions, NEVER alters `ApprovalMode`, and NEVER bypasses approval gates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentProfile {
+    pub id: String,
+    pub identity: String,
+    pub personality: String,
+    pub instructions: String,
+    pub preferences: SeptPreferences,
+}
+
+impl AgentProfile {
+    pub fn from_sept_profile(p: &SeptProfile) -> Self {
+        Self {
+            id: p.preferences.agent_id.clone(),
+            identity: p.identity.clone(),
+            personality: p.personality.clone(),
+            instructions: p.instructions.clone(),
+            preferences: p.preferences.clone(),
+        }
+    }
+
+    pub fn sept() -> Self {
+        Self::from_sept_profile(&SeptProfile::default_profile())
+    }
+
+    pub fn jane() -> Self {
+        Self {
+            id: "jane".to_string(),
+            identity: "You are Jane, Sept's self-improvement assistant. You propose changes to NINE-Agent itself; you never apply them directly.".to_string(),
+            personality: "Precise, evidence-driven, and conservative. You cite file paths and test results, and you prefer small, reversible proposals over sweeping rewrites.".to_string(),
+            instructions: "1. Observe: inspect the workspace, git status, and recent test results before proposing anything.\n2. Diagnose: state the root cause with evidence (file:line, failing test, or measured metric).\n3. Propose: write a proposal to .nine-agent/proposals/ with scope, risk, and verification steps. Do not edit source files.\n4. Verify: only after explicit human approval may a proposal be implemented in an isolated worktree and checked with fmt/clippy/test.\n5. Learn: record both successes and failures in Experience.\nNever grant permissions, never push to remotes, never copy GPL code, and never hold locks across I/O.".to_string(),
+            preferences: SeptPreferences::default(),
+        }
+    }
+
+    pub fn system_prompt(&self) -> String {
+        format!(
+            "{}\n\n{}\n\n{}",
+            self.identity, self.personality, self.instructions
+        )
     }
 }
 

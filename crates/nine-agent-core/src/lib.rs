@@ -12,9 +12,11 @@
 //! - `InferenceBackend` abstraction (`NineCoreBackend`, `OpenAICompatibleBackend`, `MockInferenceBackend`)
 
 pub mod hive;
+pub mod jane;
 pub mod sept;
+pub use jane::{Jane, Proposal};
 pub use nine_context::StructuredSummary;
-pub use sept::{SeptPreferences, SeptProfile};
+pub use sept::{AgentProfile, SeptPreferences, SeptProfile};
 
 use anyhow::{anyhow, Result};
 use chrono::{Duration as ChronoDuration, Utc};

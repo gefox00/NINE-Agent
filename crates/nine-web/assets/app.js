@@ -1243,7 +1243,7 @@ function handleEvent(ev) {
       const doneLine = `完了 (${ev.steps} step | ${tpsLbl} | TTFT ${(t.ttft_ms || 0).toFixed(0)}ms${acc} | ctx ~${ev.estimated_context_tokens} tok)`;
       reloadSessionSnapshot(activeSessionId, true)
         .catch(() => {})
-        .finally(() => appendMsg("info", doneLine));
+        .finally(() => { appendMsg("info", doneLine); showCompletionActions(); });
       refreshState().catch(() => {});
       loadMemories().catch(() => {});
       loadRag().catch(() => {});
@@ -1599,12 +1599,58 @@ async function doCompact() {
 }
 
 function showLeft(tab, btn) {
-  document.querySelectorAll(".ptab").forEach((b) => b.classList.remove("active"));
-  document.querySelectorAll(".pane-body").forEach((p) => p.classList.remove("active"));
-  if (btn) btn.classList.add("active");
-  document.getElementById(`left-${tab}`).classList.add("active");
+  const pane = btn ? btn.closest(".pane") : null;
+  const tabs = pane ? pane.querySelectorAll(".ptab") : document.querySelectorAll(".left-pane .ptab");
+  const bodies = pane ? pane.querySelectorAll(".pane-body") : document.querySelectorAll(".left-pane .pane-body");
+  tabs.forEach((b) => { b.classList.remove("active"); b.setAttribute("aria-selected", "false"); });
+  bodies.forEach((p) => p.classList.remove("active"));
+  if (btn) { btn.classList.add("active"); btn.setAttribute("aria-selected", "true"); }
+  const body = document.getElementById(`left-${tab}`);
+  if (body) body.classList.add("active");
   if (tab === "sessions") loadSessions();
   if (tab === "tools") loadTools();
+}
+
+function switchRightPane(tab, btn) {
+  const pane = btn ? btn.closest(".pane") : null;
+  const tabs = pane ? pane.querySelectorAll(".ptab") : document.querySelectorAll(".right-pane .ptab");
+  const bodies = pane ? pane.querySelectorAll(".pane-body") : document.querySelectorAll(".right-pane .pane-body");
+  tabs.forEach((b) => { b.classList.remove("active"); b.setAttribute("aria-selected", "false"); });
+  bodies.forEach((p) => p.classList.remove("active"));
+  if (btn) { btn.classList.add("active"); btn.setAttribute("aria-selected", "true"); }
+  const body = document.getElementById(`rp-${tab}`);
+  if (body) body.classList.add("active");
+  if (tab === "memory") loadMemories().catch(() => {});
+  if (tab === "rag") loadRag().catch(() => {});
+  if (tab === "hive") loadHiveStatus().catch(() => {});
+  if (tab === "engine") refreshState().catch(() => {});
+}
+
+async function resumeSession(id) {
+  const sid = id || activeSessionId;
+  if (!sid || isTurnActive(activeTurnState)) return;
+  const r = await apiFetch(`/api/sessions/${encodeURIComponent(sid)}/resume`, { method: "POST" }).then((x) => x.json()).catch(() => ({ ok: false }));
+  if (r.ok) {
+    activeSessionId = r.session?.id || sid;
+    if (typeof r.latest_seq === "number" && r.latest_seq > lastSeq) lastSeq = r.latest_seq;
+    if (Array.isArray(r.messages)) renderMessageHistory(r.messages);
+    updateTurnState("idle");
+    appendMsg("info", `↻ セッション ${activeSessionId} を再開しました。`);
+    loadSessions().catch(() => {});
+  } else {
+    appendMsg("error", `再開に失敗しました: ${r.error || "不明なエラー"}`);
+  }
+}
+
+function showCompletionActions() {
+  const log = document.getElementById("chatLog");
+  if (!log || !activeSessionId) return;
+  document.querySelectorAll(".completion-actions").forEach((el) => el.remove());
+  const bar = document.createElement("div");
+  bar.className = "completion-actions";
+  bar.innerHTML = `<span class="muted">完了</span> <button class="btn sm sec" type="button" onclick="resumeSession()">↻ 再開</button>`;
+  log.appendChild(bar);
+  log.scrollTop = log.scrollHeight;
 }
 
 async function loadFiles(dir) {
@@ -1614,7 +1660,7 @@ async function loadFiles(dir) {
   list.innerHTML = (data.entries || []).map((e) => {
     const safePath = escJsStr(e.path);
     const fn = e.is_dir ? `loadFiles('${safePath}')` : `previewFile('${safePath}')`;
-    return `<div class="item mono" onclick="${fn}">${e.is_dir ? "📁" : "📄"} ${escHtml(e.name)}</div>`;
+    return `<div class="item mono" data-file-path="${escHtml(e.path)}" onclick="${fn}">${e.is_dir ? "📁" : "📄"} ${escHtml(e.name)}</div>`;
   }).join("");
 }
 
@@ -2244,3 +2290,62 @@ async function loadHiveTeamDetail(teamId) {
 }
 
 setTimeout(() => { if (!authRequired) loadSeptExtras(); }, 1500);
+
+// --- Path context menu: right-click a file path -> open in Explorer ---
+const PATH_RE = /(?:[A-Za-z]:[\\/]|\.{1,2}[\\/]|\/)[^\s"'`<>|]+|(?:[\w.\-]+[\\/])+\w+\.[A-Za-z0-9]{1,10}/g;
+function detectPathAtPoint(x, y) {
+  const el = document.elementFromPoint(x, y);
+  if (!el) return null;
+  const marked = el.closest("[data-file-path]");
+  if (marked) return marked.getAttribute("data-file-path");
+  const range = document.caretRangeFromPoint ? document.caretRangeFromPoint(x, y) : null;
+  if (range && range.startContainer.nodeType === 3) {
+    const text = range.startContainer.textContent || "";
+    const offset = range.startOffset;
+    PATH_RE.lastIndex = 0;
+    let m;
+    while ((m = PATH_RE.exec(text)) !== null) {
+      if (offset >= m.index && offset <= m.index + m[0].length) {
+        return m[0].replace(/[),.;:!?。、」』）\]】]+$/, "");
+      }
+    }
+  }
+  return null;
+}
+async function openPathInExplorer(path) {
+  try {
+    const r = await apiFetch("/api/files/open", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path }),
+    }).then((x) => x.json());
+    if (!r.ok) appendMsg("error", `エクスプローラーで開けませんでした: ${r.error || "不明なエラー"}`);
+  } catch (e) {
+    appendMsg("error", `エクスプローラーで開けませんでした: ${e.message || e}`);
+  }
+}
+function closePathMenu() {
+  document.querySelectorAll(".path-menu").forEach((el) => el.remove());
+}
+document.addEventListener("contextmenu", (ev) => {
+  const path = detectPathAtPoint(ev.clientX, ev.clientY);
+  if (!path) return;
+  ev.preventDefault();
+  closePathMenu();
+  const menu = document.createElement("div");
+  menu.className = "path-menu";
+  menu.innerHTML = `<button type="button" data-act="open">📂 エクスプローラーで開く</button><button type="button" data-act="copy">📋 パスをコピー</button>`;
+  menu.style.left = `${Math.min(ev.clientX, window.innerWidth - 220)}px`;
+  menu.style.top = `${Math.min(ev.clientY, window.innerHeight - 90)}px`;
+  document.body.appendChild(menu);
+  menu.addEventListener("click", async (e) => {
+    const act = e.target.closest("button")?.dataset.act;
+    closePathMenu();
+    if (act === "open") await openPathInExplorer(path);
+    else if (act === "copy") await copyTextToClipboard(path, "パス");
+  });
+});
+document.addEventListener("click", (ev) => {
+  if (!ev.target.closest(".path-menu")) closePathMenu();
+});
+document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closePathMenu(); });

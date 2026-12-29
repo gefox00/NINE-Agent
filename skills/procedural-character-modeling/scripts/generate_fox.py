@@ -250,7 +250,7 @@ def build_fox(preset: dict[str, Any], subsurf_levels: int = 1) -> tuple[dict[str
 
     # Optional cycle-refinement overrides
     eye_scale = float(preset.get("eye_scale", 1.50))
-    ear_spread = float(preset.get("ear_spread", 0.068))
+    ear_spread = float(preset.get("ear_spread", 0.082))
     ear_tilt_x = float(preset.get("ear_tilt_x", 0.28))
     ruff_bulge = float(preset.get("ruff_bulge", 0.86))
     tail_belly_mul = float(preset.get("tail_belly_mul", 0.82))
@@ -375,10 +375,10 @@ def build_fox(preset: dict[str, Any], subsurf_levels: int = 1) -> tuple[dict[str
     # --- 3. Head & Cheek Fur ---
     head_base = Vector((0.0, -0.415 * sc, 0.600 * sc))
     head_ctrl = [
-        (0.075, -0.020, 0.068, 0.070, 0.0),
-        (0.030, 0.005, 0.098 * (0.94 + 0.06 * fluff), 0.088, 0.028),
-        (-0.025, 0.012, 0.112 * (0.94 + 0.06 * fluff), 0.090, 0.035),
-        (-0.075, 0.004, 0.092, 0.076, 0.015),
+        (0.075, -0.020, 0.072, 0.070, 0.0),
+        (0.030, 0.005, 0.106 * (0.94 + 0.06 * fluff), 0.088, 0.028),
+        (-0.025, 0.012, 0.120 * (0.94 + 0.06 * fluff), 0.090, 0.035),
+        (-0.075, 0.004, 0.096, 0.076, 0.015),
         (-0.125, -0.012, 0.062, 0.054, 0.0),
     ]
     head_sts = []
@@ -446,7 +446,7 @@ def build_fox(preset: dict[str, Any], subsurf_levels: int = 1) -> tuple[dict[str
         e_base = head_base + Vector((sx * ear_spread * sc, -0.008 * sc, 0.052 * sc))
         e_dir = Vector((sx * (ear_tilt_x * 0.85), -0.06, 0.95)).normalized()
         er, eu = _frame_from_tangent(e_dir, Vector((0.0, 1.0, 0.0)))
-        ear_h = 0.138 * sc * ear_sc
+        ear_h = 0.155 * sc * ear_sc
         ear_sts = [
             {"center": e_base - e_dir * 0.020 * sc, "tangent": e_dir, "right": er, "up": eu, "up_hint": Vector((0.0, 1.0, 0.0)), "rx": 0.056 * sc * ear_sc, "rz": 0.028 * sc, "t": 0.0},
             {"center": e_base + e_dir * (ear_h * 0.34), "tangent": e_dir, "right": er, "up": eu, "up_hint": Vector((0.0, 1.0, 0.0)), "rx": 0.048 * sc * ear_sc, "rz": 0.022 * sc, "squash_bot": 0.45, "t": 0.34},

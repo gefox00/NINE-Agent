@@ -5,7 +5,7 @@ Importing `.glb` directly into Blender splits UV/normal seams, inflating raw `no
 Always weld (`dist=1e-5`) before reporting surface manifold integrity:
 
 ```powershell
-blender -b --factory-startup --disable-autoexec --python scripts/render_glb_workbench.py -- <model.glb> <out_dir>
+blender -b --factory-startup --disable-autoexec --python skills/mesh-qa/scripts/render_glb_workbench.py -- <model.glb> <out_dir>
 ```
 
 The script emits:

@@ -1,0 +1,45 @@
+{
+  "id": "quadruped-morphology-analysis",
+  "name": "Quadruped Morphology Analysis",
+  "version": "0.1.0",
+  "description": "Species-agnostic quadruped morphology segmentation, masked colour statistics, factor separation, and landmark status schema validator (never guesses unmeasured landmarks).",
+  "tags": [
+    "morphology",
+    "quadruped",
+    "segmentation",
+    "reference",
+    "validation"
+  ],
+  "triggers": [
+    "quadruped morphology",
+    "analyze quadruped",
+    "validate morphology",
+    "四足形態分析",
+    "形態分析"
+  ],
+  "required_tools": [],
+  "required_permissions": [
+    "read_only"
+  ],
+  "dependencies": [
+    "Python >= 3.11 + numpy, Pillow, scipy, scikit-image (skills/quadruped-morphology-analysis/scripts/analyze_quadruped.py, validate_morphology.py)"
+  ],
+  "supported_platforms": [
+    "windows"
+  ],
+  "input_schema": {
+    "type": "object"
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "validation": "Schema and no-estimated-as-measured invariants verified via skills/quadruped-morphology-analysis/scripts/validate_morphology.py.",
+  "confidence": 0.8,
+  "success_count": 1,
+  "failure_count": 0,
+  "last_verified": "2026-12-29T00:00:00Z",
+  "source": "SEPT Morphology Pipeline (R2-R5)",
+  "lifecycle": "validated",
+  "revision_number": 1,
+  "updated_at": "2026-12-29T00:00:00Z"
+}

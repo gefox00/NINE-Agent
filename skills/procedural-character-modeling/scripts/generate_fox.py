@@ -204,14 +204,34 @@ def create_loft_object(
     for m in materials:
         me.materials.append(m)
 
-    # Populate smooth vertex color attribute CoatColor
+    # Populate smooth vertex color attribute CoatColor.
+    # BYTE_COLOR stores linear values, while preset colors are sRGB, so
+    # convert before assignment (otherwise dark colors render too bright).
+    def _srgb_to_linear(c: float) -> float:
+        c = max(0.0, min(1.0, c))
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
     ca = me.color_attributes.new(name="CoatColor", type="BYTE_COLOR", domain="CORNER")
     for poly in me.polygons:
         for li in poly.loop_indices:
             vi = me.loops[li].vertex_index
             co = me.vertices[vi].co
             col = color_fn(co, poly.material_index)
-            ca.data[li].color = tuple(float(x) for x in col)
+            ca.data[li].color = (_srgb_to_linear(col[0]), _srgb_to_linear(col[1]), _srgb_to_linear(col[2]), float(col[3]))
+
+    # Connect CoatColor vertex colors to every material's Principled Base Color
+    # (otherwise the attribute is stored but never rendered).
+    for m in materials:
+        nt = getattr(m, "node_tree", None)
+        if nt is None:
+            continue
+        if any(n.type == "VERTEX_COLOR" for n in nt.nodes):
+            continue
+        bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if bsdf is None:
+            continue
+        vc = nt.nodes.new(type="ShaderNodeVertexColor")
+        vc.layer_name = "CoatColor"
+        nt.links.new(vc.outputs["Color"], bsdf.inputs["Base Color"])
 
     obj = bpy.data.objects.new(name, me)
     if subsurf_levels > 0:
@@ -332,7 +352,23 @@ def build_fox(preset: dict[str, Any], subsurf_levels: int = 1) -> tuple[dict[str
             t_belly = max(t_belly, min(1.0, (0.45 * sc - co.z) / (0.14 * sc)))
         if co.y < -0.32 * sc and co.z < 0.56 * sc:
             t_belly = max(t_belly, min(1.0, (-0.32 * sc - co.y) / (0.09 * sc)))
-        return _lerp_c(c_pri, c_bel, t_belly)
+        col = _lerp_c(c_pri, c_bel, t_belly)
+        # Optional dorsal dark stripe (gray fox diagnostic): smooth vertex-color
+        # band along the spine, fading at both ends and at the band edges.
+        if preset.get("back_stripe", False) and co.z > 0.38 * sc:
+            y0 = float(preset.get("back_stripe_y0", -0.30)) * sc
+            y1 = float(preset.get("back_stripe_y1", 0.30)) * sc
+            w = float(preset.get("back_stripe_width", 0.018)) * sc
+            if y0 < co.y < y1:
+                edge = max(0.0, 1.0 - abs(co.x) / max(w, 1e-6))
+                edge = edge * edge * (3.0 - 2.0 * edge)
+                fade = min(1.0, (co.y - y0) / (0.06 * sc), (y1 - co.y) / (0.06 * sc))
+                col = _lerp_c(col, c_drk, max(0.0, min(1.0, edge * fade)))
+        # Gray-fox grizzled dorsal shading: darken the upper back slightly
+        # (not a stripe) so the coat reads as salt-and-pepper from the side.
+        if preset.get("grizzle_back", False) and co.z > 0.52 * sc:
+            col = _lerp_c(col, c_drk, 0.10)
+        return col
 
     parts.append(create_loft_object("Body_Torso", torso_sts, 28, mats, _torso_vcol, _torso_mat, col, subsurf_levels, resample_to=22))
 
@@ -372,6 +408,18 @@ def build_fox(preset: dict[str, Any], subsurf_levels: int = 1) -> tuple[dict[str
         resample_to=12,
     ))
 
+    def _head_vcol(co, c_pri, c_bel, c_drk, sc, preset):
+        col = _lerp_c(c_pri, c_bel, min(1.0, max(0.0, (0.585 * sc - co.z) / (0.036 * sc))))
+        if preset.get("face_stripe", False):
+            # Dark band on each cheek running from the eye (y ~ -0.44, z ~ 0.63)
+            # down through the cheek toward the muzzle (y ~ -0.50, z ~ 0.58).
+            # Drawn on both sides (|x| > 0.03) so it reads from side views.
+            band = 0.63 * sc - 0.10 * sc * (co.y + 0.44 * sc) / (0.06 * sc)
+            d = abs(co.z - band)
+            if -0.52 * sc < co.y < -0.40 * sc and abs(co.x) > 0.03 * sc and d < 0.028 * sc:
+                col = _lerp_c(col, c_drk, max(0.0, 1.0 - d / (0.028 * sc)))
+        return col
+
     # --- 3. Head & Cheek Fur ---
     head_base = Vector((0.0, -0.415 * sc, 0.600 * sc))
     head_ctrl = [
@@ -404,7 +452,7 @@ def build_fox(preset: dict[str, Any], subsurf_levels: int = 1) -> tuple[dict[str
         head_sts,
         28,
         mats,
-        lambda co, _m: _lerp_c(c_pri, c_bel, min(1.0, max(0.0, (0.585 * sc - co.z) / (0.036 * sc)))),
+        lambda co, _m: _head_vcol(co, c_pri, c_bel, c_drk, sc, preset),
         lambda fc, _t, _n: 1 if (fc.z < 0.582 * sc and abs(fc.x) > 0.028 * sc) or (fc.z < 0.562 * sc) else 0,
         col,
         subsurf_levels,
@@ -489,6 +537,18 @@ def build_fox(preset: dict[str, Any], subsurf_levels: int = 1) -> tuple[dict[str
         ]
         parts.append(create_loft_object(f"Eye_{side_label}", eye_sts, 18, mats, _base_vcol, lambda *_: 5, col, subsurf_levels))
 
+    def _leg_vcol(co, c_pri, c_drk, sh, sc, preset):
+        if preset.get("leg_russet", False):
+            # Russet lower legs fading into the gray upper leg; only the
+            # very foot stays dark.
+            russet = [0.55, 0.32, 0.16, 1.0]
+            t = min(1.0, max(0.0, (co.z - 0.02 * sc) / (0.30 * sc)))
+            col = _lerp_c(russet, c_pri, t)
+            if co.z < 0.03 * sc:
+                col = _lerp_c(col, c_drk, 0.6)
+            return col
+        return _lerp_c(c_drk, c_pri, min(1.0, max(0.0, (co.z - sh * 0.85) / (sh * 0.35))))
+
     # --- 7. Smoothly Blended Limbs (tapered shoulder/thigh roots tucked INSIDE torso!) ---
     leg_specs = {
         "FL": (-0.068, -0.21, [
@@ -529,6 +589,7 @@ def build_fox(preset: dict[str, Any], subsurf_levels: int = 1) -> tuple[dict[str
         ]),
     }
     paw_bones_info: dict[str, list[Vector]] = {}
+    leg_thick = float(preset.get("leg_thickness", 1.0))
     for leg_key, (lx, ly, pts) in leg_specs.items():
         # Shift root slightly inward toward spine center for seamless flank transition
         x_in = lx * 0.65
@@ -554,8 +615,8 @@ def build_fox(preset: dict[str, Any], subsurf_levels: int = 1) -> tuple[dict[str
                 "right": r_vec,
                 "up": u_vec,
                 "up_hint": Vector((0.0, -1.0, 0.0)),
-                "rx": rx * sc * (fluff if is_upper else 0.96 + 0.04 * fluff),
-                "rz": rz * sc * (fluff if is_upper else 0.96 + 0.04 * fluff),
+                "rx": rx * sc * leg_thick * (fluff if is_upper else 0.96 + 0.04 * fluff),
+                "rz": rz * sc * leg_thick * (fluff if is_upper else 0.96 + 0.04 * fluff),
                 "squash_bot": 0.95 if i < len(pts) - 1 else 0.85,
                 "t": i / (len(pts) - 1),
                 "cap_ext": 0.004 * sc,
@@ -566,7 +627,7 @@ def build_fox(preset: dict[str, Any], subsurf_levels: int = 1) -> tuple[dict[str
             sts,
             22,
             mats,
-            lambda co, _m, sh=sock_h: _lerp_c(c_drk, c_pri, min(1.0, max(0.0, (co.z - sh * 0.85) / (sh * 0.35)))),
+            lambda co, _m, sh=sock_h: _leg_vcol(co, c_pri, c_drk, sh, sc, preset),
             lambda fc, _t, _n, sh=sock_h: 2 if fc.z < sh else 0,
             col,
             subsurf_levels,

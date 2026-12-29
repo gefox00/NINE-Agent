@@ -17,3 +17,4 @@ docker/searxng/.env
 /benchmarks/
 __pycache__/
 *.pyc
+/*.zip

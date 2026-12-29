@@ -88,6 +88,10 @@ struct Cli {
     #[arg(long, global = true, env = "NINE_AGENT_MAX_TOKENS")]
     max_tokens: Option<u32>,
 
+    /// Max tool-call steps per turn (default 240; reaching the cap ends the turn as IncompleteResponse)
+    #[arg(long, global = true, env = "NINE_AGENT_MAX_STEPS")]
+    max_steps: Option<usize>,
+
     /// Approval policy: suggest | auto-edit | full-auto
     #[arg(long, global = true, default_value = "auto-edit")]
     mode: String,
@@ -342,6 +346,9 @@ fn build_config(cli: &Cli) -> Result<AgentConfig> {
     }
     if let Some(max_toks) = cli.max_tokens {
         cfg.client.max_tokens = max_toks.max(64);
+    }
+    if let Some(max_steps) = cli.max_steps {
+        cfg.max_steps = max_steps.max(1);
     }
     cfg.approval_mode = ApprovalMode::parse(&cli.mode).unwrap_or(ApprovalMode::AutoEdit);
     cfg.execution_mode = ExecutionMode::parse(&cli.exec_mode).unwrap_or(ExecutionMode::Auto);

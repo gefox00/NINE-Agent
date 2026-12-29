@@ -73,7 +73,7 @@ impl AgentConfig {
             client: ClientConfig::default(),
             approval_mode: ApprovalMode::AutoEdit,
             execution_mode: ExecutionMode::Auto,
-            max_steps: 60,
+            max_steps: 240,
             approval_ttl_secs: 300,
             pinned_memory_token_budget: 1_200,
             context_budget: ContextBudgetConfig::default(),

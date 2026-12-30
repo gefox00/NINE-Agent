@@ -576,13 +576,15 @@ html, body {
 }
 
 /* Sub-tabs in Files */
-.m-subtabs {
-  flex: 0 0 auto; display: grid; grid-template-columns: repeat(3, 1fr);
+ .m-subtabs {
+  flex: 0 0 auto; display: flex; overflow-x: auto; scrollbar-width: none;
   background: var(--elev); border-bottom: 1px solid var(--border);
 }
-.m-stab {
-  padding: 10px 6px; background: transparent; border: none;
+ .m-subtabs::-webkit-scrollbar { display: none; }
+ .m-stab {
+  flex: 0 0 auto; padding: 10px 12px; background: transparent; border: none;
   color: var(--muted); font-weight: 600; font-size: 13px; cursor: pointer;
+  white-space: nowrap;
 }
 .m-stab.active { color: var(--accent); border-bottom: 2px solid var(--accent); }
 .m-subpane { display: none; flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 10px; }

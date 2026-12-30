@@ -150,11 +150,22 @@
 
     <!-- Right Pane: Memory Bank & Telemetry & Checkpoints -->
     <aside class="pane right-pane">
+      <div class="pane-tabs" role="tablist" aria-label="右ペイン">
+        <button class="ptab active" type="button" role="tab" aria-selected="true" onclick="switchRightPane('engine', this)">⚡ 推論</button>
+        <button class="ptab" type="button" role="tab" aria-selected="false" onclick="switchRightPane('memory', this)">🧠 記憶</button>
+        <button class="ptab" type="button" role="tab" aria-selected="false" onclick="switchRightPane('rag', this)">📚 RAG</button>
+        <button class="ptab" type="button" role="tab" aria-selected="false" onclick="switchRightPane('manage', this)">↩ 管理</button>
+        <button class="ptab" type="button" role="tab" aria-selected="false" onclick="switchRightPane('quality', this)">⚡ 品質</button>
+        <button class="ptab" type="button" role="tab" aria-selected="false" onclick="switchRightPane('hive', this)">🐝 HIVE</button>
+      </div>
+      <div class="pane-body active" id="rp-engine">
       <div class="card-sm">
         <div class="card-h">⚡ NINE-Core 推論エンジン</div>
         <div id="telBox" class="mono muted">接続確認中...</div>
       </div>
 
+      </div>
+      <div class="pane-body" id="rp-memory">
       <div class="card-sm">
         <div class="card-h">🧠 永続記憶バンク (SQLite FTS5)</div>
         <div class="row-sm" style="margin-bottom:6px;">
@@ -181,6 +192,8 @@
         <div id="memList" class="list" style="max-height:260px;overflow-y:auto;"></div>
       </div>
 
+      </div>
+      <div class="pane-body" id="rp-rag">
       <div class="card-sm">
         <div class="row-sm" style="margin-bottom:6px;">
           <div class="card-h" style="margin-bottom:0;">📚 RAG ナレッジベース</div>
@@ -218,6 +231,8 @@
         <div id="ragList" class="list" style="max-height:240px;overflow-y:auto;"></div>
       </div>
 
+      </div>
+      <div class="pane-body" id="rp-manage">
       <div class="card-sm">
         <div class="card-h">↩ ファイル変更チェックポイント</div>
         <div id="cpList" class="list" style="max-height:150px;overflow-y:auto;"></div>
@@ -239,6 +254,8 @@
         <div id="expList" class="list" style="max-height:200px;overflow-y:auto;"></div>
       </div>
 
+      </div>
+      <div class="pane-body" id="rp-quality">
       <div class="card-sm">
         <div class="row-sm" style="margin-bottom:6px;">
           <div class="card-h" style="margin-bottom:0;">⚡ 記憶矛盾チェック & KB v4</div>
@@ -264,6 +281,8 @@
         </div>
         <div id="integrationsBox" class="muted" style="font-size:0.76rem;">確認中...</div>
       </div>
+      </div>
+      <div class="pane-body" id="rp-hive">
       <div class="card">
         <div class="row-sm" style="margin-bottom:6px;">
           <div class="card-h" style="margin-bottom:0;">🐝 HIVE 協調エージェント</div>
@@ -281,6 +300,7 @@
         </div>
         <input id="hiveGoalInput" type="text" placeholder="HIVEゴールを入力..." style="width:100%;font-size:0.74rem;margin-bottom:6px;" />
         <div id="hiveStatusBox" class="muted" style="font-size:0.74rem;">確認中...</div>
+      </div>
       </div>
     </aside>
   </div>

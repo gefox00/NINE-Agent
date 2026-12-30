@@ -295,6 +295,7 @@ pub fn build_router_with_state(state: AppState) -> Router {
         .route("/api/pc/windows", get(api_pc_windows))
         .route("/api/git/diff", get(api_git_diff))
         .route("/api/files", get(api_files))
+        .route("/api/files/open", post(api_files_open))
         .route("/api/file", get(api_read_file))
         .route(
             "/api/files/upload",
@@ -1428,6 +1429,41 @@ async fn api_files(
             .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
     });
     Json(json!({ "dir": rel, "entries": entries }))
+}
+
+async fn api_files_open(
+    State(state): State<AppState>,
+    Json(req): Json<HashMap<String, String>>,
+) -> Json<Value> {
+    let raw = req.get("path").map(|s| s.as_str()).unwrap_or("");
+    if raw.trim().is_empty() {
+        return Json(json!({ "ok": false, "error": "path is required" }));
+    }
+    let path = match state.runtime.tool_ctx.resolve_path(raw, true) {
+        Ok(p) => p,
+        Err(e) => return Json(json!({ "ok": false, "error": e.to_string() })),
+    };
+    if !path.exists() {
+        return Json(
+            json!({ "ok": false, "error": format!("path does not exist: {}", path.display()) }),
+        );
+    }
+    let target = if path.is_dir() {
+        path.clone()
+    } else {
+        path.parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| path.clone())
+    };
+    let status = std::process::Command::new("explorer.exe")
+        .arg(&target)
+        .status();
+    // explorer.exe launches asynchronously and commonly exits with code 1
+    // even on success, so a spawned process counts as success.
+    match status {
+        Ok(_) => Json(json!({ "ok": true, "path": target.to_string_lossy() })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
 }
 
 async fn api_read_file(

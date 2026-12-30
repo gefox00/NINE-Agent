@@ -218,6 +218,11 @@ pub struct CoreAuxCapabilities {
     pub rerank_mode: String,
     pub tokenize_exact_available: bool,
     pub auxiliary_priority_policy: String,
+    /// LLM state from `/nine/capabilities` (None when not reported / unreachable).
+    pub llm_state: Option<String>,
+    pub llm_active_model: Option<String>,
+    pub llm_active_ctx: Option<usize>,
+    pub llm_active_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -396,13 +401,18 @@ impl LlmClient {
             .send();
 
         let resp = tokio::select! {
+            biased;
             _ = cancel.cancelled() => return Err(BackendError::Cancelled),
             res = send_fut => res.map_err(|e| BackendError::Unreachable(format!("Failed to reach {url}: {e}")))?,
         };
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
-            let txt = resp.text().await.unwrap_or_default();
+            let txt = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(BackendError::Cancelled),
+                body = resp.text() => body.unwrap_or_default(),
+            };
             return Err(BackendError::Http { status, body: txt });
         }
 
@@ -425,6 +435,7 @@ impl LlmClient {
 
         loop {
             let next_item = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {
                     debug!("chat_stream aborted via cancellation token");
                     return Err(BackendError::Cancelled);
@@ -437,6 +448,11 @@ impl LlmClient {
             let bytes = item.map_err(|e| BackendError::Stream(e.to_string()))?;
             raw_buf.extend_from_slice(&bytes);
             while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                // A single read can contain several events. The previous callback
+                // may have cancelled the request before the next network poll.
+                if cancel.is_cancelled() {
+                    return Err(BackendError::Cancelled);
+                }
                 let mut line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
                 if line_bytes.ends_with(b"\n") {
                     line_bytes.pop();
@@ -533,6 +549,9 @@ impl LlmClient {
                                 }
                                 reasoning.push_str(r);
                                 on_chunk(StreamChunk::Reasoning(r.to_string()));
+                                if cancel.is_cancelled() {
+                                    return Err(BackendError::Cancelled);
+                                }
                             }
                         }
                         if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
@@ -914,10 +933,27 @@ impl LlmClient {
                 .and_then(|x| x.as_str())
                 .unwrap_or("unknown")
                 .to_string(),
+            llm_state: v
+                .pointer("/llm/state")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            llm_active_model: v
+                .pointer("/llm/active_model")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            llm_active_ctx: v
+                .pointer("/llm/active_ctx")
+                .and_then(|x| x.as_u64())
+                .map(|n| n as usize),
+            llm_active_profile: v
+                .pointer("/llm/active_profile")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
         }
     }
 
     /// Calls `POST /nine/embeddings` on NINE-Core (OpenVINO NPU/CPU auxiliary worker).
+    // (llm_* fields populated in fetch_core_capabilities below)
     pub async fn embed_texts(&self, texts: &[String]) -> Result<EmbedResponse> {
         let base = self.config.nine_core_base.trim_end_matches('/');
         let url = format!("{base}/nine/embeddings");
@@ -1616,6 +1652,83 @@ mod tests {
             let _ = sock.shutdown().await;
         });
         format!("http://127.0.0.1:{}/v1", addr.port())
+    }
+
+    #[tokio::test]
+    async fn test_cancellation_closes_pending_http_and_error_body() {
+        assert_cancel_closes_socket("", false).await;
+        assert_cancel_closes_socket(
+            "HTTP/1.1 503 Busy\r\nContent-Length: 999\r\n\r\npartial",
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_cancellation_stops_buffered_sse_and_closes_socket() {
+        assert_cancel_closes_socket(
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"first\",\"content\":\"late\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"later\"}}]}\n\n",
+            ),
+            true,
+        )
+        .await;
+    }
+
+    // The peer never finishes the HTTP response. Check that it actually sees
+    // the disconnect while the client is still alive, not just a local error.
+    async fn assert_cancel_closes_socket(response: &str, cancel_on_chunk: bool) {
+        use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = LlmClient {
+            http: Client::builder().no_proxy().build().unwrap(),
+            config: ClientConfig {
+                api_base: format!("http://{}/v1", listener.local_addr().unwrap()),
+                ..Default::default()
+            },
+            discovered_ctx: Arc::new(Mutex::new(None)),
+        };
+        let cancel = CancellationToken::new();
+        let peer = async {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            assert!(sock.read(&mut buf).await.unwrap() > 0);
+            sock.write_all(response.as_bytes()).await.unwrap();
+            if !cancel_on_chunk {
+                // Let the client begin waiting for headers or the stalled body.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cancel.cancel();
+            }
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(_) => continue, // remaining request bytes
+                    Err(e) if matches!(e.kind(), ConnectionReset | ConnectionAborted) => break,
+                    Err(e) => panic!("unexpected socket error: {e}"),
+                }
+            }
+        };
+        let mut chunks = 0;
+        let request = async {
+            let result = client
+                .chat_stream_cancellable(&[ChatMessage::user("hi")], &[], cancel.clone(), |_| {
+                    chunks += 1;
+                    cancel.cancel();
+                })
+                .await;
+            assert!(matches!(result, Err(BackendError::Cancelled)));
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(request, peer);
+        })
+        .await
+        .expect("cancellation must stop the client and disconnect the loopback peer");
+        assert_eq!(chunks, usize::from(cancel_on_chunk));
     }
 
     #[tokio::test]

@@ -1236,6 +1236,7 @@ name = "nine-cli"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "nine-agent-core",
  "nine-core-client",
@@ -1246,6 +1247,7 @@ dependencies = [
  "nine-web",
  "serde_json",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]

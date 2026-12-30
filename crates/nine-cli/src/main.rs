@@ -6,7 +6,7 @@
 //!   - `nine-agent doctor`: Comprehensive environment, SQLite integrity, MCP, disk & error diagnostics
 //!   - `nine-agent tools` / `sessions` / `memory`: Utility commands
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use nine_agent_core::{AgentConfig, AgentRuntime};
 use nine_memory::MemoryCreate;
@@ -88,6 +88,10 @@ struct Cli {
     #[arg(long, global = true, env = "NINE_AGENT_MAX_TOKENS")]
     max_tokens: Option<u32>,
 
+    /// Max tool-call steps per turn (default 60; reaching the cap ends the turn as IncompleteResponse)
+    #[arg(long, global = true, env = "NINE_AGENT_MAX_STEPS")]
+    max_steps: Option<usize>,
+
     /// Approval policy: suggest | auto-edit | full-auto
     #[arg(long, global = true, default_value = "auto-edit")]
     mode: String,
@@ -162,6 +166,37 @@ enum Commands {
         add_content: Option<String>,
         #[arg(long)]
         pin: bool,
+    },
+    /// Jane: draft a self-improvement proposal (proposal-only, never applies changes)
+    Jane {
+        #[command(subcommand)]
+        command: JaneCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum JaneCommands {
+    /// Draft a proposal for an issue and write it to .nine-agent/proposals/<id>.md
+    Propose {
+        /// Issue description to draft a proposal for
+        issue: String,
+        /// Print the drafted proposal to stdout instead of writing a file
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Draft a patch for an approved proposal in an isolated git worktree
+    Patch {
+        /// Path to the proposal markdown file (must have Status: approved)
+        proposal: PathBuf,
+    },
+    /// Record a human approval on a proposal file (writes Status: approved
+    /// plus Approved by / Approved at back to the same file)
+    Approve {
+        /// Path to the proposal markdown file (must be inside .nine-agent/proposals/)
+        proposal: PathBuf,
+        /// Approver identity (e.g. "az"); recorded verbatim, never inferred
+        #[arg(long)]
+        by: String,
     },
 }
 
@@ -342,6 +377,9 @@ fn build_config(cli: &Cli) -> Result<AgentConfig> {
     }
     if let Some(max_toks) = cli.max_tokens {
         cfg.client.max_tokens = max_toks.max(64);
+    }
+    if let Some(max_steps) = cli.max_steps {
+        cfg.max_steps = max_steps.max(1);
     }
     cfg.approval_mode = ApprovalMode::parse(&cli.mode).unwrap_or(ApprovalMode::AutoEdit);
     cfg.execution_mode = ExecutionMode::parse(&cli.exec_mode).unwrap_or(ExecutionMode::Auto);
@@ -658,13 +696,111 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Jane { command } => match command {
+            JaneCommands::Propose { issue, dry_run } => {
+                let jane = nine_agent_core::Jane::new(rt.backend.clone());
+                let result = jane
+                    .draft_proposal(&issue, tokio_util::sync::CancellationToken::new())
+                    .await?;
+                let proposal = nine_agent_core::Proposal::from_markdown(&result.content)?;
+                if dry_run {
+                    print!("{}", proposal.to_markdown());
+                } else {
+                    let path = jane.write_proposal(&rt.config.workspace, &proposal)?;
+                    println!("Proposal written: {}", path.display());
+                }
+            }
+            JaneCommands::Patch { proposal } => {
+                let proposal = resolve_proposal_path(&rt.config.workspace, &proposal)?;
+                let markdown = fs::read_to_string(&proposal)?;
+                let parsed = nine_agent_core::Proposal::from_markdown(&markdown)?;
+                let jane = nine_agent_core::Jane::new(rt.backend.clone());
+                let diff = jane
+                    .draft_patch_in_worktree(
+                        &rt.config.workspace,
+                        &parsed,
+                        tokio_util::sync::CancellationToken::new(),
+                    )
+                    .await?;
+                println!("Patch drafted in isolated worktree: {}", diff.display());
+                println!(
+                    "Worktree: {} (remove with: git -C {} worktree remove --force {})",
+                    diff.parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    rt.config.workspace.display(),
+                    diff.parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                );
+            }
+            JaneCommands::Approve { proposal, by } => {
+                let path = resolve_proposal_path(&rt.config.workspace, &proposal)?;
+                let markdown = fs::read_to_string(&path)?;
+                let mut parsed = nine_agent_core::Proposal::from_markdown(&markdown)?;
+                let approved_at = chrono::Utc::now().to_rfc3339();
+                parsed.approve(&by, &approved_at)?;
+                fs::write(&path, parsed.to_markdown())?;
+                println!(
+                    "Proposal {} approved by {} at {}",
+                    parsed.id, parsed.approved_by, parsed.approved_at
+                );
+            }
+        },
     }
     Ok(())
+}
+
+/// Resolve a `jane patch` proposal path, rejecting anything outside the
+/// workspace or outside `.nine-agent/proposals/` (J-M1-05). Symlinks are
+/// resolved via `canonicalize` so a planted link cannot escape the tree.
+fn resolve_proposal_path(workspace: &Path, proposal: &Path) -> anyhow::Result<PathBuf> {
+    let canonical = proposal.canonicalize().with_context(|| {
+        format!(
+            "proposal file not found or unreadable: {}",
+            proposal.display()
+        )
+    })?;
+    let allowed = workspace
+        .join(".nine-agent")
+        .join("proposals")
+        .canonicalize()
+        .with_context(|| "proposal directory .nine-agent/proposals is missing")?;
+    if !canonical.starts_with(&allowed) {
+        anyhow::bail!(
+            "proposal path must be inside .nine-agent/proposals/: {}",
+            proposal.display()
+        );
+    }
+    if canonical.extension().and_then(|e| e.to_str()) != Some("md") {
+        anyhow::bail!("proposal path must be a .md file: {}", proposal.display());
+    }
+    Ok(canonical)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_proposal_path_accepts_only_proposals_dir_md() {
+        let root = std::env::temp_dir().join(format!("nine-jane-test-{}", std::process::id()));
+        let proposals = root.join(".nine-agent").join("proposals");
+        std::fs::create_dir_all(&proposals).unwrap();
+        let good = proposals.join("p1.md");
+        std::fs::write(&good, "# Proposal\n").unwrap();
+        let outside = root.join("secret.md");
+        std::fs::write(&outside, "nope").unwrap();
+        let txt = proposals.join("p2.txt");
+        std::fs::write(&txt, "nope").unwrap();
+
+        assert!(resolve_proposal_path(&root, &good).is_ok());
+        assert!(resolve_proposal_path(&root, &outside).is_err());
+        assert!(resolve_proposal_path(&root, &txt).is_err());
+        assert!(resolve_proposal_path(&root, &proposals.join("missing.md")).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn sampling_and_effort_are_independent() {

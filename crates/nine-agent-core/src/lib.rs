@@ -12,9 +12,12 @@
 //! - `InferenceBackend` abstraction (`NineCoreBackend`, `OpenAICompatibleBackend`, `MockInferenceBackend`)
 
 pub mod hive;
+pub mod jane;
+pub mod leisure;
 pub mod sept;
+pub use jane::{Jane, Proposal};
 pub use nine_context::StructuredSummary;
-pub use sept::{SeptPreferences, SeptProfile};
+pub use sept::{AgentProfile, SeptPreferences, SeptProfile};
 
 use anyhow::{anyhow, Result};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -73,7 +76,7 @@ impl AgentConfig {
             client: ClientConfig::default(),
             approval_mode: ApprovalMode::AutoEdit,
             execution_mode: ExecutionMode::Auto,
-            max_steps: 60,
+            max_steps: 240,
             approval_ttl_secs: 300,
             pinned_memory_token_budget: 1_200,
             context_budget: ContextBudgetConfig::default(),
@@ -309,6 +312,8 @@ pub struct AgentRuntime {
     active_cancels: Mutex<HashMap<String, (String, CancellationToken)>>,
     resource_locks: ResourceLocks,
     inference_policy: Mutex<InferencePolicy>,
+    // No production constructor grants leisure access, even for FullAuto.
+    leisure_host: Option<leisure::Host>,
 }
 
 impl AgentRuntime {
@@ -399,6 +404,7 @@ impl AgentRuntime {
             active_cancels: Mutex::new(HashMap::new()),
             resource_locks: ResourceLocks::default(),
             inference_policy: Mutex::new(InferencePolicy::default()),
+            leisure_host: None,
         }))
     }
 
@@ -1130,6 +1136,7 @@ impl AgentRuntime {
     }
 
     pub async fn compact_session(&self, sid: &str) -> Result<String> {
+        let _foreground = self.enter_foreground().await?;
         self.ensure_session_loaded(sid).await?;
         let lock = self.turn_lock_for(sid).await;
         let _guard = lock.lock().await;
@@ -1416,6 +1423,9 @@ impl AgentRuntime {
 
     /// Emergency kill-switch helper: cancels every active turn across all sessions and denies pending approvals.
     pub async fn cancel_all_turns(&self) -> usize {
+        if let Some(host) = &self.leisure_host {
+            host.interrupt();
+        }
         let entries: Vec<(String, String, CancellationToken)> = {
             let guard = self.active_cancels.lock().await;
             guard
@@ -1746,6 +1756,9 @@ impl AgentRuntime {
         if !trimmed.starts_with('/') {
             return Ok(None);
         }
+        // Public slash commands (notably /compact and /profile) can
+        // also arrive directly, outside run_turn_request.
+        let _foreground = self.enter_foreground().await?;
         let mut parts = trimmed.splitn(2, ' ');
         let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
         let arg = parts.next().unwrap_or("").trim();
@@ -2113,6 +2126,7 @@ impl AgentRuntime {
         if sid.trim().is_empty() {
             return Err(anyhow!("TurnRequest.session_id must not be empty"));
         }
+        let _foreground = self.enter_foreground().await?;
         self.ensure_session_loaded(&sid).await?;
 
         let turn_id = req.turn_id.unwrap_or_else(new_turn_id);

@@ -28,6 +28,7 @@
 [CmdletBinding()]
 param(
     [switch]$SkipBuild,
+    [switch]$StrictBuild,   # Build failure aborts instead of restarting the old binary
     [int]$HealthTimeoutSec = 60
 )
 
@@ -71,14 +72,21 @@ if ($procs.Count -gt 0) {
     }
     # Reuse the first captured command line, minus the exe path itself.
     $cmd = $procs[0].CommandLine
-    $exeQuoted = '"' + $Exe + '"'
-    if ($cmd.StartsWith($exeQuoted)) {
-        $rest = $cmd.Substring($exeQuoted.Length).Trim()
+    if ($cmd) {
+        $rest = $null
+        foreach ($prefix in @('"' + $Exe + '"', $Exe)) {
+            if ($cmd.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $rest = $cmd.Substring($prefix.Length).Trim()
+                break
+            }
+        }
         if ($rest) {
             # Split on whitespace, respecting double-quoted segments.
             $restartArgs = [regex]::Matches($rest, '"[^"]*"|\S+') |
                 ForEach-Object { $_.Value.Trim('"') }
             Write-Host "Reusing previous arguments: $($restartArgs -join ' ')"
+        } else {
+            Write-Host "Previous command line did not start with the exe path; using defaults." -ForegroundColor Yellow
         }
     }
 } else {
@@ -90,7 +98,11 @@ if (-not $SkipBuild) {
     $env:PATH = "$env:USERPROFILE\.cargo\bin;" + $env:PATH
     Write-Host "Building release binary ..." -ForegroundColor Cyan
     & cargo build --workspace --release --manifest-path (Join-Path $Root 'Cargo.toml')
-    if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
+    if ($LASTEXITCODE -ne 0) {
+        if ($StrictBuild) { throw "cargo build failed (exit $LASTEXITCODE)" }
+        # Old binary was already stopped; restart it so the agent is not left down.
+        Write-Warning "cargo build failed (exit $LASTEXITCODE); restarting the previous binary instead."
+    }
 } else {
     Write-Host "Skipping build (-SkipBuild)."
 }

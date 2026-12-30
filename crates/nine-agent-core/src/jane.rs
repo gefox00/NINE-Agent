@@ -104,19 +104,34 @@ impl Proposal {
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("# Proposal:") {
                 title = rest.trim().to_string();
-            } else if let Some(rest) = trimmed.strip_prefix("- **ID**:") {
+            } else if trimmed.starts_with('#') && title.is_empty() {
+                let rest = trimmed.trim_start_matches('#').trim();
+                title = rest
+                    .strip_prefix("Proposal:")
+                    .map(str::trim)
+                    .unwrap_or(rest)
+                    .to_string();
+            } else if let Some(rest) = trimmed
+                .strip_prefix("- **ID**:")
+                .or_else(|| trimmed.strip_prefix("- ID:"))
+                .or_else(|| trimmed.strip_prefix("**ID**:"))
+                .or_else(|| trimmed.strip_prefix("ID:"))
+            {
                 id = rest.trim().to_string();
-            } else if let Some(rest) = trimmed.strip_prefix("- **Status**:") {
+            } else if let Some(rest) = trimmed
+                .strip_prefix("- **Status**:")
+                .or_else(|| trimmed.strip_prefix("- Status:"))
+            {
                 status = rest.trim().to_string();
             } else if let Some(rest) = trimmed.strip_prefix("- **Approved by**:") {
                 approved_by = rest.trim().to_string();
             } else if let Some(rest) = trimmed.strip_prefix("- **Approved at**:") {
                 approved_at = rest.trim().to_string();
-            } else if let Some(name) = trimmed
-                .strip_prefix("## ")
-                .map(str::trim)
-                .filter(|n| matches!(*n, "Diagnosis" | "Scope" | "Risk" | "Verification"))
-            {
+            } else if let Some(name) = trimmed.strip_prefix("## ").map(str::trim).and_then(|n| {
+                ["Diagnosis", "Scope", "Risk", "Verification"]
+                    .into_iter()
+                    .find(|c| c.eq_ignore_ascii_case(n))
+            }) {
                 current = Some(name);
                 sections.push((name, String::new()));
             } else if let Some(name) = current {

@@ -1,0 +1,42 @@
+{
+  "id": "web-search-resilience",
+  "name": "Web Search Resilience",
+  "version": "0.1.0",
+  "description": "Resilient web search procedure: short-query discipline per provider limits, kind-based provider routing, SearXNG health diagnosis (host port vs DockerExec fallback), paid-provider gating, and honest failure reporting. Built from 2026-12-31 provider failure audit.",
+  "tags": [
+    "web-search",
+    "research",
+    "searxng",
+    "resilience",
+    "diagnostics"
+  ],
+  "triggers": [
+    "web search",
+    "検索",
+    "検索が失敗",
+    "SearXNG",
+    "search_status",
+    "プロバイダ"
+  ],
+  "required_tools": [],
+  "required_permissions": [],
+  "dependencies": [],
+  "supported_platforms": [
+    "windows"
+  ],
+  "input_schema": {
+    "type": "object"
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "validation": "manifest + policy check + sandbox test",
+  "confidence": 0.4,
+  "success_count": 0,
+  "failure_count": 0,
+  "last_verified": null,
+  "source": "agent",
+  "lifecycle": "draft",
+  "revision_number": 1,
+  "updated_at": "2026-12-31T14:08:20.953422+00:00"
+}

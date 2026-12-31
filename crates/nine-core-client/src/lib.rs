@@ -128,6 +128,11 @@ pub type ChunkCallback = Box<dyn FnMut(StreamChunk) + Send>;
 #[async_trait]
 pub trait InferenceBackend: Send + Sync {
     fn backend_name(&self) -> &str;
+    fn with_effort(&self, _effort: &str) -> Result<Arc<dyn InferenceBackend>, BackendError> {
+        Err(BackendError::Unsupported(
+            "per-turn reasoning effort".into(),
+        ))
+    }
     async fn capabilities(&self) -> BackendCapabilities;
     async fn chat_stream_boxed(
         &self,
@@ -269,6 +274,18 @@ pub struct LlmClient {
 }
 
 impl LlmClient {
+    fn scoped_effort(&self, effort: &str) -> Result<Self, BackendError> {
+        if !matches!(
+            effort,
+            "default" | "none" | "off" | "low" | "medium" | "high" | "xhigh"
+        ) {
+            return Err(BackendError::Unsupported("invalid reasoning effort".into()));
+        }
+        let mut client = self.clone();
+        client.config.reasoning_effort = effort.into();
+        Ok(client)
+    }
+
     pub fn new(config: ClientConfig) -> Result<Self> {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -1129,6 +1146,10 @@ impl NineCoreBackend {
 
 #[async_trait]
 impl InferenceBackend for NineCoreBackend {
+    fn with_effort(&self, effort: &str) -> Result<Arc<dyn InferenceBackend>, BackendError> {
+        Ok(Arc::new(Self::new(self.client.scoped_effort(effort)?)))
+    }
+
     fn backend_name(&self) -> &str {
         "nine-core"
     }
@@ -1204,6 +1225,10 @@ impl OpenAICompatibleBackend {
 
 #[async_trait]
 impl InferenceBackend for OpenAICompatibleBackend {
+    fn with_effort(&self, effort: &str) -> Result<Arc<dyn InferenceBackend>, BackendError> {
+        Ok(Arc::new(Self::new(self.client.scoped_effort(effort)?)))
+    }
+
     fn backend_name(&self) -> &str {
         "openai-compatible"
     }
@@ -1561,6 +1586,20 @@ fn parse_fallback_xml_tool_calls(text: &str) -> Vec<ToolCall> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sept_ui_effort_is_request_local() {
+        let original = LlmClient::new(ClientConfig::default()).unwrap();
+        for effort in ["none", "off", "default", "low", "medium", "high", "xhigh"] {
+            let scoped = original.scoped_effort(effort).unwrap();
+            assert_eq!(
+                scoped.chat_body(vec![])["chat_template_kwargs"]["reasoning_effort"],
+                effort
+            );
+            assert_eq!(original.config.reasoning_effort, "low");
+        }
+        assert!(original.scoped_effort("ultra").is_err());
+    }
 
     #[test]
     fn sampling_fields_are_opt_in() {

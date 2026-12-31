@@ -201,12 +201,15 @@ impl JobGuard {
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         };
         use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_INFORMATION,
+            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
         };
 
         unsafe {
-            let proc: HANDLE =
-                OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION, 0, pid);
+            // AssignProcessToJobObject requires PROCESS_SET_QUOTA |
+            // PROCESS_TERMINATE (0x0101) on the process handle. The previous
+            // PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION (0x0600)
+            // was denied with ERROR_ACCESS_DENIED (5) on every attempt.
+            let proc: HANDLE = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
             if proc.is_null() {
                 let failure = record_job_failure("OpenProcess", 0);
                 resume_threads_of(pid);
@@ -246,9 +249,14 @@ impl JobGuard {
                 return (None, Some(failure));
             }
             let assigned = AssignProcessToJobObject(job, proc);
+            // Capture GetLastError BEFORE CloseHandle clobbers it.
+            let failure = if assigned == 0 {
+                Some(record_job_failure("AssignProcessToJobObject", 0))
+            } else {
+                None
+            };
             CloseHandle(proc);
-            if assigned == 0 {
-                let failure = record_job_failure("AssignProcessToJobObject", 0);
+            if let Some(failure) = failure {
                 CloseHandle(job);
                 resume_threads_of(pid);
                 return (None, Some(failure));
@@ -263,6 +271,141 @@ impl JobGuard {
     /// call fails; the failure is logged via `record_job_failure`.
     pub fn assign_suspended(pid: u32) -> Option<Self> {
         Self::assign_suspended_diagnostic(pid).0
+    }
+
+    /// Assign using a borrowed process handle obtained at spawn time
+    /// (e.g. `std::os::windows::process::ChildExt::raw_handle` /
+    /// `tokio::process::Child::raw_handle`). The handle is never closed
+    /// here; ownership stays with the caller. Falls back to
+    /// [`Self::assign_suspended_diagnostic`] (OpenProcess with
+    /// `PROCESS_SET_QUOTA | PROCESS_TERMINATE`) when no handle is given.
+    /// On any failure the child is resumed so it is never left suspended.
+    pub fn assign_suspended_with_handle(
+        pid: u32,
+        proc_handle: Option<windows_sys::Win32::Foundation::HANDLE>,
+    ) -> (Option<Self>, Option<JobApiFailure>) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        let Some(proc) = proc_handle.filter(|h| !h.is_null()) else {
+            return Self::assign_suspended_diagnostic(pid);
+        };
+        unsafe {
+            let job: windows_sys::Win32::Foundation::HANDLE =
+                CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                let failure = record_job_failure("CreateJobObjectW", 0);
+                resume_threads_of(pid);
+                return (None, Some(failure));
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                let failure = record_job_failure(
+                    "SetInformationJobObject",
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(),
+                );
+                CloseHandle(job);
+                resume_threads_of(pid);
+                return (None, Some(failure));
+            }
+            let assigned = AssignProcessToJobObject(job, proc);
+            // Capture GetLastError BEFORE any other Win32 call.
+            let failure = if assigned == 0 {
+                Some(record_job_failure("AssignProcessToJobObject", 0))
+            } else {
+                None
+            };
+            if let Some(failure) = failure {
+                CloseHandle(job);
+                resume_threads_of(pid);
+                return (None, Some(failure));
+            }
+            resume_threads_of(pid);
+            (Some(Self { job }), None)
+        }
+    }
+}
+
+/// Create a kill-on-close Job Object without assigning any process.
+/// Returns the raw job handle (caller owns it; closing the last handle
+/// triggers `KILL_ON_JOB_CLOSE`). Used by the owner-process test so a
+/// dedicated child process can own the job.
+#[cfg(windows)]
+pub fn create_kill_on_close_job() -> Result<windows_sys::Win32::Foundation::HANDLE, JobApiFailure> {
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if job.is_null() {
+            return Err(record_job_failure("CreateJobObjectW", 0));
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            let failure = record_job_failure(
+                "SetInformationJobObject",
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(),
+            );
+            windows_sys::Win32::Foundation::CloseHandle(job);
+            return Err(failure);
+        }
+        Ok(job)
+    }
+}
+
+/// Assign a suspended process (by PID, `PROCESS_SET_QUOTA |
+/// PROCESS_TERMINATE`) to an existing job handle, then resume it.
+/// Returns the first failing API on error. The job handle is not closed.
+/// # Safety
+/// `job` must be a valid job handle owned by the caller.
+#[cfg(windows)]
+pub unsafe fn assign_suspended_to_job(
+    job: windows_sys::Win32::Foundation::HANDLE,
+    pid: u32,
+) -> Result<(), JobApiFailure> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+    unsafe {
+        let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+        if proc.is_null() {
+            let failure = record_job_failure("OpenProcess", 0);
+            resume_threads_of(pid);
+            return Err(failure);
+        }
+        let assigned = AssignProcessToJobObject(job, proc);
+        let failure = if assigned == 0 {
+            Some(record_job_failure("AssignProcessToJobObject", 0))
+        } else {
+            None
+        };
+        CloseHandle(proc);
+        if let Some(failure) = failure {
+            resume_threads_of(pid);
+            return Err(failure);
+        }
+        resume_threads_of(pid);
+        Ok(())
     }
 }
 
@@ -313,11 +456,55 @@ pub fn spawn_suspended(
     let child = cmd.spawn()?;
     #[cfg(windows)]
     {
-        let guard = JobGuard::assign_suspended(child.id());
+        use std::os::windows::io::AsRawHandle;
+        // Borrow the spawn-time handle (already has the rights needed for
+        // assignment); fall back to OpenProcess if unavailable.
+        let raw = Some(child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE);
+        let (guard, failure) = JobGuard::assign_suspended_with_handle(child.id(), raw);
+        if let Some(f) = failure {
+            tracing::warn!(
+                ?f,
+                "spawn_suspended: job assignment failed; child resumed, UNVERIFIED"
+            );
+        }
         Ok((child, guard))
     }
     #[cfg(not(windows))]
     Ok((child, None))
+}
+
+/// Tokio variant of [`spawn_suspended`]: spawn suspended, assign to a
+/// kill-on-close Job Object via the spawn-time handle, then resume.
+/// The returned guard must be kept alive for the child's lifetime.
+#[cfg(windows)]
+pub async fn spawn_suspended_tokio(
+    mut cmd: tokio::process::Command,
+) -> std::io::Result<(tokio::process::Child, Option<JobGuard>)> {
+    cmd.creation_flags(0x0000_0004); // CREATE_SUSPENDED
+    let child = cmd.spawn()?;
+    // Borrow the spawn-time handle (already has the rights needed for
+    // assignment); fall back to OpenProcess if unavailable. `id()` is
+    // `Some` immediately after spawn; 0 only matters for the fallback
+    // path, which the handle path bypasses.
+    let raw = child
+        .raw_handle()
+        .map(|h| h as windows_sys::Win32::Foundation::HANDLE);
+    let (guard, failure) =
+        JobGuard::assign_suspended_with_handle(child.id().unwrap_or(0), raw);
+    if let Some(f) = failure {
+        tracing::warn!(
+            ?f,
+            "spawn_suspended_tokio: job assignment failed; child resumed, UNVERIFIED"
+        );
+    }
+    Ok((child, guard))
+}
+
+#[cfg(not(windows))]
+pub async fn spawn_suspended_tokio(
+    mut cmd: tokio::process::Command,
+) -> std::io::Result<(tokio::process::Child, Option<JobGuard>)> {
+    Ok((cmd.spawn()?, None))
 }
 
 #[cfg(windows)]
@@ -688,6 +875,86 @@ mod tests {
         assert!(
             failures.is_empty(),
             "job object unit probe failed: {failures:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn job_owner_process_death_kills_assigned_child() {
+        // W3 re-test step 2: a dedicated owner process creates a
+        // kill-on-close Job, assigns a suspended ping, then does nothing
+        // (no cleanup). Killing ONLY the owner must kill the assigned
+        // child via KILL_ON_JOB_CLOSE. The owner is re-executed from this
+        // test binary; no image-name kills are used.
+        use std::os::windows::process::CommandExt;
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        if std::env::var_os("NINE_JOB_OWNER_TEST").is_some() {
+            // Owner role: create job, spawn suspended ping, assign, report
+            // the ping PID, then sleep without any cleanup.
+            let pid_file = std::env::var("NINE_JOB_OWNER_PID_FILE").expect("pid file env");
+            let job = create_kill_on_close_job().expect("owner: create job");
+            let mut cmd = std::process::Command::new("ping");
+            cmd.args(["-n", "30", "127.0.0.1"])
+                .creation_flags(CREATE_SUSPENDED)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let mut child = cmd.spawn().expect("owner: spawn ping");
+            let pid = child.id();
+            unsafe { assign_suspended_to_job(job, pid) }.expect("owner: assign ping to job");
+            std::fs::write(&pid_file, pid.to_string()).expect("owner: write pid file");
+            std::thread::sleep(Duration::from_secs(30));
+            // Intentionally no cleanup: the job handle is dropped only
+            // when this process exits.
+            let _ = child.wait();
+            return;
+        }
+        let pid_file =
+            std::env::temp_dir().join(format!("nine_job_owner_{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let exe = std::env::current_exe().expect("current exe");
+        let mut owner = std::process::Command::new(exe)
+            .args([
+                "proc_tree::tests::job_owner_process_death_kills_assigned_child",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("NINE_JOB_OWNER_TEST", "1")
+            .env("NINE_JOB_OWNER_PID_FILE", &pid_file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn owner");
+        let owner_pid = owner.id();
+        // Wait for the owner to publish the assigned child's PID.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let child_pid: u32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse() {
+                    break pid;
+                }
+            }
+            if !process_exists(owner_pid) {
+                panic!("owner exited before publishing child pid");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "owner did not publish child pid within 10s"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(process_exists(child_pid), "assigned child should be alive");
+        // Kill ONLY the owner (owned handle, no image-name kill).
+        let _ = owner.kill();
+        let _ = owner.wait();
+        // Give KILL_ON_JOB_CLOSE a moment to terminate the child.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && process_exists(child_pid) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(
+            !process_exists(child_pid),
+            "assigned child {child_pid} survived owner death (KILL_ON_JOB_CLOSE not exercised)"
         );
     }
 }

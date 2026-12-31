@@ -139,6 +139,11 @@ struct StdioConn {
     next_id: u64,
     protocol_version: Option<String>,
     server_info: Option<String>,
+    /// W3: kill-on-close Job Object guard. Must stay alive for the
+    /// child's lifetime; dropping it kills the whole server tree.
+    /// `None` when assignment failed (child resumed, UNVERIFIED).
+    #[cfg(windows)]
+    _job_guard: Option<crate::proc_tree::JobGuard>,
 }
 
 impl StdioConn {
@@ -206,7 +211,10 @@ impl StdioConn {
         if let Some(pid) = self.child.id() {
             let outcome = crate::proc_tree::kill_process_tree_sync(pid);
             if !outcome.is_tree_killed() {
-                tracing::warn!(?outcome, "MCP stdio conn drop: process tree may still be alive");
+                tracing::warn!(
+                    ?outcome,
+                    "MCP stdio conn drop: process tree may still be alive"
+                );
             }
         }
     }
@@ -545,8 +553,8 @@ impl McpManager {
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::null());
-                let mut child = cmd
-                    .spawn()
+                let (mut child, job_guard) = crate::proc_tree::spawn_suspended_tokio(cmd)
+                    .await
                     .with_context(|| format!("Failed to launch MCP server '{server_name}'"))?;
                 let stdin = child.stdin.take().ok_or_else(|| anyhow!("No MCP stdin"))?;
                 let stdout = BufReader::new(
@@ -562,6 +570,8 @@ impl McpManager {
                     next_id: 0,
                     protocol_version: None,
                     server_info: None,
+                    #[cfg(windows)]
+                    _job_guard: job_guard,
                 };
                 let res = match conn
                     .rpc("initialize", init_params, spec.timeout(), cancel)

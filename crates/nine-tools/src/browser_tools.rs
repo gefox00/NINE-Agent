@@ -39,7 +39,10 @@ impl BrowserSession {
         if let Some(pid) = self.child.id() {
             let outcome = crate::proc_tree::kill_process_tree_sync(pid);
             if !outcome.is_tree_killed() {
-                tracing::warn!(?outcome, "browser session drop: process tree may still be alive");
+                tracing::warn!(
+                    ?outcome,
+                    "browser session drop: process tree may still be alive"
+                );
             }
         }
     }

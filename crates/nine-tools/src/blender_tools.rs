@@ -187,8 +187,10 @@ async fn run_blender_python(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
+    // W3: spawn suspended, assign to a kill-on-close Job Object, resume.
+    // `_job_guard` must stay alive until the child is reaped below.
+    let (mut child, _job_guard) = crate::proc_tree::spawn_suspended_tokio(cmd)
+        .await
         .with_context(|| format!("Failed to spawn Blender at {}", blender_bin.display()))?;
 
     let mut stdout_pipe = child.stdout.take();

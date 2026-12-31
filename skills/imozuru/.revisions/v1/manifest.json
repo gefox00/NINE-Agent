@@ -1,0 +1,43 @@
+{
+  "id": "imozuru",
+  "name": "imozuru (芋づる式探索)",
+  "version": "0.1.0",
+  "description": "知らない分野を用語・中心人物・媒体から引用・著者をたどる芋づる式で掘り、原文を要約せず保存する探索スキル。実体は .nine-agent/backends/imozuru (MaryCache/imozuru, MIT) へ委譲する薄いラッパー。Gear 1 既定、現行版・条件比較・網羅は Gear 2、統合は imogui 共通 Gear 3 へ昇格。",
+  "tags": [
+    "research",
+    "imozuru",
+    "primary-sources",
+    "literature",
+    "芋づる"
+  ],
+  "triggers": [
+    "芋づる式に調べて",
+    "論文・先行研究を漁って",
+    "原典を原文で落として",
+    "最新動向を比較・網羅して",
+    "/imozuru",
+    "literature dive",
+    "deep search with primary sources"
+  ],
+  "required_tools": [],
+  "required_permissions": [],
+  "dependencies": [],
+  "supported_platforms": [
+    "windows"
+  ],
+  "input_schema": {
+    "type": "object"
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "validation": "manifest + policy check + sandbox test",
+  "confidence": 0.4,
+  "success_count": 0,
+  "failure_count": 0,
+  "last_verified": null,
+  "source": "MaryCache/imozuru (MIT) — thin wrapper over .nine-agent/backends/imozuru",
+  "lifecycle": "draft",
+  "revision_number": 1,
+  "updated_at": "2026-12-31T09:50:46.634675700+00:00"
+}

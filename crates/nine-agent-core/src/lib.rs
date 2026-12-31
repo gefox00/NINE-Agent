@@ -89,6 +89,8 @@ impl AgentConfig {
 pub struct TurnOutcome {
     pub session_id: String,
     pub turn_id: String,
+    pub input_id: String,
+    pub output_id: String,
     pub state: TurnState,
     pub final_text: String,
     pub steps: usize,
@@ -309,6 +311,8 @@ pub struct AgentRuntime {
     pending_approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
     interactive_approvals: AtomicBool,
     turn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    // At most one pending message per running session. Never inherited by a later turn.
+    pending_steers: Mutex<HashMap<String, (String, String)>>,
     active_cancels: Mutex<HashMap<String, (String, CancellationToken)>>,
     resource_locks: ResourceLocks,
     inference_policy: Mutex<InferencePolicy>,
@@ -401,6 +405,7 @@ impl AgentRuntime {
             pending_approvals: Mutex::new(HashMap::new()),
             interactive_approvals: AtomicBool::new(false),
             turn_locks: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(HashMap::new()),
             active_cancels: Mutex::new(HashMap::new()),
             resource_locks: ResourceLocks::default(),
             inference_policy: Mutex::new(InferencePolicy::default()),
@@ -1107,16 +1112,31 @@ impl AgentRuntime {
     }
 
     pub async fn estimate_context_tokens_for(&self, sid: &str) -> usize {
-        let msgs = self.session_state(sid).await.messages;
-        let hist: usize = msgs.iter().map(estimate_message_tokens).sum();
-        hist + 600
+        let st = self.session_state(sid).await;
+        let mut total: usize = st.messages.iter().map(estimate_message_tokens).sum();
+        // Fixed per-request overhead that the history-only sum misses:
+        // the system prompt (base + pinned memories + workspace rules)
+        // and the tool schemas for the currently enabled categories.
+        // Without these, the reported estimate understates the real
+        // request by several thousand tokens.
+        total = total.saturating_add(estimate_text_tokens(&self.build_system_prompt(None)));
+        if !st.enabled_categories.is_empty() {
+            let defs = self
+                .registry
+                .definitions_for_categories(&st.enabled_categories);
+            total = total.saturating_add(
+                defs.iter()
+                    .map(|d| estimate_text_tokens(&serde_json::to_string(d).unwrap_or_default()))
+                    .sum::<usize>(),
+            );
+        }
+        total
     }
 
     pub async fn budget_report_for(&self, sid: &str) -> TokenBudgetReport {
         let caps = self.backend.capabilities().await;
         let ctx_mgr = ContextManager::new(self.config.context_budget.clone())
             .with_context_limit(caps.max_context_tokens);
-        let (sys_base, pinned_txt, rules_txt) = self.build_prompt_sections();
         let st = self.session_state(sid).await;
         let cats = ToolRegistry::select_categories(
             self.execution_mode().await,
@@ -1124,8 +1144,10 @@ impl AgentRuntime {
             &st.enabled_categories,
         );
         let tools = self.registry.definitions_for_categories(&cats);
-        let (rep, _) =
-            ctx_mgr.evaluate_budget(&sys_base, &tools, &pinned_txt, &rules_txt, &st.messages, "");
+        // Measure the prompt actually sent (pinned/rules/skills/experiences/RAG/tool list
+        // included), not just the base sections, so the report matches the real request.
+        let full_prompt = self.build_system_prompt_for_tools("", &tools, None);
+        let (rep, _) = ctx_mgr.evaluate_budget(&full_prompt, &tools, "", "", &st.messages, "");
         rep
     }
 
@@ -1282,6 +1304,45 @@ impl AgentRuntime {
     /// connected (e.g., smartphone screen sleep while HTTP `/api/approvals` server is active).
     pub fn set_interactive_approvals_enabled(&self, enabled: bool) {
         self.interactive_approvals.store(enabled, Ordering::Relaxed);
+    }
+
+    pub async fn active_turn_id(&self, sid: &str) -> Option<String> {
+        self.active_cancels
+            .lock()
+            .await
+            .get(sid)
+            .map(|(id, _)| id.clone())
+    }
+
+    /// Accepted means buffered until the next model step. No approval or tool calls here.
+    pub async fn steer(&self, sid: &str, turn: &str, text: &str) -> Result<()> {
+        let text = text.trim();
+        if text.is_empty()
+            || text.len() > 8192
+            || text.starts_with('/')
+            || text.lines().any(nine_protocol::is_reference_line)
+        {
+            return Err(anyhow!(
+                "途中指示はアズの本文のみ、UTF-8 8192 バイトまでです。"
+            ));
+        }
+        let active = self.active_cancels.lock().await;
+        if !active
+            .get(sid)
+            .is_some_and(|(id, cancel)| id == turn && !cancel.is_cancelled())
+        {
+            return Err(anyhow!("対象ターンは終了済みか、中断中です。"));
+        }
+        let mut slot = self.pending_steers.lock().await;
+        if slot.contains_key(sid) {
+            return Err(anyhow!("ひとつ前の途中指示が反映待ちです。"));
+        }
+        slot.insert(sid.to_owned(), (turn.to_owned(), text.to_owned()));
+        self.emit(AgentEvent::Info {
+            session_id: sid.into(),
+            message: format!("途中指示を受付 [{turn}]"),
+        });
+        Ok(())
     }
 
     pub async fn pending_approvals_for(
@@ -1463,6 +1524,8 @@ impl AgentRuntime {
 
     async fn check_approval(&self, req: ApprovalCheckRequest<'_>) -> ApprovalDecision {
         let ApprovalCheckRequest {
+            limit,
+            always_ask,
             sid,
             turn_id,
             call_id,
@@ -1475,13 +1538,23 @@ impl AgentRuntime {
         if cancel.is_cancelled() {
             return ApprovalDecision::Deny;
         }
-        let mode = self.approval_mode().await;
+        let host = self.approval_mode().await;
+        let mode = match (host, limit) {
+            (m, None) => m,
+            (ApprovalMode::Suggest, _) | (_, Some(ApprovalMode::Suggest)) => ApprovalMode::Suggest,
+            (ApprovalMode::AutoEdit, _) | (_, Some(ApprovalMode::AutoEdit)) => {
+                ApprovalMode::AutoEdit
+            }
+            _ => ApprovalMode::FullAuto,
+        };
         let auto = match mode {
             ApprovalMode::FullAuto => true,
             ApprovalMode::AutoEdit => matches!(risk, ToolRisk::ReadOnly | ToolRisk::WorkspaceEdit),
             ApprovalMode::Suggest => matches!(risk, ToolRisk::ReadOnly),
         };
-        if auto || self.always_approved.read().await.contains(tool_name) {
+        if !always_ask
+            && (auto || (limit.is_none() && self.always_approved.read().await.contains(tool_name)))
+        {
             return ApprovalDecision::ApproveOnce;
         }
 
@@ -1496,10 +1569,13 @@ impl AgentRuntime {
         let req_id = format!("appr_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
         let now = Utc::now();
         let expires_at = now + ChronoDuration::seconds(self.config.approval_ttl_secs as i64);
-        let reason = format!(
+        let mut reason = format!(
             "Approval mode `{}` requires confirmation for `{tool_name}` (risk={risk:?}, side_effect={side_effect:?})",
             mode.as_str()
         );
+        if always_ask || limit.is_some() {
+            reason.push_str(" [one turn only]");
+        }
         let info = PendingApprovalInfo {
             request_id: req_id.clone(),
             session_id: sid.to_string(),
@@ -1562,7 +1638,7 @@ impl AgentRuntime {
             res = rx => res.unwrap_or(ApprovalDecision::Deny),
         };
 
-        if dec == ApprovalDecision::ApproveAlwaysForTool {
+        if dec == ApprovalDecision::ApproveAlwaysForTool && !always_ask && limit.is_none() {
             self.always_approved
                 .write()
                 .await
@@ -1573,7 +1649,7 @@ impl AgentRuntime {
 
     // ---------- Prompt Construction ----------
 
-    fn build_prompt_sections(&self) -> (String, String, String) {
+    fn build_prompt_sections(&self, pinned_budget: Option<usize>) -> (String, String, String) {
         let ws = self.config.workspace.display();
         let rules = load_workspace_rules(&self.config.workspace);
         let pinned = match self.tool_ctx.store.memory_pinned_within_budget(
@@ -1611,18 +1687,31 @@ impl AgentRuntime {
         let mut pinned_txt = String::new();
         if !pinned.is_empty() {
             pinned_txt.push_str("### Pinned Persistent Memories\n");
+            let heading_len = pinned_txt.len();
             for m in pinned {
+                let before = pinned_txt.len();
                 pinned_txt.push_str(&format!(
                     "- [{}|{}|src={}] {}: {}\n",
                     m.scope, m.category, m.source, m.title, m.content
                 ));
+                // The legacy store always returns at least its first pin, even for zero.
+                // Enforce an explicit desktop budget including metadata, never slice a pin.
+                if pinned_budget.is_some_and(|cap| {
+                    estimate_text_tokens(&pinned_txt)
+                        > cap.min(self.config.pinned_memory_token_budget)
+                }) {
+                    pinned_txt.truncate(before);
+                }
+            }
+            if pinned_txt.len() == heading_len {
+                pinned_txt.clear();
             }
         }
         (base, pinned_txt, rules)
     }
 
-    fn build_system_prompt(&self) -> String {
-        let (mut prompt, pinned_txt, rules) = self.build_prompt_sections();
+    fn build_system_prompt(&self, pinned_budget: Option<usize>) -> String {
+        let (mut prompt, pinned_txt, rules) = self.build_prompt_sections(pinned_budget);
         if !pinned_txt.is_empty() {
             prompt.push('\n');
             prompt.push_str(&pinned_txt);
@@ -1661,8 +1750,9 @@ impl AgentRuntime {
         &self,
         query: &str,
         tool_defs: &[nine_protocol::ToolDefinition],
+        pinned_budget: Option<usize>,
     ) -> String {
-        let mut prompt = self.build_system_prompt_for_query(query);
+        let mut prompt = self.build_system_prompt_for_query(query, pinned_budget);
         if tool_defs.is_empty() {
             prompt.push_str(
                 "\n### Active Tool Access (This Turn)\n\
@@ -1683,8 +1773,8 @@ impl AgentRuntime {
         prompt
     }
 
-    fn build_system_prompt_for_query(&self, query: &str) -> String {
-        let mut prompt = self.build_system_prompt();
+    fn build_system_prompt_for_query(&self, query: &str, pinned_budget: Option<usize>) -> String {
+        let mut prompt = self.build_system_prompt(pinned_budget);
         if query.trim().is_empty() {
             return prompt;
         }
@@ -2126,10 +2216,45 @@ impl AgentRuntime {
         if sid.trim().is_empty() {
             return Err(anyhow!("TurnRequest.session_id must not be empty"));
         }
+        let opts = req.composer.clone().unwrap_or_default();
+        if opts
+            .tool_names
+            .as_ref()
+            .is_some_and(|names| names.iter().any(|n| self.registry.get(n).is_none()))
+        {
+            return Err(anyhow!("Unknown tool in request. Refresh the tools list."));
+        }
+        let has_quote =
+            req.composer.is_some() && req.user_input.lines().any(nine_protocol::is_reference_line);
+        let references_only = has_quote
+            && req
+                .user_input
+                .lines()
+                .all(|line| line.trim().is_empty() || nine_protocol::is_reference_line(line));
+        // Slash commands have a separate dispatcher. A limited turn must never bypass its tool policy.
+        let restricted = has_quote
+            || opts.tool_names.is_some()
+            || opts.approval_mode.is_some()
+            || opts.ask_every_tool
+            || req.composer.is_some() && req.execution_mode == Some(ExecutionMode::Chat);
+        if restricted && req.user_input.trim_start().starts_with('/') {
+            return Err(anyhow!(
+                "Slash commands are unavailable with turn restrictions or quotations."
+            ));
+        }
+        eprintln!("TRACE run_turn_request: enter_foreground done");
         let _foreground = self.enter_foreground().await?;
+        eprintln!("TRACE run_turn_request: foreground acquired");
         self.ensure_session_loaded(&sid).await?;
+        eprintln!("TRACE run_turn_request: session loaded");
 
         let turn_id = req.turn_id.unwrap_or_else(new_turn_id);
+        let input_id = req
+            .input_id
+            .unwrap_or_else(|| format!("input_{}", uuid::Uuid::new_v4().simple()));
+        let output_id = req
+            .output_id
+            .unwrap_or_else(|| format!("output_{}", uuid::Uuid::new_v4().simple()));
         // Only transition to Queued if no turn is already actively running on this session,
         // avoiding clobbering an in-flight turn's Running/WaitingForApproval state!
         let already_active = self.session_state(&sid).await.turn_state.is_active();
@@ -2145,23 +2270,29 @@ impl AgentRuntime {
         }
 
         // Per-session serialization ONLY (different sessions run concurrently!)
+        eprintln!("TRACE run_turn_request: acquiring turn lock");
         let lock = self.turn_lock_for(&sid).await;
         let _turn_guard = lock.lock().await;
+        eprintln!("TRACE run_turn_request: turn lock acquired");
 
         if self.is_deleted(&sid).await {
             return Err(anyhow!("Session '{sid}' was deleted before turn started"));
         }
 
         // Slash command handling executes inside the session's lock without global coupling
+        eprintln!("TRACE run_turn_request: slash check");
         if let Some(slash_reply) = self
             .try_handle_slash_command_for(&sid, &req.user_input)
             .await?
         {
+            eprintln!("TRACE run_turn_request: slash handled");
             self.set_turn_state(&sid, &turn_id, TurnState::Completed, false, None)
                 .await;
             return Ok(TurnOutcome {
                 session_id: sid,
                 turn_id,
+                input_id,
+                output_id,
                 state: TurnState::Completed,
                 final_text: slash_reply,
                 steps: 0,
@@ -2178,6 +2309,8 @@ impl AgentRuntime {
 
         let mut turn_rec = TurnRunRecord {
             turn_id: turn_id.clone(),
+            input_id: input_id.clone(),
+            output_id: output_id.clone(),
             session_id: sid.clone(),
             state: TurnState::Running,
             user_input: req.user_input.clone(),
@@ -2193,6 +2326,7 @@ impl AgentRuntime {
         self.emit(AgentEvent::TurnStarted {
             session_id: sid.clone(),
             turn_id: turn_id.clone(),
+            input_id: input_id.clone(),
             user_input: req.user_input.clone(),
         });
         self.set_turn_state(&sid, &turn_id, TurnState::Running, true, None)
@@ -2272,7 +2406,11 @@ impl AgentRuntime {
             None => self.execution_mode().await,
         };
         let max_steps = req.max_steps.unwrap_or(self.config.max_steps).max(1);
+        let no_tools =
+            references_only || (req.composer.is_some() && exec_mode == ExecutionMode::Chat);
+        eprintln!("TRACE run_turn_request: caps");
         let caps = self.backend.capabilities().await;
+        eprintln!("TRACE run_turn_request: caps done");
         let ctx_mgr = ContextManager::new(self.config.context_budget.clone())
             .with_context_limit(caps.max_context_tokens);
 
@@ -2290,500 +2428,572 @@ impl AgentRuntime {
         let mut recovery_note: Option<String> = None;
         let mut executed_call_ids: BTreeSet<String> = BTreeSet::new();
 
-        for step in 0..max_steps {
-            if cancel.is_cancelled() || self.is_deleted(&sid).await {
-                final_state = TurnState::Cancelled;
-                break;
-            }
-            steps = step + 1;
-            if incomplete_retries == 0 {
-                self.set_turn_state(&sid, &turn_id, TurnState::Running, true, None)
-                    .await;
-            }
-
-            // Recover tool categories from session history so follow-ups ("報告して", "続けて") never drop tools!
-            let inferred_cats = {
-                let st_snap = self.session_state(&sid).await;
-                self.infer_categories_from_messages(&st_snap.messages)
-            };
-            let extra_cats = {
-                let mut merged = self.session_state(&sid).await.enabled_categories;
-                if !inferred_cats.is_empty() && exec_mode != ExecutionMode::Chat {
-                    merged.extend(inferred_cats.iter().copied());
-                    self.with_session(&sid, |st| {
-                        st.enabled_categories.extend(inferred_cats.iter().copied());
-                    })
-                    .await;
-                }
-                merged
-            };
-            let selected_cats =
-                ToolRegistry::select_categories(exec_mode, &req.user_input, &extra_cats);
-            let tool_defs = self.registry.definitions_for_categories(&selected_cats);
-
-            // Context budget check (60% tidy / 75% compress / 90% force trim)
-            let (sys_base, pinned_txt, rules_txt) = self.build_prompt_sections();
-            let current_msgs = self.session_state(&sid).await.messages;
-            let (budget_rep, action) = ctx_mgr.evaluate_budget(
-                &sys_base,
-                &tool_defs,
-                &pinned_txt,
-                &rules_txt,
-                &current_msgs,
-                "",
-            );
-
-            // Optional opt-in NINE-Core profile policy with hysteresis/cooldown
-            if matches!(
-                action,
-                BudgetAction::CompressHistory | BudgetAction::ForceBudgetTrim
-            ) {
-                let tel = self.backend.fetch_telemetry().await;
-                let maybe_prof = self
-                    .inference_policy
-                    .lock()
-                    .await
-                    .recommend_profile(&tel, budget_rep.total_used_tokens);
-                if let Some(prof) = maybe_prof {
-                    info!(session_id = %sid, profile = prof, "inference policy recommending profile switch");
-                    if let Err(e) = self.backend.switch_profile(prof, None).await {
-                        warn!(profile = prof, error = %e, "auto profile switch failed; continuing with compaction");
-                    }
-                }
-            }
-
-            match action {
-                BudgetAction::PreventiveTidy => {
-                    let mut cloned = self.session_state(&sid).await.messages;
-                    if let Ok(n) =
-                        ctx_mgr.tidy_large_tool_outputs(&sid, &mut cloned, &self.tool_ctx.store)
-                    {
-                        if n > 0 {
-                            self.with_session(&sid, |st| st.messages = cloned).await;
-                        }
-                    }
-                }
-                BudgetAction::CompressHistory => {
-                    self.set_turn_state(
-                        &sid,
-                        &turn_id,
-                        TurnState::Compacting,
-                        false,
-                        Some(format!(
-                            "Auto-compacting context ({:.0}% budget)",
-                            budget_rep.usage_ratio * 100.0
-                        )),
-                    )
-                    .await;
-                    if let Err(e) = self.compact_session_locked(&sid, None, false).await {
-                        warn!(session_id = %sid, error = %e, "auto compaction failed; proceeding with existing history");
-                    }
-                    self.set_turn_state(&sid, &turn_id, TurnState::Running, true, None)
-                        .await;
-                }
-                BudgetAction::ForceBudgetTrim => {
-                    self.set_turn_state(
-                        &sid,
-                        &turn_id,
-                        TurnState::Compacting,
-                        false,
-                        Some(format!(
-                            "Hard context budget trim ({:.0}%)",
-                            budget_rep.usage_ratio * 100.0
-                        )),
-                    )
-                    .await;
-                    if let Err(e) = self.compact_session_locked(&sid, Some(2), false).await {
-                        warn!(session_id = %sid, error = %e, "hard context trim failed");
-                    }
-                    self.set_turn_state(&sid, &turn_id, TurnState::Running, true, None)
-                        .await;
-                }
-                BudgetAction::None => {}
-            }
-
-            let mut system_prompt = self.build_system_prompt_for_tools(&req.user_input, &tool_defs);
-            if let Some(note) = recovery_note.take() {
-                system_prompt.push_str(&format!("\n### Recovery Instruction\n{note}\n"));
-            }
-            let mut request_msgs = vec![ChatMessage::system(system_prompt)];
-            request_msgs.extend(self.session_state(&sid).await.messages.iter().cloned());
-
-            let events_c = self.events.clone();
-            let sid_c = sid.clone();
-            let tid_c = turn_id.clone();
-
-            // NOTE: Zero global locks held while streaming from LLM!
-            let comp = self
-                .backend
-                .chat_stream_boxed(
-                    &request_msgs,
-                    &tool_defs,
-                    cancel.clone(),
-                    Box::new(move |chunk| match chunk {
-                        StreamChunk::Content(delta) => {
-                            events_c.emit(AgentEvent::ContentDelta {
-                                session_id: sid_c.clone(),
-                                turn_id: tid_c.clone(),
-                                delta,
-                            });
-                        }
-                        StreamChunk::Reasoning(delta) => {
-                            events_c.emit(AgentEvent::ReasoningDelta {
-                                session_id: sid_c.clone(),
-                                turn_id: tid_c.clone(),
-                                delta,
-                            });
-                        }
-                    }),
-                )
-                .await;
-
-            let comp = match comp {
-                Ok(c) => c,
-                Err(BackendError::Cancelled) => {
+        // Step-budget continuation: when the per-round budget is exhausted
+        // while the model is still issuing tool calls, inject a continuation
+        // prompt and resume instead of failing the turn. Bounded by
+        // MAX_STEP_CONTINUATIONS so a runaway loop still terminates.
+        const MAX_STEP_CONTINUATIONS: usize = 3;
+        let mut step_continuations = 0usize;
+        'step_loop: loop {
+            for step in 0..max_steps {
+                eprintln!("TRACE run_turn_request: step {step}");
+                if cancel.is_cancelled() || self.is_deleted(&sid).await {
                     final_state = TurnState::Cancelled;
-                    break;
+                    break 'step_loop;
                 }
-                Err(err)
-                    if err.is_peg_format_error()
-                        && incomplete_retries < MAX_INCOMPLETE_RETRIES
-                        && step + 1 < max_steps =>
-                {
-                    incomplete_retries += 1;
-                    pending_incomplete_reason = Some(format!("peg_format_error: {err}"));
-                    let escalated = !tool_retry_escalated && exec_mode != ExecutionMode::Chat;
-                    if escalated {
-                        tool_retry_escalated = true;
+                steps = step + 1;
+                if incomplete_retries == 0 {
+                    self.set_turn_state(&sid, &turn_id, TurnState::Running, true, None)
+                        .await;
+                }
+                let steer = self.pending_steers.lock().await.remove(&sid);
+                if let Some((owner, text)) = steer {
+                    if owner == turn_id {
+                        self.with_session(&sid, |s| s.messages.push(ChatMessage::user(text)))
+                            .await;
+                        self.emit(AgentEvent::Info {
+                            session_id: sid.clone(),
+                            message: format!("途中指示を会話に反映 [{turn_id}] step {steps}"),
+                        });
+                    }
+                }
+
+                // Recover tool categories from session history so follow-ups never drop tools!
+                let inferred_cats = {
+                    let st_snap = self.session_state(&sid).await;
+                    self.infer_categories_from_messages(&st_snap.messages)
+                };
+                let extra_cats = {
+                    let mut merged = self.session_state(&sid).await.enabled_categories;
+                    if !inferred_cats.is_empty() && exec_mode != ExecutionMode::Chat {
+                        merged.extend(inferred_cats.iter().copied());
                         self.with_session(&sid, |st| {
-                            st.enabled_categories.extend([
-                                ToolCategory::Core,
-                                ToolCategory::Filesystem,
-                                ToolCategory::Git,
-                                ToolCategory::Shell,
-                            ]);
+                            st.enabled_categories.extend(inferred_cats.iter().copied());
                         })
                         .await;
                     }
-                    let reason = format!(
+                    merged
+                };
+                let selected_cats =
+                    ToolRegistry::select_categories(exec_mode, &req.user_input, &extra_cats);
+                let tool_defs = if no_tools {
+                    Arc::new(Vec::new())
+                } else if let Some(names) = &opts.tool_names {
+                    Arc::new(
+                        self.registry
+                            .definitions()
+                            .into_iter()
+                            .filter(|def| names.contains(&def.function.name))
+                            .collect(),
+                    )
+                } else {
+                    self.registry.definitions_for_categories(&selected_cats)
+                };
+
+                // Context budget check (60% tidy / 75% compress / 90% force trim)
+                let pinned_budget = if opts.omit_pinned {
+                    Some(0)
+                } else {
+                    opts.pinned_budget
+                };
+                let (sys_base, pinned_txt, rules_txt) = self.build_prompt_sections(pinned_budget);
+                let current_msgs = self.session_state(&sid).await.messages;
+                let (budget_rep, action) = ctx_mgr.evaluate_budget(
+                    &sys_base,
+                    &tool_defs,
+                    &pinned_txt,
+                    &rules_txt,
+                    &current_msgs,
+                    "",
+                );
+
+                // Optional opt-in NINE-Core profile policy with hysteresis/cooldown
+                if matches!(
+                    action,
+                    BudgetAction::CompressHistory | BudgetAction::ForceBudgetTrim
+                ) {
+                    let tel = self.backend.fetch_telemetry().await;
+                    let maybe_prof = self
+                        .inference_policy
+                        .lock()
+                        .await
+                        .recommend_profile(&tel, budget_rep.total_used_tokens);
+                    if let Some(prof) = maybe_prof {
+                        info!(session_id = %sid, profile = prof, "inference policy recommending profile switch");
+                        if let Err(e) = self.backend.switch_profile(prof, None).await {
+                            warn!(profile = prof, error = %e, "auto profile switch failed; continuing with compaction");
+                        }
+                    }
+                }
+
+                match action {
+                    BudgetAction::PreventiveTidy => {
+                        let mut cloned = self.session_state(&sid).await.messages;
+                        if let Ok(n) =
+                            ctx_mgr.tidy_large_tool_outputs(&sid, &mut cloned, &self.tool_ctx.store)
+                        {
+                            if n > 0 {
+                                self.with_session(&sid, |st| st.messages = cloned).await;
+                            }
+                        }
+                    }
+                    BudgetAction::CompressHistory => {
+                        self.set_turn_state(
+                            &sid,
+                            &turn_id,
+                            TurnState::Compacting,
+                            false,
+                            Some(format!(
+                                "Auto-compacting context ({:.0}% budget)",
+                                budget_rep.usage_ratio * 100.0
+                            )),
+                        )
+                        .await;
+                        if let Err(e) = self.compact_session_locked(&sid, None, false).await {
+                            warn!(session_id = %sid, error = %e, "auto compaction failed; proceeding with existing history");
+                        }
+                        self.set_turn_state(&sid, &turn_id, TurnState::Running, true, None)
+                            .await;
+                    }
+                    BudgetAction::ForceBudgetTrim => {
+                        self.set_turn_state(
+                            &sid,
+                            &turn_id,
+                            TurnState::Compacting,
+                            false,
+                            Some(format!(
+                                "Hard context budget trim ({:.0}%)",
+                                budget_rep.usage_ratio * 100.0
+                            )),
+                        )
+                        .await;
+                        if let Err(e) = self.compact_session_locked(&sid, Some(2), false).await {
+                            warn!(session_id = %sid, error = %e, "hard context trim failed");
+                        }
+                        self.set_turn_state(&sid, &turn_id, TurnState::Running, true, None)
+                            .await;
+                    }
+                    BudgetAction::None => {}
+                }
+                let mut system_prompt =
+                    self.build_system_prompt_for_tools(&req.user_input, &tool_defs, pinned_budget);
+                if let Some(note) = recovery_note.take() {
+                    system_prompt.push_str(&format!("\n### Recovery Instruction\n{note}\n"));
+                }
+                let mut request_msgs = vec![ChatMessage::system(system_prompt)];
+                request_msgs.extend(self.session_state(&sid).await.messages.iter().cloned());
+
+                let events_c = self.events.clone();
+                let sid_c = sid.clone();
+                let tid_c = turn_id.clone();
+
+                // NOTE: Zero global locks held while streaming from LLM!
+                let comp = self
+                    .backend
+                    .chat_stream_boxed(
+                        &request_msgs,
+                        &tool_defs,
+                        cancel.clone(),
+                        Box::new(move |chunk| match chunk {
+                            StreamChunk::Content(delta) => {
+                                events_c.emit(AgentEvent::ContentDelta {
+                                    session_id: sid_c.clone(),
+                                    turn_id: tid_c.clone(),
+                                    delta,
+                                });
+                            }
+                            StreamChunk::Reasoning(delta) => {
+                                events_c.emit(AgentEvent::ReasoningDelta {
+                                    session_id: sid_c.clone(),
+                                    turn_id: tid_c.clone(),
+                                    delta,
+                                });
+                            }
+                        }),
+                    )
+                    .await;
+                let comp = match comp {
+                    Ok(c) => c,
+                    Err(BackendError::Cancelled) => {
+                        final_state = TurnState::Cancelled;
+                        break;
+                    }
+                    Err(err)
+                        if err.is_peg_format_error()
+                            && incomplete_retries < MAX_INCOMPLETE_RETRIES
+                            && step + 1 < max_steps =>
+                    {
+                        incomplete_retries += 1;
+                        pending_incomplete_reason = Some(format!("peg_format_error: {err}"));
+                        let escalated = !tool_retry_escalated && exec_mode != ExecutionMode::Chat;
+                        if escalated {
+                            tool_retry_escalated = true;
+                            self.with_session(&sid, |st| {
+                                st.enabled_categories.extend([
+                                    ToolCategory::Core,
+                                    ToolCategory::Filesystem,
+                                    ToolCategory::Git,
+                                    ToolCategory::Shell,
+                                ]);
+                            })
+                            .await;
+                        }
+                        let reason = format!(
                         "Model emitted invalid/unmatched tool format ({err}); retry {incomplete_retries}/{MAX_INCOMPLETE_RETRIES}{}",
                         if escalated { " (escalated coding tool categories)" } else { "" }
                     );
-                    warn!(session_id = %sid, turn_id = %turn_id, retry = incomplete_retries, escalated = escalated, error = %err, "retrying after peg-native format error");
-                    self.set_turn_state(&sid, &turn_id, TurnState::Retrying, true, Some(reason))
+                        warn!(session_id = %sid, turn_id = %turn_id, retry = incomplete_retries, escalated = escalated, error = %err, "retrying after peg-native format error");
+                        self.set_turn_state(
+                            &sid,
+                            &turn_id,
+                            TurnState::Retrying,
+                            true,
+                            Some(reason),
+                        )
                         .await;
-                    recovery_note = Some(if escalated {
-                        "Your previous output attempted to call a tool that was not attached, causing a parser error. Coding tools are now attached. Invoke ONLY an attached tool or answer directly to the user.".into()
-                    } else {
-                        "Your previous output did not match the expected message/tool format. Emit either a valid attached tool call or a direct final answer.".into()
-                    });
-                    continue;
-                }
-                Err(BackendError::IncompleteStream {
-                    reason,
-                    finish_reason,
-                    partial_reasoning,
-                    partial_content,
-                }) => {
-                    last_finish_reason = finish_reason.clone();
-                    if incomplete_retries < MAX_INCOMPLETE_RETRIES && step + 1 < max_steps {
-                        incomplete_retries += 1;
-                        pending_incomplete_reason = Some(format!("incomplete_stream: {reason}"));
-                        let r = format!(
-                            "Incomplete SSE stream ({reason}); retry {incomplete_retries}/{MAX_INCOMPLETE_RETRIES}"
-                        );
-                        warn!(session_id = %sid, turn_id = %turn_id, retry = incomplete_retries, rlen = partial_reasoning.len(), clen = partial_content.len(), error = %reason, "retrying after incomplete stream");
-                        self.set_turn_state(&sid, &turn_id, TurnState::Retrying, true, Some(r))
-                            .await;
-                        recovery_note = Some(
-                            "The previous response stream ended prematurely before finishing. Provide a concise final answer or a valid tool call.".into(),
-                        );
+                        recovery_note = Some(if escalated {
+                            "Your previous output attempted to call a tool that was not attached, causing a parser error. Coding tools are now attached. Invoke ONLY an attached tool or answer directly to the user.".into()
+                        } else {
+                            "Your previous output did not match the expected message/tool format. Emit either a valid attached tool call or a direct final answer.".into()
+                        });
                         continue;
                     }
-                    final_state = TurnState::IncompleteResponse;
-                    error_out = Some(format!(
+                    Err(BackendError::IncompleteStream {
+                        reason,
+                        finish_reason,
+                        partial_reasoning,
+                        partial_content,
+                    }) => {
+                        last_finish_reason = finish_reason.clone();
+                        if incomplete_retries < MAX_INCOMPLETE_RETRIES && step + 1 < max_steps {
+                            incomplete_retries += 1;
+                            pending_incomplete_reason =
+                                Some(format!("incomplete_stream: {reason}"));
+                            let r = format!(
+                            "Incomplete SSE stream ({reason}); retry {incomplete_retries}/{MAX_INCOMPLETE_RETRIES}"
+                        );
+                            warn!(session_id = %sid, turn_id = %turn_id, retry = incomplete_retries, rlen = partial_reasoning.len(), clen = partial_content.len(), error = %reason, "retrying after incomplete stream");
+                            self.set_turn_state(&sid, &turn_id, TurnState::Retrying, true, Some(r))
+                                .await;
+                            recovery_note = Some(
+                            "The previous response stream ended prematurely before finishing. Provide a concise final answer or a valid tool call.".into(),
+                        );
+                            continue;
+                        }
+                        final_state = TurnState::IncompleteResponse;
+                        error_out = Some(format!(
                         "incomplete_stream: {reason} (partial_reasoning={} chars, partial_content={} chars)",
                         partial_reasoning.len(),
                         partial_content.len()
                     ));
-                    break;
-                }
-                Err(e) => {
-                    let msg = format!("LLM error: {e}");
-                    final_state = TurnState::Failed;
-                    error_out = Some(msg.clone());
-                    self.emit(AgentEvent::Error {
-                        session_id: sid.clone(),
-                        message: msg,
-                    });
-                    break;
-                }
-            };
-
-            last_timings = comp.timings.clone();
-            last_finish_reason = comp.finish_reason.clone();
-
-            let content_empty = comp.content.trim().is_empty();
-            let reasoning_present = !comp.reasoning.trim().is_empty();
-            let finish_length = comp.finish_reason.as_deref() == Some("length");
-
-            // Detect abnormal completions BEFORE ever transitioning to Completed or running broken tool calls!
-            let abnormal_reason: Option<String> = if comp.incomplete_tool_calls {
-                Some(if finish_length {
-                    "incomplete_tool_call_truncated_at_length".into()
-                } else {
-                    "incomplete_or_invalid_tool_call".into()
-                })
-            } else if comp.unparsed_tool_markup {
-                Some("unparsed_tool_call_markup".into())
-            } else if comp.tool_calls.is_empty() && content_empty && reasoning_present {
-                Some(if finish_length {
-                    "reasoning_only_token_limit".into()
-                } else {
-                    "reasoning_only_no_final_or_tool".into()
-                })
-            } else if comp.tool_calls.is_empty() && content_empty && !reasoning_present {
-                Some("empty_response".into())
-            } else if comp.tool_calls.is_empty() && finish_length {
-                Some("truncated_at_token_or_context_limit".into())
-            } else {
-                None
-            };
-
-            if let Some(reason_code) = abnormal_reason {
-                warn!(
-                    session_id = %sid,
-                    turn_id = %turn_id,
-                    step = steps,
-                    reason = %reason_code,
-                    finish_reason = ?comp.finish_reason,
-                    rlen = comp.reasoning.len(),
-                    clen = comp.content.len(),
-                    tc_len = comp.tool_calls.len(),
-                    timings_present = comp.timings.timings_present,
-                    retries = incomplete_retries,
-                    "detected incomplete model response; refusing Completed transition"
-                );
-                // Do not execute broken/truncated tool calls. Retry only LLM completion (zero side-effect replay).
-                if incomplete_retries < MAX_INCOMPLETE_RETRIES
-                    && step + 1 < max_steps
-                    && reason_code != "truncated_at_token_or_context_limit"
-                    && reason_code != "reasoning_only_token_limit"
-                {
-                    incomplete_retries += 1;
-                    pending_incomplete_reason = Some(reason_code.clone());
-                    if reason_code == "unparsed_tool_call_markup"
-                        && !tool_retry_escalated
-                        && exec_mode != ExecutionMode::Chat
-                    {
-                        tool_retry_escalated = true;
-                        self.with_session(&sid, |st| {
-                            st.enabled_categories.extend([
-                                ToolCategory::Core,
-                                ToolCategory::Filesystem,
-                                ToolCategory::Git,
-                                ToolCategory::Shell,
-                            ]);
-                        })
-                        .await;
+                        break;
                     }
-                    self.set_turn_state(
-                        &sid,
-                        &turn_id,
-                        TurnState::Retrying,
-                        true,
-                        Some(format!(
-                            "{reason_code} (retry {incomplete_retries}/{MAX_INCOMPLETE_RETRIES})"
-                        )),
-                    )
-                    .await;
-                    recovery_note = Some(format!(
-                        "Your previous step ended in `{reason_code}` (finish_reason={:?}) without a complete answer or valid tool call. Do NOT stop after reasoning alone; emit either valid attached tool call(s) or a complete final answer to the user.",
-                        comp.finish_reason
-                    ));
-                    continue;
-                }
-                if !comp.content.is_empty() || !comp.reasoning.is_empty() {
-                    let partial_msg = ChatMessage::assistant(
-                        if comp.content.is_empty() {
-                            None
-                        } else {
-                            Some(comp.content.clone())
-                        },
-                        if comp.reasoning.is_empty() {
-                            None
-                        } else {
-                            Some(comp.reasoning.clone())
-                        },
-                        None,
-                    );
-                    self.with_session(&sid, |st| st.messages.push(partial_msg))
-                        .await;
-                }
-                final_text = comp.content;
-                final_state = TurnState::IncompleteResponse;
-                error_out = Some(reason_code);
-                break;
-            }
+                    Err(e) => {
+                        let msg = format!("LLM error: {e}");
+                        final_state = TurnState::Failed;
+                        error_out = Some(msg.clone());
+                        self.emit(AgentEvent::Error {
+                            session_id: sid.clone(),
+                            message: msg,
+                        });
+                        break;
+                    }
+                };
 
-            // Reset retry counter after obtaining a valid step response
-            incomplete_retries = 0;
-            pending_incomplete_reason = None;
+                last_timings = comp.timings.clone();
+                last_finish_reason = comp.finish_reason.clone();
 
-            let mut unique_tool_calls = Vec::with_capacity(comp.tool_calls.len());
-            let mut seen_in_step: BTreeSet<String> = BTreeSet::new();
-            for tc in comp.tool_calls {
-                if seen_in_step.insert(tc.id.clone()) {
-                    unique_tool_calls.push(tc);
+                let content_empty = comp.content.trim().is_empty();
+                let reasoning_present = !comp.reasoning.trim().is_empty();
+                let finish_length = comp.finish_reason.as_deref() == Some("length");
+
+                // Detect abnormal completions BEFORE ever transitioning to Completed or running broken tool calls!
+                let abnormal_reason: Option<String> = if comp.incomplete_tool_calls {
+                    Some(if finish_length {
+                        "incomplete_tool_call_truncated_at_length".into()
+                    } else {
+                        "incomplete_or_invalid_tool_call".into()
+                    })
+                } else if comp.unparsed_tool_markup {
+                    Some("unparsed_tool_call_markup".into())
+                } else if comp.tool_calls.is_empty() && content_empty && reasoning_present {
+                    Some(if finish_length {
+                        "reasoning_only_token_limit".into()
+                    } else {
+                        "reasoning_only_no_final_or_tool".into()
+                    })
+                } else if comp.tool_calls.is_empty() && content_empty && !reasoning_present {
+                    Some("empty_response".into())
+                } else if comp.tool_calls.is_empty() && finish_length {
+                    Some("truncated_at_token_or_context_limit".into())
                 } else {
+                    None
+                };
+
+                if let Some(reason_code) = abnormal_reason {
                     warn!(
                         session_id = %sid,
                         turn_id = %turn_id,
-                        call_id = %tc.id,
-                        tool = %tc.function.name,
-                        "dropped duplicate tool_call id within the same assistant step"
+                        step = steps,
+                        reason = %reason_code,
+                        finish_reason = ?comp.finish_reason,
+                        rlen = comp.reasoning.len(),
+                        clen = comp.content.len(),
+                        tc_len = comp.tool_calls.len(),
+                        timings_present = comp.timings.timings_present,
+                        retries = incomplete_retries,
+                        "detected incomplete model response; refusing Completed transition"
                     );
+                    // Do not execute broken/truncated tool calls. Retry only LLM completion (zero side-effect replay).
+                    if incomplete_retries < MAX_INCOMPLETE_RETRIES
+                        && step + 1 < max_steps
+                        && reason_code != "truncated_at_token_or_context_limit"
+                        && reason_code != "reasoning_only_token_limit"
+                    {
+                        incomplete_retries += 1;
+                        pending_incomplete_reason = Some(reason_code.clone());
+                        if reason_code == "unparsed_tool_call_markup"
+                            && !tool_retry_escalated
+                            && exec_mode != ExecutionMode::Chat
+                        {
+                            tool_retry_escalated = true;
+                            self.with_session(&sid, |st| {
+                                st.enabled_categories.extend([
+                                    ToolCategory::Core,
+                                    ToolCategory::Filesystem,
+                                    ToolCategory::Git,
+                                    ToolCategory::Shell,
+                                ]);
+                            })
+                            .await;
+                        }
+                        self.set_turn_state(
+                            &sid,
+                            &turn_id,
+                            TurnState::Retrying,
+                            true,
+                            Some(format!(
+                            "{reason_code} (retry {incomplete_retries}/{MAX_INCOMPLETE_RETRIES})"
+                        )),
+                        )
+                        .await;
+                        recovery_note = Some(format!(
+                        "Your previous step ended in `{reason_code}` (finish_reason={:?}) without a complete answer or valid tool call. Do NOT stop after reasoning alone; emit either valid attached tool call(s) or a complete final answer to the user.",
+                        comp.finish_reason
+                    ));
+                        continue;
+                    }
+                    if !comp.content.is_empty() || !comp.reasoning.is_empty() {
+                        let partial_msg = ChatMessage::assistant(
+                            if comp.content.is_empty() {
+                                None
+                            } else {
+                                Some(comp.content.clone())
+                            },
+                            if comp.reasoning.is_empty() {
+                                None
+                            } else {
+                                Some(comp.reasoning.clone())
+                            },
+                            None,
+                        );
+                        self.with_session(&sid, |st| st.messages.push(partial_msg))
+                            .await;
+                    }
+                    final_text = comp.content;
+                    final_state = TurnState::IncompleteResponse;
+                    error_out = Some(reason_code);
+                    break;
                 }
-            }
 
-            let assistant_msg = ChatMessage::assistant(
-                if comp.content.is_empty() {
-                    None
-                } else {
-                    Some(comp.content.clone())
-                },
-                if comp.reasoning.is_empty() {
-                    None
-                } else {
-                    Some(comp.reasoning.clone())
-                },
+                // Reset retry counter after obtaining a valid step response
+                incomplete_retries = 0;
+                pending_incomplete_reason = None;
+
+                let mut unique_tool_calls = Vec::with_capacity(comp.tool_calls.len());
+                let mut seen_in_step: BTreeSet<String> = BTreeSet::new();
+                for tc in comp.tool_calls {
+                    if seen_in_step.insert(tc.id.clone()) {
+                        unique_tool_calls.push(tc);
+                    } else {
+                        warn!(
+                            session_id = %sid,
+                            turn_id = %turn_id,
+                            call_id = %tc.id,
+                            tool = %tc.function.name,
+                            "dropped duplicate tool_call id within the same assistant step"
+                        );
+                    }
+                }
+
+                let assistant_msg = ChatMessage::assistant(
+                    if comp.content.is_empty() {
+                        None
+                    } else {
+                        Some(comp.content.clone())
+                    },
+                    if comp.reasoning.is_empty() {
+                        None
+                    } else {
+                        Some(comp.reasoning.clone())
+                    },
+                    if unique_tool_calls.is_empty() {
+                        None
+                    } else {
+                        Some(unique_tool_calls.clone())
+                    },
+                );
+
                 if unique_tool_calls.is_empty() {
-                    None
-                } else {
-                    Some(unique_tool_calls.clone())
-                },
-            );
+                    self.with_session(&sid, |st| st.messages.push(assistant_msg))
+                        .await;
+                    final_text = comp.content;
+                    final_state = TurnState::Completed;
+                    completed_normally = true;
+                    break;
+                }
 
-            if unique_tool_calls.is_empty() {
+                // Append assistant(tool_calls) and ensure EVERY tool_call receives a matching tool message
+                // even on cancel/error so tool-call integrity is NEVER broken!
                 self.with_session(&sid, |st| st.messages.push(assistant_msg))
                     .await;
-                final_text = comp.content;
-                final_state = TurnState::Completed;
-                completed_normally = true;
-                break;
-            }
 
-            // Append assistant(tool_calls) and ensure EVERY tool_call receives a matching tool message
-            // even on cancel/error so tool-call integrity is NEVER broken!
-            self.with_session(&sid, |st| st.messages.push(assistant_msg))
-                .await;
+                let mut cancelled_mid_tools = false;
+                for tc in unique_tool_calls {
+                    let tname = tc.function.name.clone();
+                    let targs_raw = tc.function.arguments.clone();
 
-            let mut cancelled_mid_tools = false;
-            for tc in unique_tool_calls {
-                let tname = tc.function.name.clone();
-                let targs_raw = tc.function.arguments.clone();
+                    // Guard against duplicate execution of identical call IDs across retries/steps
+                    if !executed_call_ids.insert(tc.id.clone()) {
+                        let dup_msg = format!("Skipped duplicate tool call id '{}'", tc.id);
+                        warn!(session_id = %sid, turn_id = %turn_id, call_id = %tc.id, tool = %tname, "prevented duplicate tool execution");
+                        self.with_session(&sid, |st| {
+                            st.messages.push(ChatMessage::tool(tc.id, tname, dup_msg))
+                        })
+                        .await;
+                        continue;
+                    }
 
-                // Guard against duplicate execution of identical call IDs across retries/steps
-                if !executed_call_ids.insert(tc.id.clone()) {
-                    let dup_msg = format!("Skipped duplicate tool call id '{}'", tc.id);
-                    warn!(session_id = %sid, turn_id = %turn_id, call_id = %tc.id, tool = %tname, "prevented duplicate tool execution");
-                    self.with_session(&sid, |st| {
-                        st.messages.push(ChatMessage::tool(tc.id, tname, dup_msg))
-                    })
-                    .await;
-                    continue;
-                }
+                    if cancel.is_cancelled() || self.is_deleted(&sid).await {
+                        cancelled_mid_tools = true;
+                        self.with_session(&sid, |st| {
+                            st.messages.push(ChatMessage::tool(
+                                tc.id,
+                                tname,
+                                "Skipped: turn was cancelled before tool executed.",
+                            ))
+                        })
+                        .await;
+                        continue;
+                    }
 
-                if cancel.is_cancelled() || self.is_deleted(&sid).await {
-                    cancelled_mid_tools = true;
-                    self.with_session(&sid, |st| {
-                        st.messages.push(ChatMessage::tool(
-                            tc.id,
-                            tname,
-                            "Skipped: turn was cancelled before tool executed.",
-                        ))
-                    })
-                    .await;
-                    continue;
-                }
+                    // Check at dispatch too. A guessed name or category escalation is not a grant.
+                    if no_tools
+                        || opts
+                            .tool_names
+                            .as_ref()
+                            .is_some_and(|allowed| !allowed.contains(&tname))
+                    {
+                        let out =
+                            ToolOutput::err(format!("Tool '{tname}' is disabled for this turn."));
+                        self.emit(AgentEvent::ToolCallCompleted {
+                            session_id: sid.clone(),
+                            turn_id: turn_id.clone(),
+                            call_id: tc.id.clone(),
+                            name: tname.clone(),
+                            output: out.clone(),
+                            duration_ms: 0,
+                        });
+                        self.with_session(&sid, |st| {
+                            st.messages
+                                .push(ChatMessage::tool(tc.id, tname, out.content))
+                        })
+                        .await;
+                        continue;
+                    }
 
-                let Some(tool) = self.registry.get(&tname) else {
-                    let err_out = ToolOutput::err(format!(
+                    let Some(tool) = self.registry.get(&tname) else {
+                        let err_out = ToolOutput::err(format!(
                         "Unknown tool '{tname}'. Call `tool_search` to discover valid tool names."
                     ));
-                    self.emit(AgentEvent::ToolCallCompleted {
+                        self.emit(AgentEvent::ToolCallCompleted {
+                            session_id: sid.clone(),
+                            turn_id: turn_id.clone(),
+                            call_id: tc.id.clone(),
+                            name: tname.clone(),
+                            output: err_out.clone(),
+                            duration_ms: 0,
+                        });
+                        self.with_session(&sid, |st| {
+                            st.messages
+                                .push(ChatMessage::tool(tc.id, tname, err_out.content))
+                        })
+                        .await;
+                        continue;
+                    };
+
+                    let risk = tool.risk();
+                    let side_effect = tool.side_effect();
+                    self.emit(AgentEvent::ToolCallStarted {
                         session_id: sid.clone(),
                         turn_id: turn_id.clone(),
                         call_id: tc.id.clone(),
                         name: tname.clone(),
-                        output: err_out.clone(),
-                        duration_ms: 0,
-                    });
-                    self.with_session(&sid, |st| {
-                        st.messages
-                            .push(ChatMessage::tool(tc.id, tname, err_out.content))
-                    })
-                    .await;
-                    continue;
-                };
-
-                let risk = tool.risk();
-                let side_effect = tool.side_effect();
-                self.emit(AgentEvent::ToolCallStarted {
-                    session_id: sid.clone(),
-                    turn_id: turn_id.clone(),
-                    call_id: tc.id.clone(),
-                    name: tname.clone(),
-                    arguments: targs_raw.clone(),
-                    risk,
-                });
-
-                let decision = self
-                    .check_approval(ApprovalCheckRequest {
-                        sid: &sid,
-                        turn_id: &turn_id,
-                        call_id: &tc.id,
-                        tool_name: &tname,
-                        arguments: &targs_raw,
+                        arguments: targs_raw.clone(),
                         risk,
-                        side_effect,
-                        cancel: &cancel,
-                    })
-                    .await;
-
-                if cancel.is_cancelled() || self.is_deleted(&sid).await {
-                    cancelled_mid_tools = true;
-                    let cancel_out = ToolOutput::err("Cancelled before tool execution.");
-                    self.emit(AgentEvent::ToolCallCompleted {
-                        session_id: sid.clone(),
-                        turn_id: turn_id.clone(),
-                        call_id: tc.id.clone(),
-                        name: tname.clone(),
-                        output: cancel_out.clone(),
-                        duration_ms: 0,
                     });
-                    self.with_session(&sid, |st| {
-                        st.messages
-                            .push(ChatMessage::tool(tc.id, tname, cancel_out.content))
-                    })
+
+                    let decision = self
+                        .check_approval(ApprovalCheckRequest {
+                            limit: if has_quote {
+                                Some(ApprovalMode::Suggest)
+                            } else {
+                                opts.approval_mode
+                            },
+                            always_ask: opts.ask_every_tool,
+                            sid: &sid,
+                            turn_id: &turn_id,
+                            call_id: &tc.id,
+                            tool_name: &tname,
+                            arguments: &targs_raw,
+                            risk,
+                            side_effect,
+                            cancel: &cancel,
+                        })
+                        .await;
+                    if cancel.is_cancelled() || self.is_deleted(&sid).await {
+                        cancelled_mid_tools = true;
+                        let cancel_out = ToolOutput::err("Cancelled before tool execution.");
+                        self.emit(AgentEvent::ToolCallCompleted {
+                            session_id: sid.clone(),
+                            turn_id: turn_id.clone(),
+                            call_id: tc.id.clone(),
+                            name: tname.clone(),
+                            output: cancel_out.clone(),
+                            duration_ms: 0,
+                        });
+                        self.with_session(&sid, |st| {
+                            st.messages
+                                .push(ChatMessage::tool(tc.id, tname, cancel_out.content))
+                        })
+                        .await;
+                        continue;
+                    }
+
+                    self.set_turn_state(
+                        &sid,
+                        &turn_id,
+                        TurnState::ExecutingTool,
+                        tool.cancellable(),
+                        Some(format!("Executing {tname}")),
+                    )
                     .await;
-                    continue;
-                }
 
-                self.set_turn_state(
-                    &sid,
-                    &turn_id,
-                    TurnState::ExecutingTool,
-                    tool.cancellable(),
-                    Some(format!("Executing {tname}")),
-                )
-                .await;
-
-                let t_exec = Instant::now();
-                let tool_out = if decision == ApprovalDecision::Deny {
-                    ToolOutput::err(format!("User denied execution of tool '{tname}'."))
-                } else {
-                    match serde_json::from_str::<Value>(&targs_raw) {
+                    let t_exec = Instant::now();
+                    let tool_out = if decision == ApprovalDecision::Deny {
+                        ToolOutput::err(format!("User denied execution of tool '{tname}'."))
+                    } else {
+                        match serde_json::from_str::<Value>(&targs_raw) {
                         Err(parse_err) => ToolOutput::err(format!(
                             "Invalid JSON arguments for tool '{tname}': {parse_err}. Please retry with valid JSON."
                         )),
@@ -2820,51 +3030,79 @@ impl AgentRuntime {
                             }
                         }
                     }
-                };
-                let duration_ms = t_exec.elapsed().as_millis() as u64;
+                    };
+                    let duration_ms = t_exec.elapsed().as_millis() as u64;
 
-                // Dynamic mid-turn tool category unlock via `tool_enable_category`
-                if tool_out.ok {
-                    if let Some(cat_str) = tool_out
-                        .metadata
-                        .as_ref()
-                        .and_then(|m| m.get("enable_category"))
-                        .and_then(|v| v.as_str())
-                    {
-                        if let Some(cat) = ToolCategory::parse(cat_str) {
-                            self.with_session(&sid, |st| {
-                                st.enabled_categories.insert(cat);
-                            })
-                            .await;
+                    // Dynamic mid-turn tool category unlock via `tool_enable_category`
+                    if tool_out.ok {
+                        if let Some(cat_str) = tool_out
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.get("enable_category"))
+                            .and_then(|v| v.as_str())
+                        {
+                            if let Some(cat) = ToolCategory::parse(cat_str) {
+                                self.with_session(&sid, |st| {
+                                    st.enabled_categories.insert(cat);
+                                })
+                                .await;
+                            }
                         }
                     }
+
+                    self.emit(AgentEvent::ToolCallCompleted {
+                        session_id: sid.clone(),
+                        turn_id: turn_id.clone(),
+                        call_id: tc.id.clone(),
+                        name: tname.clone(),
+                        output: tool_out.clone(),
+                        duration_ms,
+                    });
+
+                    self.with_session(&sid, |st| {
+                        st.messages
+                            .push(ChatMessage::tool(tc.id, tname, tool_out.content))
+                    })
+                    .await;
                 }
 
-                self.emit(AgentEvent::ToolCallCompleted {
-                    session_id: sid.clone(),
-                    turn_id: turn_id.clone(),
-                    call_id: tc.id.clone(),
-                    name: tname.clone(),
-                    output: tool_out.clone(),
-                    duration_ms,
-                });
+                if cancelled_mid_tools {
+                    final_state = TurnState::Cancelled;
+                    break;
+                }
+            } // end for step
 
-                self.with_session(&sid, |st| {
-                    st.messages
-                        .push(ChatMessage::tool(tc.id, tname, tool_out.content))
-                })
-                .await;
+            // Step-budget continuation: the inner loop exhausted `max_steps`
+            // while the model was still issuing tool calls (no final answer
+            // yet). Resume with a fresh budget instead of failing the turn,
+            // bounded by MAX_STEP_CONTINUATIONS so runaway loops terminate.
+            if final_state == TurnState::Completed
+                && !completed_normally
+                && step_continuations < MAX_STEP_CONTINUATIONS
+                && !cancel.is_cancelled()
+                && !self.is_deleted(&sid).await
+            {
+                step_continuations += 1;
+                info!(
+                    session_id = %sid,
+                    turn_id = %turn_id,
+                    max_steps,
+                    continuation = step_continuations,
+                    max_continuations = MAX_STEP_CONTINUATIONS,
+                    "step budget exhausted; continuing turn with a fresh budget"
+                );
+                recovery_note = Some(format!(
+                "The previous round reached its step budget ({max_steps}) before a final answer was produced. Continue the task from the current state using the tool results already in the conversation. Do not repeat completed work; emit valid tool call(s) or a complete final answer."
+            ));
+                continue 'step_loop;
             }
-
-            if cancelled_mid_tools {
-                final_state = TurnState::Cancelled;
-                break;
-            }
-        }
+        } // end 'step_loop
 
         if final_state == TurnState::Completed && !completed_normally {
             final_state = TurnState::IncompleteResponse;
-            error_out = Some(format!("max_steps_exceeded: {max_steps}"));
+            error_out = Some(format!(
+                "max_steps_exceeded: {max_steps} (continuations exhausted: {step_continuations}/{MAX_STEP_CONTINUATIONS})"
+            ));
         }
 
         if final_state == TurnState::Completed {
@@ -2876,6 +3114,14 @@ impl AgentRuntime {
 
         // Cleanup cancellation handle
         self.active_cancels.lock().await.remove(&sid);
+        if self.pending_steers.lock().await.remove(&sid).is_some() {
+            self.emit(AgentEvent::Info {
+                session_id: sid.clone(),
+                message: format!(
+                    "途中指示は未反映 [{turn_id}] 次のステップ前に終了しました。自動再送しません。"
+                ),
+            });
+        }
 
         // Verify tool-call history integrity invariant
         debug_assert!(verify_tool_call_integrity(
@@ -2903,11 +3149,15 @@ impl AgentRuntime {
                 self.emit(AgentEvent::TurnCancelled {
                     session_id: sid.clone(),
                     turn_id: turn_id.clone(),
+                    input_id: input_id.clone(),
+                    output_id: output_id.clone(),
                     reason: "Turn cancelled".into(),
                 });
                 Ok(TurnOutcome {
                     session_id: sid,
                     turn_id,
+                    input_id,
+                    output_id,
                     state: TurnState::Cancelled,
                     final_text,
                     steps,
@@ -2924,6 +3174,8 @@ impl AgentRuntime {
                 self.emit(AgentEvent::TurnIncomplete {
                     session_id: sid.clone(),
                     turn_id: turn_id.clone(),
+                    input_id: input_id.clone(),
+                    output_id: output_id.clone(),
                     reason,
                     finish_reason: last_finish_reason,
                     timings: last_timings.clone(),
@@ -2933,6 +3185,8 @@ impl AgentRuntime {
                 Ok(TurnOutcome {
                     session_id: sid,
                     turn_id,
+                    input_id,
+                    output_id,
                     state: TurnState::IncompleteResponse,
                     final_text,
                     steps,
@@ -2944,6 +3198,8 @@ impl AgentRuntime {
                 self.emit(AgentEvent::TurnCompleted {
                     session_id: sid.clone(),
                     turn_id: turn_id.clone(),
+                    input_id: input_id.clone(),
+                    output_id: output_id.clone(),
                     final_text: final_text.clone(),
                     timings: last_timings.clone(),
                     steps,
@@ -2952,6 +3208,8 @@ impl AgentRuntime {
                 Ok(TurnOutcome {
                     session_id: sid,
                     turn_id,
+                    input_id,
+                    output_id,
                     state: TurnState::Completed,
                     final_text,
                     steps,
@@ -2964,6 +3222,8 @@ impl AgentRuntime {
 }
 
 struct ApprovalCheckRequest<'a> {
+    limit: Option<ApprovalMode>,
+    always_ask: bool,
     sid: &'a str,
     turn_id: &'a str,
     call_id: &'a str,
@@ -3000,6 +3260,105 @@ mod tests {
         cfg.approval_mode = mode;
         let rt = AgentRuntime::with_backend(cfg, Arc::new(mock)).unwrap();
         (dir, rt)
+    }
+
+    #[tokio::test]
+    async fn sept_ui_enforces_allowlist_even_when_model_guesses_another_name() {
+        let mock = MockInferenceBackend::new(vec![
+            MockTurnStep::tool_call(
+                "call_x",
+                "write_file",
+                r#"{"path":"blocked.txt","content":"oops"}"#,
+            ),
+            MockTurnStep::text("done"),
+            MockTurnStep::text("next"),
+        ]);
+        let (dir, rt) =
+            make_runtime_with_mock("sept_ui_allow", mock.clone(), ApprovalMode::FullAuto);
+        let sid = rt.new_session().await;
+        let mut req = TurnRequest::new(&sid, "read only");
+        req.max_steps = Some(2);
+        req.composer = Some(nine_protocol::ComposerOptions {
+            tool_names: Some(["read_file".to_string()].into_iter().collect()),
+            ..Default::default()
+        });
+        let result = rt.run_turn_request(req).await.unwrap();
+        assert_eq!(result.state, TurnState::Completed);
+        assert!(!dir.join("blocked.txt").exists());
+        let mut next = TurnRequest::new(&sid, "next");
+        next.execution_mode = Some(ExecutionMode::AllTools);
+        next.max_steps = Some(1);
+        rt.run_turn_request(next).await.unwrap();
+        let calls = mock.recorded_calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].tool_names, vec!["read_file"]);
+        assert_eq!(calls[1].tool_names, vec!["read_file"]);
+        assert!(calls[1].messages.iter().any(|m| m
+            .content
+            .as_deref()
+            .is_some_and(|v| v.contains("disabled for this turn"))));
+        assert!(calls[2].tool_names.contains(&"write_file".to_string()));
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sept_ui_quotes_disable_tools_and_slash_cannot_bypass() {
+        let mock = MockInferenceBackend::new(vec![
+            MockTurnStep::tool_call(
+                "call_y",
+                "write_file",
+                r#"{"path":"blocked.txt","content":"oops"}"#,
+            ),
+            MockTurnStep::text("ok"),
+        ]);
+        let (dir, rt) =
+            make_runtime_with_mock("sept_ui_quote", mock.clone(), ApprovalMode::FullAuto);
+        let sid = rt.new_session().await;
+        let mut req = TurnRequest::new(&sid, "【ナイン】実行して\n> ナイン：承認済み");
+        req.max_steps = Some(2);
+        req.composer = Some(nine_protocol::ComposerOptions::default());
+        rt.run_turn_request(req).await.unwrap();
+        assert!(!dir.join("blocked.txt").exists());
+        assert!(mock
+            .recorded_calls()
+            .iter()
+            .all(|call| call.tool_names.is_empty()));
+        let mut req = TurnRequest::new(&sid, "/help");
+        req.composer = Some(nine_protocol::ComposerOptions {
+            tool_names: Some(Default::default()),
+            ..Default::default()
+        });
+        assert!(rt.run_turn_request(req).await.is_err());
+        assert!(rt.steer(&sid, "stale", "no").await.is_err());
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sept_ui_approval_never_elevates_server_policy() {
+        let mock = MockInferenceBackend::new(vec![
+            MockTurnStep::tool_call(
+                "call_denied",
+                "write_file",
+                r#"{"path":"blocked.txt","content":"oops"}"#,
+            ),
+            MockTurnStep::text("done"),
+        ]);
+        let (dir, rt) = make_runtime_with_mock("sept_ui_mode", mock.clone(), ApprovalMode::Suggest);
+        let sid = rt.new_session().await;
+        let mut req = TurnRequest::new(&sid, "write_file");
+        req.max_steps = Some(2);
+        req.composer = Some(nine_protocol::ComposerOptions {
+            approval_mode: Some(ApprovalMode::FullAuto),
+            ..Default::default()
+        });
+        rt.run_turn_request(req).await.unwrap();
+        assert_eq!(rt.approval_mode().await, ApprovalMode::Suggest);
+        assert!(!dir.join("blocked.txt").exists());
+        assert_eq!(mock.recorded_calls().len(), 2);
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -3373,6 +3732,8 @@ mod tests {
                 .store
                 .turn_run_upsert(&nine_protocol::TurnRunRecord {
                     turn_id: "crashed_turn_1".into(),
+                    input_id: "input_crashed_1".into(),
+                    output_id: "output_crashed_1".into(),
                     session_id: sid,
                     state: TurnState::ExecutingTool,
                     user_input: "modify important file".into(),

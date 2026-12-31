@@ -65,12 +65,14 @@ impl Drop for TestDir {
 
 impl Lab {
     fn new(steps: Vec<MockTurnStep>) -> Self {
+        eprintln!("TRACE Lab::new start");
         let root = std::env::temp_dir().join(format!("sept-leisure-{}", uuid::Uuid::new_v4()));
         let path = LeisureState::default_path(&root);
         let mock = MockInferenceBackend::new(steps);
         let mut rt = Self::runtime(&root, &mock);
         Arc::get_mut(&mut rt).unwrap().leisure_host = Some(Host::default());
         StateFile::lock(&path).unwrap().save(&seed()).unwrap();
+        eprintln!("TRACE Lab::new done");
         Self {
             rt,
             mock,
@@ -100,7 +102,9 @@ impl Lab {
         tokio::spawn(async move { rt.run_leisure(request(), cancel).await })
     }
     async fn called(&self, n: usize) {
-        wait_for(|| self.mock.recorded_calls().len() >= n).await
+        eprintln!("TRACE called({n}) waiting");
+        wait_for(|| self.mock.recorded_calls().len() >= n).await;
+        eprintln!("TRACE called({n}) ok")
     }
 }
 
@@ -485,6 +489,7 @@ async fn work_hive_and_emergency_stop_preempt_leisure() {
         let lab = Lab::new(vec![slow(), MockTurnStep::text("work done")]);
         let task = lab.start(CancellationToken::new());
         lab.called(1).await;
+        eprintln!("TRACE source={source} called");
         match source {
             "hive" => {
                 let _permit = lab
@@ -516,7 +521,9 @@ async fn work_hive_and_emergency_stop_preempt_leisure() {
                 assert_eq!(work.final_text, "work done");
             }
         }
+        eprintln!("TRACE source={source} preempt done, awaiting task");
         let r = task.await.unwrap().unwrap();
+        eprintln!("TRACE source={source} task done: {r:?}");
         assert_eq!(r.end_reason, EndReason::Interrupted);
         assert_eq!(r.stop, StopStatus::CancellationAcknowledged);
     }

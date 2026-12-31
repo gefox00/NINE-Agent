@@ -118,8 +118,10 @@ impl AgentRuntime {
         };
         let guard = Foreground(host);
         if let Some((cancel, closed)) = active {
+            eprintln!("TRACE enter_foreground: cancelling leisure");
             cancel.cancel();
             closed.cancelled().await;
+            eprintln!("TRACE enter_foreground: leisure closed");
         }
         Ok(Some(guard))
     }
@@ -149,10 +151,12 @@ impl AgentRuntime {
         let rt = self.clone();
         tokio::spawn(async move {
             let result = rt.run_isolated(req, &flight.cancel, deadline).await;
+            eprintln!("TRACE leisure run_isolated done: {result:?}");
             if let Err(e) = &result {
                 tracing::warn!(error = %e, "leisure run rejected or failed");
             }
             drop(flight);
+            eprintln!("TRACE leisure flight dropped");
             result
         })
         .await

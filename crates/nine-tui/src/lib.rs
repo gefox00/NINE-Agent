@@ -719,6 +719,7 @@ mod tests {
             AgentEvent::TurnStarted {
                 session_id: "s1".into(),
                 turn_id: "t1".into(),
+                input_id: "input_1".into(),
                 user_input: "hello".into(),
             },
         );
@@ -734,6 +735,8 @@ mod tests {
             AgentEvent::TurnCancelled {
                 session_id: "s1".into(),
                 turn_id: "t1".into(),
+                input_id: "input_1".into(),
+                output_id: "output_1".into(),
                 reason: "user".into(),
             },
         ));

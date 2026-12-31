@@ -659,6 +659,8 @@ async fn run_mock_suite() -> Result<Vec<BenchRow>> {
         let now = Utc::now().to_rfc3339();
         rt.tool_ctx.store.turn_run_upsert(&TurnRunRecord {
             turn_id: "b10_crashed".into(),
+            input_id: "input_b10_crashed".into(),
+            output_id: "output_b10_crashed".into(),
             session_id: sid.clone(),
             state: TurnState::ExecutingTool,
             user_input: "write file".into(),

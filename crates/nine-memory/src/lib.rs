@@ -1070,15 +1070,19 @@ impl AgentStore {
         let state_s = rec.state.as_str().to_string();
         self.with_retry("turn_run_upsert", |conn| {
             conn.execute(
-                "INSERT INTO turn_runs (turn_id, session_id, state, user_input, side_effects_json, error_message, started_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO turn_runs (turn_id, input_id, output_id, session_id, state, user_input, side_effects_json, error_message, started_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(turn_id) DO UPDATE SET
+                    input_id = excluded.input_id,
+                    output_id = excluded.output_id,
                     state = excluded.state,
                     side_effects_json = excluded.side_effects_json,
                     error_message = excluded.error_message,
                     updated_at = excluded.updated_at",
                 params![
                     rec.turn_id,
+                    rec.input_id,
+                    rec.output_id,
                     rec.session_id,
                     state_s,
                     rec.user_input,
@@ -1101,7 +1105,7 @@ impl AgentStore {
             let mut stale = Vec::new();
             {
                 let mut stmt = tx.prepare(
-                    "SELECT turn_id, session_id, user_input, side_effects_json, error_message, started_at
+                    "SELECT turn_id, input_id, output_id, session_id, user_input, side_effects_json, error_message, started_at
                      FROM turn_runs
                      WHERE state IN ('queued', 'running', 'waiting_for_approval', 'executing_tool', 'compacting', 'cancelling')",
                 )?;
@@ -1111,15 +1115,17 @@ impl AgentStore {
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(4)?,
                         r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, String>(7)?,
                     ))
                 })?;
                 for r in mapped {
                     stale.push(r?);
                 }
             }
-            for (tid, sid, _, _, _, _) in &stale {
+            for (tid, sid, _, _, _, _, _, _) in &stale {
                 tx.execute(
                     "UPDATE turn_runs SET state = 'interrupted', error_message = COALESCE(error_message, 'Process terminated before turn completed'), updated_at = ?1 WHERE turn_id = ?2",
                     params![now, tid],
@@ -1134,11 +1140,23 @@ impl AgentStore {
         })?;
 
         let mut out = Vec::with_capacity(rows.len());
-        for (turn_id, session_id, user_input, side_json, error_message, started_at) in rows {
+        for (
+            turn_id,
+            input_id,
+            output_id,
+            session_id,
+            user_input,
+            side_json,
+            error_message,
+            started_at,
+        ) in rows
+        {
             let executed_side_effects: Vec<String> =
                 serde_json::from_str(&side_json).unwrap_or_default();
             out.push(TurnRunRecord {
                 turn_id,
+                input_id,
+                output_id,
                 session_id,
                 state: TurnState::Interrupted,
                 user_input,
@@ -1161,7 +1179,7 @@ impl AgentStore {
         let sid_owned = session_id.map(|s| s.to_string());
         let rows = self.with_retry("list_recent_turn_runs", |conn| {
             let mut stmt = conn.prepare(
-                "SELECT turn_id, session_id, state, user_input, side_effects_json, error_message, started_at, updated_at
+                "SELECT turn_id, input_id, output_id, session_id, state, user_input, side_effects_json, error_message, started_at, updated_at
                  FROM turn_runs
                  WHERE (?1 IS NULL OR session_id = ?1)
                  ORDER BY updated_at DESC LIMIT ?2",
@@ -1173,9 +1191,11 @@ impl AgentStore {
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
-                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
                 ))
             })?;
             let mut out = Vec::new();
@@ -1190,6 +1210,8 @@ impl AgentStore {
             .map(
                 |(
                     turn_id,
+                    input_id,
+                    output_id,
                     session_id,
                     state_s,
                     user_input,
@@ -1200,6 +1222,8 @@ impl AgentStore {
                 )| {
                     TurnRunRecord {
                         turn_id,
+                        input_id,
+                        output_id,
                         session_id,
                         state: parse_turn_state(&state_s),
                         user_input,
@@ -1441,6 +1465,8 @@ fn migrate_schema(conn: &mut Connection, db_path: &Path) -> MemoryResult<()> {
 
         CREATE TABLE IF NOT EXISTS turn_runs (
             turn_id TEXT PRIMARY KEY,
+            input_id TEXT NOT NULL DEFAULT '',
+            output_id TEXT NOT NULL DEFAULT '',
             session_id TEXT NOT NULL,
             state TEXT NOT NULL,
             user_input TEXT NOT NULL,
@@ -1618,6 +1644,26 @@ fn migrate_schema(conn: &mut Connection, db_path: &Path) -> MemoryResult<()> {
                 to: CURRENT_SCHEMA_VERSION,
                 message: e.to_string(),
             })?;
+        }
+    }
+
+    for (col, ddl) in [
+        ("input_id", "TEXT NOT NULL DEFAULT ''"),
+        ("output_id", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        let present =
+            table_has_column(&tx, "turn_runs", col).map_err(|e| MemoryError::MigrationFailed {
+                from: cur_ver,
+                to: CURRENT_SCHEMA_VERSION,
+                message: e.to_string(),
+            })?;
+        if !present {
+            tx.execute(&format!("ALTER TABLE turn_runs ADD COLUMN {col} {ddl}"), [])
+                .map_err(|e| MemoryError::MigrationFailed {
+                    from: cur_ver,
+                    to: CURRENT_SCHEMA_VERSION,
+                    message: e.to_string(),
+                })?;
         }
     }
 
@@ -2036,6 +2082,8 @@ mod tests {
 
         let rec = TurnRunRecord {
             turn_id: "turn_crash1".into(),
+            input_id: "input_crash1".into(),
+            output_id: "output_crash1".into(),
             session_id: "sess_1".into(),
             state: TurnState::ExecutingTool,
             user_input: "edit main.rs".into(),

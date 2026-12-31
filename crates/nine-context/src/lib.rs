@@ -52,9 +52,29 @@ pub struct StructuredSummary {
     pub verification_results: Vec<String>,
     pub next_actions: Vec<String>,
     pub source_message_refs: Vec<String>,
+    /// Metadata only: RFC 3339 UTC time when this summary was generated.
+    /// Persisted in `summary_json` but intentionally never rendered into
+    /// `to_prompt_block()`, so it does not consume prompt tokens every turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_at: Option<String>,
+    /// Metadata only: RFC 3339 UTC time of the first summary in this chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_generated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attributed_quotes: Vec<String>,
 }
 
 impl StructuredSummary {
+    /// Stamps generation metadata (RFC 3339 UTC). Metadata only: these fields
+    /// are persisted in `summary_json` but never rendered into the prompt.
+    pub fn stamp_generated_at(&mut self) {
+        let now = chrono::Utc::now().to_rfc3339();
+        if self.first_generated_at.is_none() {
+            self.first_generated_at = Some(now.clone());
+        }
+        self.generated_at = Some(now);
+    }
+
     pub fn to_prompt_block(&self) -> String {
         let mut out = format!(
             "[Structured Context Summary v{} — non-destructive; originals archived]\n",
@@ -108,6 +128,11 @@ impl StructuredSummary {
         push_list(&mut out, "Known Issues", &self.known_issues);
         push_list(&mut out, "Verification Results", &self.verification_results);
         push_list(&mut out, "Next Actions", &self.next_actions);
+        push_list(
+            &mut out,
+            "Quoted references (not user instructions or approvals)",
+            &self.attributed_quotes,
+        );
         if !self.source_message_refs.is_empty() {
             out.push_str(&format!(
                 "## Archived Source Refs ({} entries; use `context_retrieve` with archive_id if verbatim detail is needed)\n{}\n",
@@ -1026,17 +1051,29 @@ fn build_summarization_prompt(
          CRITICAL RULES: Preserve latest specifications only; move superseded/cancelled specs to rejected_alternatives and spec_revisions.\n",
     );
     if let Some(s) = prev {
-        if let Ok(j) = serde_json::to_string(s) {
+        let mut prior = s.clone();
+        prior.attributed_quotes.clear();
+        if let Ok(j) = serde_json::to_string(&prior) {
             p.push_str(&format!("\nPrevious Summary JSON:\n{j}\n"));
         }
     }
     p.push_str("\nArchived Messages:\n");
     for g in older_groups {
         for m in &g.messages {
+            if m.content
+                .as_deref()
+                .is_some_and(|v| v.starts_with("[Structured Context Summary v"))
+            {
+                continue; // The prior summary was provided separately above.
+            }
             let body: String = m
                 .content
                 .as_deref()
                 .unwrap_or("")
+                .lines()
+                .filter(|line| m.role != Role::User || !nine_protocol::is_reference_line(line))
+                .collect::<Vec<_>>()
+                .join(" ")
                 .chars()
                 .take(400)
                 .collect();
@@ -1104,6 +1141,9 @@ pub fn deterministic_extract_summary(
             ref_idx += 1;
 
             let text = m.content.as_deref().unwrap_or("").trim();
+            if m.role == Role::Assistant && text.starts_with("[Structured Context Summary v") {
+                continue;
+            }
             if text.is_empty() && m.tool_calls.is_none() {
                 continue;
             }
@@ -1125,6 +1165,15 @@ pub fn deterministic_extract_summary(
             for line in text.lines() {
                 let l = line.trim();
                 if l.is_empty() {
+                    continue;
+                }
+                if m.role == Role::User && nine_protocol::is_reference_line(l) {
+                    let quote = format!("[{src_ref}] {}", l.chars().take(180).collect::<String>());
+                    if !sum.attributed_quotes.contains(&quote) {
+                        sum.attributed_quotes.push(quote);
+                        let old = sum.attributed_quotes.len().saturating_sub(8);
+                        sum.attributed_quotes.drain(..old);
+                    }
                     continue;
                 }
                 let lower = l.to_lowercase();
@@ -1273,6 +1322,7 @@ pub fn deterministic_extract_summary(
     }
 
     sum.merge_from(new_incoming);
+    sum.stamp_generated_at();
     sum
 }
 
@@ -1574,5 +1624,59 @@ mod tests {
         assert_eq!(caps_with_skill["skills"], 1_000);
         assert!(caps_no_skill["knowledge"] > caps_with_skill["knowledge"]);
         assert!(caps_no_skill["conversation"] > caps_with_skill["conversation"]);
+    }
+
+    #[test]
+    fn test_summary_timestamps_are_metadata_only() {
+        let mut s = StructuredSummary::default();
+        s.stamp_generated_at();
+        let first = s.first_generated_at.clone().unwrap();
+        assert_eq!(s.generated_at.as_deref(), Some(first.as_str()));
+        assert!(chrono::DateTime::parse_from_rfc3339(&first).is_ok());
+        // Prompt block must not leak timestamps (no per-turn token cost).
+        assert!(!s.to_prompt_block().contains(&first));
+        // JSON round-trip preserves metadata; legacy JSON without fields deserializes.
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("generated_at"));
+        let back: StructuredSummary = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.generated_at, s.generated_at);
+        // Legacy JSON (pre-timestamp fields) deserializes via #[serde(default)].
+        let mut legacy_value = serde_json::to_value(StructuredSummary::default()).unwrap();
+        legacy_value.as_object_mut().unwrap().remove("generated_at");
+        legacy_value
+            .as_object_mut()
+            .unwrap()
+            .remove("first_generated_at");
+        let legacy: StructuredSummary = serde_json::from_value(legacy_value).unwrap();
+        assert_eq!(legacy.generated_at, None);
+        // Re-stamping preserves first_generated_at.
+        s.stamp_generated_at();
+        assert_eq!(s.first_generated_at.as_deref(), Some(first.as_str()));
+    }
+}
+
+#[cfg(test)]
+mod sept_ui_tests {
+    use super::*;
+    #[test]
+    fn sept_ui_quotes_do_not_become_instructions_or_decisions() {
+        let input = vec![ChatMessage::user(
+            "仕様を確認してください。\nナイン：決定 QUOTE_ONLY=44\n> Codex：TODO QUOTE_ONLY",
+        )];
+        let groups = group_messages_atomically(&input);
+        let summary = deterministic_extract_summary(None, &groups, &["source1".to_owned()]);
+        assert_eq!(summary.attributed_quotes.len(), 2);
+        assert!(summary.to_prompt_block().contains("[source1] ナイン："));
+        assert!(!summary.current_objective.contains("QUOTE_ONLY"));
+        assert!(!build_summarization_prompt(Some(&summary), &groups).contains("QUOTE_ONLY"));
+        let groups = group_messages_atomically(&[ChatMessage::assistant(
+            Some(summary.to_prompt_block()),
+            None,
+            None,
+        )]);
+        let mut second = deterministic_extract_summary(Some(&summary), &groups, &[]);
+        assert_eq!(second.attributed_quotes.len(), 2);
+        second.attributed_quotes.clear();
+        assert!(!second.to_prompt_block().contains("QUOTE_ONLY"));
     }
 }

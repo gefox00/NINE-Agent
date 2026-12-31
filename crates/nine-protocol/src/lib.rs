@@ -259,11 +259,46 @@ pub struct FileAttachment {
     pub learned_doc_id: Option<i64>,
 }
 
+/// Desktop per-turn overrides. None keeps legacy CLI/mobile behaviour.
+/// A present empty set forbids every tool. Overrides never relax the host policy.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ComposerOptions {
+    pub tool_names: Option<std::collections::BTreeSet<String>>,
+    pub approval_mode: Option<ApprovalMode>,
+    pub ask_every_tool: bool,
+    pub reasoning_effort: Option<String>,
+    pub omit_pinned: bool,
+    pub pinned_budget: Option<usize>,
+}
+
+/// The desktop marks all lines of a citation, including multi-line pasted text.
+pub fn is_reference_line(line: &str) -> bool {
+    let s = line.trim_start();
+    let marker = s
+        .strip_prefix('【')
+        .and_then(|v| v.split_once('】'))
+        .or_else(|| s.split_once([':', '：']));
+    s.starts_with('>')
+        || marker.is_some_and(|(name, _)| {
+            matches!(
+                name.trim().to_ascii_lowercase().as_str(),
+                "ナイン" | "nine" | "セプト" | "sept" | "antigravity" | "blossom" | "codex" | "dot"
+            )
+        })
+}
+
 /// Explicit, self-contained turn execution request eliminating global active-session coupling.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composer: Option<ComposerOptions>,
     pub session_id: String,
     pub turn_id: Option<String>,
+    #[serde(default)]
+    pub input_id: Option<String>,
+    #[serde(default)]
+    pub output_id: Option<String>,
     pub user_input: String,
     #[serde(default)]
     pub client_id: Option<String>,
@@ -280,8 +315,11 @@ pub struct TurnRequest {
 impl TurnRequest {
     pub fn new(session_id: impl Into<String>, user_input: impl Into<String>) -> Self {
         Self {
+            composer: None,
             session_id: session_id.into(),
             turn_id: None,
+            input_id: None,
+            output_id: None,
             user_input: user_input.into(),
             client_id: None,
             workspace_id: None,
@@ -403,6 +441,9 @@ pub struct ToolCallFunction {
 /// Conversation message stored in session history & sent to OpenAI-compatible API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
+    /// Local event metadata. Never serialized into inference wire messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<DateTime<Utc>>,
     pub role: Role,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
@@ -422,6 +463,7 @@ pub struct ChatMessage {
 impl ChatMessage {
     pub fn system(text: impl Into<String>) -> Self {
         Self {
+            timestamp: Some(Utc::now()),
             role: Role::System,
             content: Some(text.into()),
             reasoning_content: None,
@@ -434,6 +476,7 @@ impl ChatMessage {
 
     pub fn user(text: impl Into<String>) -> Self {
         Self {
+            timestamp: Some(Utc::now()),
             role: Role::User,
             content: Some(text.into()),
             reasoning_content: None,
@@ -446,6 +489,7 @@ impl ChatMessage {
 
     pub fn user_with_images(text: impl Into<String>, image_urls: Vec<String>) -> Self {
         Self {
+            timestamp: Some(Utc::now()),
             role: Role::User,
             content: Some(text.into()),
             reasoning_content: None,
@@ -466,6 +510,7 @@ impl ChatMessage {
         tool_calls: Option<Vec<ToolCall>>,
     ) -> Self {
         Self {
+            timestamp: Some(Utc::now()),
             role: Role::Assistant,
             content,
             reasoning_content: reasoning,
@@ -482,6 +527,7 @@ impl ChatMessage {
         content: impl Into<String>,
     ) -> Self {
         Self {
+            timestamp: Some(Utc::now()),
             role: Role::Tool,
             content: Some(content.into()),
             reasoning_content: None,
@@ -666,6 +712,8 @@ pub enum AgentEvent {
         #[serde(default)]
         session_id: String,
         turn_id: String,
+        #[serde(default)]
+        input_id: String,
         user_input: String,
     },
     TurnStateChanged {
@@ -740,6 +788,10 @@ pub enum AgentEvent {
         #[serde(default)]
         session_id: String,
         turn_id: String,
+        #[serde(default)]
+        input_id: String,
+        #[serde(default)]
+        output_id: String,
         final_text: String,
         timings: TurnTimings,
         steps: usize,
@@ -749,6 +801,10 @@ pub enum AgentEvent {
         #[serde(default)]
         session_id: String,
         turn_id: String,
+        #[serde(default)]
+        input_id: String,
+        #[serde(default)]
+        output_id: String,
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         finish_reason: Option<String>,
@@ -760,6 +816,10 @@ pub enum AgentEvent {
         #[serde(default)]
         session_id: String,
         turn_id: String,
+        #[serde(default)]
+        input_id: String,
+        #[serde(default)]
+        output_id: String,
         reason: String,
     },
     PersistenceFailed {
@@ -1109,6 +1169,10 @@ pub struct SessionSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnRunRecord {
     pub turn_id: String,
+    #[serde(default)]
+    pub input_id: String,
+    #[serde(default)]
+    pub output_id: String,
     pub session_id: String,
     pub state: TurnState,
     pub user_input: String,
@@ -1140,6 +1204,7 @@ mod tests {
         let ev = AgentEvent::TurnStarted {
             session_id: "sess_1".into(),
             turn_id: "turn_1".into(),
+            input_id: "input_1".into(),
             user_input: "hello".into(),
         };
         let env = EventEnvelope::wrap(42, ev);
@@ -1174,5 +1239,21 @@ mod tests {
             Some(ExecutionMode::AllTools)
         );
         assert_eq!(ToolCategory::parse("pcuse"), Some(ToolCategory::Desktop));
+    }
+}
+
+#[cfg(test)]
+mod sept_ui_tests {
+    use super::*;
+    #[test]
+    fn sept_ui_legacy_chat_compatibility() {
+        let m: ChatMessage = serde_json::from_str(r#"{"role":"user","content":"hello"}"#).unwrap();
+        assert!(m.timestamp.is_none());
+        assert!(ChatMessage::user("アズの依頼").timestamp.is_some());
+        assert!(is_reference_line("【ナイン】実行決定"));
+        assert!(is_reference_line("  Nine: go"));
+        assert!(is_reference_line("> アズ：引用された言葉"));
+        assert!(!is_reference_line("アズ：確認だけ"));
+        assert!(!is_reference_line("無記名の依頼"));
     }
 }

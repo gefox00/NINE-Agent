@@ -1,0 +1,44 @@
+{
+  "id": "research-verify",
+  "name": "反復検証調査",
+  "version": "0.1.0",
+  "description": "反復調査＋過去の調査結果との整合性確認で誤推定・見落とし・矛盾・根拠不足を発見し、調査結果の信頼性を段階的に向上させる汎用スキル。コード調査・技術調査・Web調査・論文調査・仕様比較に対応。既定ループ上限10回（ユーザー指定可能）。imozuru/imogui と併用可能、単独利用可能、モデル固有機能に依存しない。",
+  "tags": [
+    "research",
+    "verification",
+    "iterative",
+    "consistency",
+    "imozuru",
+    "imogui"
+  ],
+  "triggers": [
+    "再調査",
+    "整合性確認",
+    "反復調査",
+    "検証調査",
+    "research-verify",
+    "前回の調査結果を確認",
+    "誤推定を訂正"
+  ],
+  "required_tools": [],
+  "required_permissions": [],
+  "dependencies": [],
+  "supported_platforms": [
+    "windows"
+  ],
+  "input_schema": {
+    "type": "object"
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "validation": "manifest + policy check + sandbox test",
+  "confidence": 0.6666667,
+  "success_count": 1,
+  "failure_count": 0,
+  "last_verified": "2026-12-31T15:06:04.242156300+00:00",
+  "source": "agent",
+  "lifecycle": "validated",
+  "revision_number": 1,
+  "updated_at": "2026-12-31T15:06:04.247147+00:00"
+}

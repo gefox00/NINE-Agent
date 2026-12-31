@@ -22,6 +22,7 @@ pub mod memory_tools;
 pub mod modeling_router;
 pub mod nine_core_tools;
 pub mod pcuse_tools;
+pub mod proc_tree;
 pub mod rag_tools;
 #[cfg(test)]
 mod sept_tests;

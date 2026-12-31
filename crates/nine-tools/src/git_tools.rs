@@ -20,16 +20,60 @@ async fn run_git(
         .kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let child = cmd.spawn()?;
-    let out = tokio::select! {
-        _ = cancel.cancelled() => return Ok(ToolOutput::err("Git command cancelled.")),
-        res = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()) => {
+    let mut child = cmd.spawn()?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe.take() {
+            use tokio::io::AsyncReadExt;
+            let _ = p.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe.take() {
+            use tokio::io::AsyncReadExt;
+            let _ = p.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let status = tokio::select! {
+        _ = cancel.cancelled() => {
+            // W1: reap the tree before the child is dropped.
+            let outcome = crate::proc_tree::reap_child_tree(&mut child).await;
+            if !outcome.is_tree_reaped() {
+                tracing::warn!(?outcome, "git cancel: process tree may still be alive");
+            }
+            let _ = crate::proc_tree::await_drain_bounded(stdout_task, 3).await;
+            let _ = crate::proc_tree::await_drain_bounded(stderr_task, 3).await;
+            return Ok(ToolOutput::err("Git command cancelled."));
+        }
+        res = tokio::time::timeout(Duration::from_secs(30), child.wait()) => {
             match res {
-                Ok(Ok(o)) => o,
-                Ok(Err(e)) => return Ok(ToolOutput::err(format!("git failed: {e}"))),
-                Err(_) => return Ok(ToolOutput::err("git command timed out after 30s")),
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    let _ = crate::proc_tree::await_drain_bounded(stdout_task, 3).await;
+                    let _ = crate::proc_tree::await_drain_bounded(stderr_task, 3).await;
+                    return Ok(ToolOutput::err(format!("git failed: {e}")));
+                }
+                Err(_) => {
+                    let outcome = crate::proc_tree::reap_child_tree(&mut child).await;
+                    if !outcome.is_tree_reaped() {
+                        tracing::warn!(?outcome, "git timeout: process tree may still be alive");
+                    }
+                    let _ = crate::proc_tree::await_drain_bounded(stdout_task, 3).await;
+                    let _ = crate::proc_tree::await_drain_bounded(stderr_task, 3).await;
+                    return Ok(ToolOutput::err("git command timed out after 30s (process tree terminated)"));
+                }
             }
         }
+    };
+    let out = std::process::Output {
+        status,
+        stdout: stdout_task.await.unwrap_or_default(),
+        stderr: stderr_task.await.unwrap_or_default(),
     };
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();

@@ -142,6 +142,15 @@ struct StdioConn {
 }
 
 impl StdioConn {
+    /// W1: reap the whole server process tree before the child is dropped.
+    /// `kill_on_drop` alone only terminates the direct child on Windows.
+    async fn reap(&mut self) {
+        let outcome = crate::proc_tree::reap_child_tree(&mut self.child).await;
+        if !outcome.is_tree_reaped() {
+            tracing::warn!(?outcome, "MCP stdio server tree may still be alive");
+        }
+    }
+
     async fn rpc(
         &mut self,
         method: &str,
@@ -161,9 +170,18 @@ impl StdioConn {
         for _ in 0..64 {
             buf.clear();
             let read_res = tokio::select! {
-                _ = cancel.cancelled() => return Err(anyhow!("MCP stdio RPC cancelled for {method}")),
+                _ = cancel.cancelled() => {
+                    self.reap().await;
+                    return Err(anyhow!("MCP stdio RPC cancelled for {method}"));
+                }
                 r = tokio::time::timeout(timeout, self.stdout.read_line(&mut buf)) => {
-                    r.map_err(|_| anyhow!("MCP RPC timeout ({}s) for {method}", timeout.as_secs()))?
+                    match r {
+                        Ok(res) => res,
+                        Err(_) => {
+                            self.reap().await;
+                            return Err(anyhow!("MCP RPC timeout ({}s) for {method}", timeout.as_secs()));
+                        }
+                    }
                 }
             };
             let n = read_res?;
@@ -182,6 +200,25 @@ impl StdioConn {
         Err(anyhow!("MCP RPC did not return matching id"))
     }
 
+    /// Best-effort synchronous tree reap for `Drop` (no async runtime
+    /// available). `kill_on_drop` only kills the direct child on Windows.
+    fn reap_tree_sync(&mut self) {
+        if let Some(pid) = self.child.id() {
+            let outcome = crate::proc_tree::kill_process_tree_sync(pid);
+            if !outcome.is_tree_killed() {
+                tracing::warn!(?outcome, "MCP stdio conn drop: process tree may still be alive");
+            }
+        }
+    }
+}
+
+impl Drop for StdioConn {
+    fn drop(&mut self) {
+        self.reap_tree_sync();
+    }
+}
+
+impl StdioConn {
     async fn notify(&mut self, method: &str, params: Value) {
         let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
         if let Ok(mut line) = serde_json::to_string(&msg) {
@@ -526,9 +563,16 @@ impl McpManager {
                     protocol_version: None,
                     server_info: None,
                 };
-                let res = conn
+                let res = match conn
                     .rpc("initialize", init_params, spec.timeout(), cancel)
-                    .await?;
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        conn.reap().await;
+                        return Err(e);
+                    }
+                };
                 conn.notify("notifications/initialized", json!({})).await;
                 let pv = res
                     .get("protocolVersion")
@@ -562,7 +606,10 @@ impl McpManager {
             if alive {
                 return Ok(());
             }
-            st.conns.remove(server_name);
+            // W1: reap a dead server's tree before dropping the connection.
+            if let Some(TransportConn::Stdio(mut c)) = st.conns.remove(server_name) {
+                c.reap().await;
+            }
         }
 
         let t0 = Instant::now();
@@ -598,7 +645,10 @@ impl McpManager {
 
     pub async fn disconnect(&self, server_name: &str) {
         let mut st = self.state.lock().await;
-        st.conns.remove(server_name);
+        // W1: reap the server process tree before dropping the connection.
+        if let Some(TransportConn::Stdio(mut c)) = st.conns.remove(server_name) {
+            c.reap().await;
+        }
         if let Some(h) = st.health.get_mut(server_name) {
             h.state = "disconnected".into();
         }

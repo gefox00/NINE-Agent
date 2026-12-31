@@ -655,18 +655,59 @@ impl AgentTool for ModelingCompileSemanticTool {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let child = cmd.spawn()?;
-        let output = tokio::select! {
+        let mut child = cmd.spawn()?;
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut p) = stdout_pipe.take() {
+                use tokio::io::AsyncReadExt;
+                let _ = p.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut p) = stderr_pipe.take() {
+                use tokio::io::AsyncReadExt;
+                let _ = p.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+        let status = tokio::select! {
             _ = cancel.cancelled() => {
+                let outcome = crate::proc_tree::reap_child_tree(&mut child).await;
+                if !outcome.is_tree_reaped() {
+                    tracing::warn!(?outcome, "modeling cancel: process tree may still be alive");
+                }
+                let _ = crate::proc_tree::await_drain_bounded(stdout_task, 3).await;
+                let _ = crate::proc_tree::await_drain_bounded(stderr_task, 3).await;
                 return Ok(ToolOutput::err("modeling_compile_semantic cancelled"));
             }
-            res = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output()) => {
+            res = tokio::time::timeout(Duration::from_secs(180), child.wait()) => {
                 match res {
-                    Ok(Ok(o)) => o,
-                    Ok(Err(e)) => return Ok(ToolOutput::err(format!("adapter spawn error: {e}"))),
-                    Err(_) => return Ok(ToolOutput::err("modeling_compile_semantic timed out after 180s")),
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        let _ = crate::proc_tree::await_drain_bounded(stdout_task, 3).await;
+                        let _ = crate::proc_tree::await_drain_bounded(stderr_task, 3).await;
+                        return Ok(ToolOutput::err(format!("adapter spawn error: {e}")));
+                    }
+                    Err(_) => {
+                        let outcome = crate::proc_tree::reap_child_tree(&mut child).await;
+                        if !outcome.is_tree_reaped() {
+                            tracing::warn!(?outcome, "modeling timeout: process tree may still be alive");
+                        }
+                        let _ = crate::proc_tree::await_drain_bounded(stdout_task, 3).await;
+                        let _ = crate::proc_tree::await_drain_bounded(stderr_task, 3).await;
+                        return Ok(ToolOutput::err("modeling_compile_semantic timed out after 180s (process tree terminated)"));
+                    }
                 }
             }
+        };
+        let output = std::process::Output {
+            status,
+            stdout: stdout_task.await.unwrap_or_default(),
+            stderr: stderr_task.await.unwrap_or_default(),
         };
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if !output.status.success() {

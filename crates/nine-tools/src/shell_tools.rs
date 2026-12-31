@@ -97,23 +97,72 @@ impl AgentTool for RunCommandTool {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
 
-        let child = match cmd.spawn() {
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => return Ok(ToolOutput::err(format!("Failed to spawn PowerShell: {e}"))),
         };
+        // Drain pipes concurrently so a chatty child cannot deadlock on a
+        // full pipe buffer while we wait on the child handle.
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut p) = stdout_pipe.take() {
+                use tokio::io::AsyncReadExt;
+                let _ = p.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut p) = stderr_pipe.take() {
+                use tokio::io::AsyncReadExt;
+                let _ = p.read_to_end(&mut buf).await;
+            }
+            buf
+        });
 
-        let output = tokio::select! {
+        let status = tokio::select! {
             _ = cancel.cancelled() => {
-                // child is dropped here -> kill_on_drop(true) terminates the PowerShell process
+                // W1: reap the whole tree BEFORE the child is dropped.
+                // kill_on_drop(true) only kills the PowerShell parent;
+                // grandchildren (cargo, npm, ...) would otherwise orphan.
+                let outcome = crate::proc_tree::reap_child_tree(&mut child).await;
+                if !outcome.is_tree_reaped() {
+                    tracing::warn!(?outcome, "shell cancel: process tree may still be alive");
+                }
+                let _ = crate::proc_tree::await_drain_bounded(stdout_task, 3).await;
+                let _ = crate::proc_tree::await_drain_bounded(stderr_task, 3).await;
                 return Ok(ToolOutput::err("Command cancelled by user."));
             }
-            res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()) => {
+            res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()) => {
                 match res {
-                    Ok(Ok(o)) => o,
-                    Ok(Err(e)) => return Ok(ToolOutput::err(format!("PowerShell wait error: {e}"))),
-                    Err(_) => return Ok(ToolOutput::err(format!("Command timed out after {timeout_secs}s (process terminated)"))),
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        let _ = crate::proc_tree::await_drain_bounded(stdout_task, 3).await;
+                        let _ = crate::proc_tree::await_drain_bounded(stderr_task, 3).await;
+                        return Ok(ToolOutput::err(format!("PowerShell wait error: {e}")));
+                    }
+                    Err(_) => {
+                        // Timeout: child handle is still owned here.
+                        // Reap the tree before returning (and before drop).
+                        let outcome = crate::proc_tree::reap_child_tree(&mut child).await;
+                        if !outcome.is_tree_reaped() {
+                            tracing::warn!(?outcome, "shell timeout: process tree may still be alive");
+                        }
+                        let _ = crate::proc_tree::await_drain_bounded(stdout_task, 3).await;
+                        let _ = crate::proc_tree::await_drain_bounded(stderr_task, 3).await;
+                        return Ok(ToolOutput::err(format!("Command timed out after {timeout_secs}s (process tree terminated)")));
+                    }
                 }
             }
+        };
+        let stdout = stdout_task.await.unwrap_or_default();
+        let stderr = stderr_task.await.unwrap_or_default();
+        let output = std::process::Output {
+            status,
+            stdout,
+            stderr,
         };
 
         let code = output.status.code().unwrap_or(-1);

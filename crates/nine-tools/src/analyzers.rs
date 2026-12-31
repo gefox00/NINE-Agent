@@ -51,16 +51,16 @@ pub fn run_command_with_timeout(
             break st;
         }
         if Instant::now() >= deadline {
-            #[cfg(windows)]
-            {
-                let pid = child.id();
-                let _ = Command::new("taskkill")
-                    .args(["/F", "/T", "/PID", &pid.to_string()])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+            // W1: reap the whole tree BEFORE dropping the child handle.
+            // kill_process_tree_sync applies the TerminateProcess fallback
+            // for a surviving parent but keeps the strict tree-kill verdict.
+            let outcome = crate::proc_tree::kill_process_tree_sync(child.id());
+            if !outcome.is_tree_killed() {
+                tracing::warn!(
+                    ?outcome,
+                    "analyzers: tree reap on timeout was not a confirmed tree kill"
+                );
             }
-            let _ = child.kill();
             let _ = child.wait();
             let _ = out_handle.join();
             let _ = err_handle.join();

@@ -844,21 +844,61 @@ foreach ($c in $all) {{
   }}
 }}"#
             );
-            let child = tokio::process::Command::new("powershell")
+            let mut child = tokio::process::Command::new("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
                 .kill_on_drop(true)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()?;
-            let out = match tokio::time::timeout(
+            let mut stdout_pipe = child.stdout.take();
+            let mut stderr_pipe = child.stderr.take();
+            let stdout_task = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                if let Some(mut p) = stdout_pipe.take() {
+                    use tokio::io::AsyncReadExt;
+                    let _ = p.read_to_end(&mut buf).await;
+                }
+                buf
+            });
+            let stderr_task = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                if let Some(mut p) = stderr_pipe.take() {
+                    use tokio::io::AsyncReadExt;
+                    let _ = p.read_to_end(&mut buf).await;
+                }
+                buf
+            });
+            let status = match tokio::time::timeout(
                 std::time::Duration::from_secs(15),
-                child.wait_with_output(),
+                child.wait(),
             )
             .await
             {
-                Ok(Ok(o)) => o,
-                Ok(Err(e)) => return Ok(ToolOutput::err(format!("UI Automation error: {e}"))),
-                Err(_) => return Ok(ToolOutput::err("UI Automation query timed out after 15s")),
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    let _ = crate::proc_tree::await_drain_bounded(stdout_task, 3).await;
+                    let _ = crate::proc_tree::await_drain_bounded(stderr_task, 3).await;
+                    return Ok(ToolOutput::err(format!("UI Automation error: {e}")));
+                }
+                Err(_) => {
+                    let outcome = crate::proc_tree::reap_child_tree(&mut child).await;
+                    if !outcome.is_tree_reaped() {
+                        tracing::warn!(
+                            ?outcome,
+                            "ui_tree timeout: process tree may still be alive"
+                        );
+                    }
+                    let _ = crate::proc_tree::await_drain_bounded(stdout_task, 3).await;
+                    let _ = crate::proc_tree::await_drain_bounded(stderr_task, 3).await;
+                    return Ok(ToolOutput::err(
+                        "UI Automation query timed out after 15s (process tree terminated)",
+                    ));
+                }
+            };
+            let out = std::process::Output {
+                status,
+                stdout: stdout_task.await.unwrap_or_default(),
+                stderr: stderr_task.await.unwrap_or_default(),
             };
             let text = String::from_utf8_lossy(&out.stdout).to_string();
             if text.trim().is_empty() {

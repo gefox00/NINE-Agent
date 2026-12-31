@@ -187,29 +187,71 @@ async fn run_blender_python(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("Failed to spawn Blender at {}", blender_bin.display()))?;
 
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe.take() {
+            use tokio::io::AsyncReadExt;
+            let _ = p.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe.take() {
+            use tokio::io::AsyncReadExt;
+            let _ = p.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
     let clamped_timeout = timeout_secs.clamp(5, MAX_TIMEOUT_SECS);
-    let wait_res = tokio::select! {
+    let status = tokio::select! {
         _ = cancel.cancelled() => {
+            // W1: reap the tree before the child is dropped.
+            let outcome = crate::proc_tree::reap_child_tree(&mut child).await;
+            if !outcome.is_tree_reaped() {
+                tracing::warn!(?outcome, "blender cancel: process tree may still be alive");
+            }
+            let _ = crate::proc_tree::await_drain_bounded(stdout_task, 3).await;
+            let _ = crate::proc_tree::await_drain_bounded(stderr_task, 3).await;
             let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(anyhow!("Blender operation cancelled by user"));
         }
-        res = tokio::time::timeout(Duration::from_secs(clamped_timeout), child.wait_with_output()) => res
+        res = tokio::time::timeout(Duration::from_secs(clamped_timeout), child.wait()) => {
+            match res {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    let _ = crate::proc_tree::await_drain_bounded(stdout_task, 3).await;
+                    let _ = crate::proc_tree::await_drain_bounded(stderr_task, 3).await;
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return Err(anyhow!("Blender process error: {e}"));
+                }
+                Err(_) => {
+                    let outcome = crate::proc_tree::reap_child_tree(&mut child).await;
+                    if !outcome.is_tree_reaped() {
+                        tracing::warn!(?outcome, "blender timeout: process tree may still be alive");
+                    }
+                    let _ = crate::proc_tree::await_drain_bounded(stdout_task, 3).await;
+                    let _ = crate::proc_tree::await_drain_bounded(stderr_task, 3).await;
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return Err(anyhow!(
+                        "Blender operation timed out after {clamped_timeout}s (process tree terminated)"
+                    ));
+                }
+            }
+        }
     };
 
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-
-    let output = match wait_res {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return Err(anyhow!("Blender process error: {e}")),
-        Err(_) => {
-            return Err(anyhow!(
-                "Blender operation timed out after {clamped_timeout}s"
-            ));
-        }
+    let output = std::process::Output {
+        status,
+        stdout: stdout_task.await.unwrap_or_default(),
+        stderr: stderr_task.await.unwrap_or_default(),
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();

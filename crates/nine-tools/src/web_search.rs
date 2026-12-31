@@ -773,9 +773,39 @@ impl SearchProvider for SearxngProvider {
                     &url,
                 ])
                 .kill_on_drop(true);
+                // W1: spawn explicitly so a cancel can reap the whole tree
+                // (docker client + exec'd process) instead of only the client.
+                let child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return Err(ProviderError::new(
+                            SearchErrorKind::Network,
+                            format!("docker exec failed: {e}"),
+                            t0.elapsed().as_millis() as u64,
+                        ))
+                    }
+                };
+                let mut child_opt = Some(child);
                 let out = tokio::select! {
-                    _ = cancel.cancelled() => return Err(ProviderError::new(SearchErrorKind::Cancelled, "cancelled", 0)),
-                    r = cmd.output() => r.map_err(|e| ProviderError::new(SearchErrorKind::Network, format!("docker exec failed: {e}"), t0.elapsed().as_millis() as u64))?,
+                    _ = cancel.cancelled() => {
+                        if let Some(mut c) = child_opt.take() {
+                            let outcome = crate::proc_tree::reap_child_tree(&mut c).await;
+                            if !outcome.is_tree_killed() {
+                                tracing::warn!(?outcome, "docker exec cancel: process tree may still be alive");
+                            }
+                        }
+                        return Err(ProviderError::new(SearchErrorKind::Cancelled, "cancelled", 0));
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                        if let Some(mut c) = child_opt.take() {
+                            let outcome = crate::proc_tree::reap_child_tree(&mut c).await;
+                            if !outcome.is_tree_killed() {
+                                tracing::warn!(?outcome, "docker exec timeout: process tree may still be alive");
+                            }
+                        }
+                        return Err(ProviderError::new(SearchErrorKind::Timeout, "docker exec timed out after 30s", t0.elapsed().as_millis() as u64));
+                    }
+                    r = async { child_opt.take().unwrap().wait_with_output().await } => r.map_err(|e| ProviderError::new(SearchErrorKind::Network, format!("docker exec failed: {e}"), t0.elapsed().as_millis() as u64))?,
                 };
                 let ms = t0.elapsed().as_millis() as u64;
                 if !out.status.success() {

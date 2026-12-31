@@ -9,7 +9,7 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use nine_protocol::{ToolOutput, ToolRisk};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -24,6 +24,34 @@ struct BrowserSession {
     next_id: u64,
     user_data_dir: PathBuf,
     port: u16,
+    /// W3: kill-on-close Job Object. Held for the session lifetime so the
+    /// OS reaps the Chromium tree even on abnormal parent exit. Dropping
+    /// the session closes the job handle (after `close()` reaps explicitly).
+    _job: Option<crate::proc_tree::JobGuard>,
+}
+
+impl BrowserSession {
+    /// Best-effort synchronous tree reap for `Drop` (no async runtime
+    /// available). `kill_on_drop` only kills the direct child on Windows;
+    /// the Job Object (when assigned) kills the tree when `_job` drops
+    /// right after this. Without a job, this is the last resort.
+    fn reap_tree_sync(&mut self) {
+        if let Some(pid) = self.child.id() {
+            let outcome = crate::proc_tree::kill_process_tree_sync(pid);
+            if !outcome.is_tree_killed() {
+                tracing::warn!(?outcome, "browser session drop: process tree may still be alive");
+            }
+        }
+    }
+}
+
+impl Drop for BrowserSession {
+    fn drop(&mut self) {
+        self.reap_tree_sync();
+        // `_job` drops after this body, closing the job handle and
+        // triggering KILL_ON_JOB_CLOSE for any surviving descendants.
+        let _ = std::fs::remove_dir_all(&self.user_data_dir);
+    }
 }
 
 impl BrowserSession {
@@ -88,7 +116,33 @@ impl BrowserManager {
         let bin = find_chromium_binary()
             .ok_or_else(|| anyhow!("Neither Chrome nor Microsoft Edge found on this system"))?;
 
-        // Find an available ephemeral loopback port
+        // Up to 2 attempts, each with a FRESH unique profile dir: a stale
+        // profile lock from a previous orphaned instance must not poison
+        // the retry. On failure the tree is reaped before retrying.
+        for attempt in 0..2u8 {
+            let result = self.launch_once(&bin, headless, attempt).await;
+            match result {
+                Ok(sess) => {
+                    let port = sess.port;
+                    *guard = Some(sess);
+                    return Ok(format!("Browser launched on CDP port {port}"));
+                }
+                Err(e) if attempt == 0 => {
+                    tracing::warn!(error = %e, "browser launch attempt 1 failed; retrying with fresh profile");
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("launch loop always returns")
+    }
+
+    async fn launch_once(
+        &self,
+        bin: &Path,
+        headless: bool,
+        _attempt: u8,
+    ) -> Result<BrowserSession> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         drop(listener);
@@ -97,7 +151,7 @@ impl BrowserManager {
             std::env::temp_dir().join(format!("nine_agent_cdp_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&profile_dir)?;
 
-        let mut cmd = tokio::process::Command::new(&bin);
+        let mut cmd = tokio::process::Command::new(bin);
         cmd.arg(format!("--remote-debugging-port={port}"))
             .arg(format!("--user-data-dir={}", profile_dir.display()))
             .arg("--no-first-run")
@@ -108,11 +162,19 @@ impl BrowserManager {
             cmd.arg("--headless=new");
         }
         cmd.stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
 
+        // W3: spawn suspended, assign to a kill-on-close Job Object, then
+        // resume (Windows refuses Job assignment for running processes).
+        #[cfg(windows)]
+        cmd.creation_flags(0x0000_0004); // CREATE_SUSPENDED
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn {}", bin.display()))?;
+        let job = child
+            .id()
+            .and_then(crate::proc_tree::JobGuard::assign_suspended);
 
         // Poll `/json/list` until a page target WS URL appears
         let http = reqwest::Client::builder()
@@ -138,8 +200,13 @@ impl BrowserManager {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let Some(ws_url) = ws_url else {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            let outcome = crate::proc_tree::reap_child_tree(&mut child).await;
+            if !outcome.is_tree_reaped() {
+                tracing::warn!(
+                    ?outcome,
+                    "browser launch timeout: process tree may still be alive"
+                );
+            }
             let _ = std::fs::remove_dir_all(&profile_dir);
             return Err(anyhow!(
                 "Timed out waiting for Chromium CDP endpoint on port {port}"
@@ -149,36 +216,59 @@ impl BrowserManager {
         let (ws, _) = match connect_async(&ws_url).await {
             Ok(pair) => pair,
             Err(e) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                let outcome = crate::proc_tree::reap_child_tree(&mut child).await;
+                if !outcome.is_tree_reaped() {
+                    tracing::warn!(
+                        ?outcome,
+                        "browser ws connect failed: process tree may still be alive"
+                    );
+                }
                 let _ = std::fs::remove_dir_all(&profile_dir);
                 return Err(anyhow!("CDP WS connect failed ({ws_url}): {e}"));
             }
         };
+        // W3: job guard already assigned at spawn; keep it alive until
+        // the session is closed (dropping it kills the Chromium tree).
+        if job.is_none() {
+            tracing::warn!("browser launch: Job Object assignment failed; falling back to explicit taskkill reaping");
+        }
         let mut sess = BrowserSession {
             child,
             ws,
             next_id: 0,
             user_data_dir: profile_dir,
             port,
+            _job: job,
         };
         let _ = sess.send_cdp("Page.enable", json!({})).await;
         let _ = sess.send_cdp("Runtime.enable", json!({})).await;
-
-        *guard = Some(sess);
-        Ok(format!(
-            "Launched isolated {} (headless={headless}) on CDP port {port}",
-            bin.file_name().unwrap_or_default().to_string_lossy()
-        ))
+        Ok(sess)
     }
 
     pub async fn close(&self) -> Result<String> {
         let mut guard = self.inner.lock().await;
         if let Some(mut sess) = guard.take() {
             let _ = sess.ws.close(None).await;
-            let _ = sess.child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(3), sess.child.wait()).await;
-            let _ = std::fs::remove_dir_all(&sess.user_data_dir);
+            // W1: reap the whole Chromium tree before dropping the child.
+            let outcome = crate::proc_tree::reap_child_tree(&mut sess.child).await;
+            if !outcome.is_tree_reaped() {
+                tracing::warn!(?outcome, "browser close: process tree may still be alive");
+            }
+            // W2: retry profile removal once after 500ms (Chromium may
+            // still hold file handles); record the final failure.
+            let mut removed = std::fs::remove_dir_all(&sess.user_data_dir);
+            if removed.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                removed = std::fs::remove_dir_all(&sess.user_data_dir);
+            }
+            if let Err(e) = removed {
+                tracing::error!(error = %e, path = %sess.user_data_dir.display(), "browser close: profile removal failed after retry");
+                // Drop reaps the tree again (idempotent) and retries
+                // profile removal; report the failure honestly.
+                drop(sess);
+                return Ok("Closed isolated browser session, but temporary profile removal failed after retry.".into());
+            }
+            drop(sess);
             Ok("Closed isolated browser session and cleaned temporary profile.".into())
         } else {
             Ok("No active browser session.".into())

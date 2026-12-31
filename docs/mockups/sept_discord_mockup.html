@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sept × Discord Mockup</title>
+<style>
+:root{--bg:#1e1f22;--sidebar:#2b2d31;--guild:#1e1f22;--panel:#313338;--text:#dbdee1;--muted:#949ba4;--accent:#5865f2;--green:#23a55a;--red:#f23f43}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);display:flex;height:100vh;overflow:hidden}
+#guilds{width:72px;background:var(--guild);display:flex;flex-direction:column;align-items:center;padding:12px 0;gap:12px;flex-shrink:0}
+.guild{width:48px;height:48px;border-radius:50%;background:var(--panel);display:flex;align-items:center;justify-content:center;font-weight:700;cursor:pointer;border:2px solid transparent}
+.guild.active{border-radius:16px;background:var(--accent)}
+#channels{width:240px;background:var(--sidebar);padding:12px;flex-shrink:0;overflow-y:auto}
+#channels h3{margin:4px 0 8px;font-size:13px;color:var(--muted)}
+.chan{padding:6px 8px;border-radius:6px;cursor:pointer;color:var(--muted)}
+.chan.active{background:var(--panel);color:var(--text)}
+#main{flex:1;display:flex;flex-direction:column;min-width:0}
+#header{padding:12px 16px;border-bottom:1px solid #3f4147;font-weight:700}
+#msgs{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:14px}
+.msg{display:flex;gap:10px}.avatar{width:40px;height:40px;border-radius:50%;background:var(--accent);display:flex;align-items:center;justify-content:center;font-weight:700;flex-shrink:0}
+.msg .name{font-weight:700}.msg .time{color:var(--muted);font-size:12px;margin-left:8px}
+.msg .body{margin-top:2px;line-height:1.5;white-space:pre-wrap}
+.tool{background:#2b2d31;border-left:3px solid var(--accent);padding:8px 12px;border-radius:6px;font-family:monospace;font-size:13px}
+#composer{padding:12px 16px}#composer input{width:100%;padding:12px;border:none;border-radius:8px;background:var(--panel);color:var(--text);font-size:15px}
+#members{width:220px;background:var(--sidebar);padding:12px;flex-shrink:0}
+#members h4{color:var(--muted);font-size:12px;margin:8px 0}
+.member{padding:4px 0}.dot{color:var(--green)}
+#modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;z-index:10}
+#modal .box{background:var(--panel);padding:24px;border-radius:12px;width:420px;max-width:90vw}
+#modal button{padding:10px 18px;border:none;border-radius:6px;font-weight:700;cursor:pointer;margin-right:8px}
+#approve{background:var(--green);color:#fff}#deny{background:var(--red);color:#fff}
+#banner{display:none;background:#f0b232;color:#111;padding:8px 16px;font-weight:700}
+@media(max-width:760px){#members{display:none}#channels{width:180px}}
+</style></head><body>
+<div id="guilds">
+  <div class="guild active" title="NINE-Agent">N</div>
+  <div class="guild" title="mesh-qa">M</div>
+  <div class="guild" title="research">R</div>
+  <div class="guild" title="追加">＋</div>
+</div>
+<div id="channels">
+  <h3>NINE-Agent</h3>
+  <div class="chan active" data-ch="general"># general</div>
+  <div class="chan" data-ch="coding"># coding</div>
+  <div class="chan" data-ch="research"># research</div>
+  <div class="chan" data-ch="hive"># hive</div>
+  <h3>VOICE（モック表示のみ）</h3>
+  <div class="chan">🔊 voice-lobby</div>
+</div>
+<div id="main">
+  <div id="header"># <span id="chname">general</span> <span style="color:var(--muted);font-weight:400;font-size:13px">— session_id: sess_mock_001（明示伝播）</span></div>
+  <div id="banner">⚠ 接続が切断されました。last_seq から再同期中…（EventHub.events_since 相当）</div>
+  <div id="msgs"></div>
+  <div id="composer"><input id="inp" placeholder="メッセージを入力（/help でコマンド）" autocomplete="off"></div>
+</div>
+<div id="members">
+  <h4>— SEPT（BOT）</h4>
+  <div class="member"><span class="dot">●</span> Sept <span style="color:var(--accent)">BOT</span></div>
+  <h4>— ONLINE — 1</h4>
+  <div class="member"><span class="dot">●</span> ナイン</div>
+  <h4>— 状態</h4>
+  <div style="font-size:13px;color:var(--muted)">プロファイル: AGENTIC<br>コンテキスト: 42%<br>承認待ち: <span id="pend">0</span></div>
+</div>
+<div id="modal"><div class="box">
+  <h3 style="margin-top:0">🔐 承認が必要です</h3>
+  <p id="modalText">ツール <b>run_command</b> を実行しますか？</p>
+  <button id="approve">承認</button><button id="deny">却下</button>
+</div></div>
+<script>
+const msgs=document.getElementById('msgs'),inp=document.getElementById('inp');
+let seq=0;
+function addMsg(name,body,cls=''){
+  seq++;
+  const d=document.createElement('div');d.className='msg';
+  d.innerHTML=`<div class="avatar">${name[0]}</div><div><div><span class="name">${name}</span><span class="time">seq ${seq} · ${new Date().toLocaleTimeString('ja-JP')}</span></div><div class="body ${cls}">${body}</div></div>`;
+  msgs.appendChild(d);msgs.scrollTop=msgs.scrollHeight;
+}
+addMsg('Sept','こんにちは。Discord 方式モックです。チャンネル = セッション、ギルド = ワークスペース、承認モーダル = 既存の承認ポリシーに対応しています。');
+addMsg('Sept','試しに「ファイルを作って」と入力すると承認モーダルが出ます。','tool');
+document.querySelectorAll('.chan[data-ch]').forEach(c=>c.onclick=()=>{
+  document.querySelectorAll('.chan').forEach(x=>x.classList.remove('active'));c.classList.add('active');
+  document.getElementById('chname').textContent=c.dataset.ch;msgs.innerHTML='';seq=0;
+  addMsg('Sept',`#${c.dataset.ch} に入りました（session_id を明示して切替）。`);
+});
+function askApproval(tool){
+  document.getElementById('modalText').innerHTML=`ツール <b>${tool}</b> を実行しますか？（副作用あり・承認必須）`;
+  document.getElementById('pend').textContent='1';
+  document.getElementById('modal').style.display='flex';
+}
+document.getElementById('approve').onclick=()=>{document.getElementById('modal').style.display='none';document.getElementById('pend').textContent='0';addMsg('Sept','承認されました。実行中…（モック）','tool');setTimeout(()=>addMsg('Sept','完了しました。'),600);};
+document.getElementById('deny').onclick=()=>{document.getElementById('modal').style.display='none';document.getElementById('pend').textContent='0';addMsg('Sept','却下されました。');};
+inp.addEventListener('keydown',e=>{
+  if(e.key!=='Enter'||!inp.value.trim())return;
+  const v=inp.value.trim();inp.value='';
+  addMsg('ナイン',v.replace(/</g,'&lt;'));
+  if(v==='/help')addMsg('Sept','/help … このヘルプ\n/compact … コンテキスト圧縮\n/rag … 知識検索（既存スラッシュコマンド）');
+  else if(/作って|実行|削除|run/.test(v))setTimeout(()=>askApproval('run_command'),400);
+  else setTimeout(()=>addMsg('Sept',`「${v.replace(/</g,'&lt;')}」を受け取りました（モック応答）。実環境では TurnRequest → AgentRuntime → EventHub 経由で返ります。`),500);
+});
+// 再接続デモ: 8秒後にバナーを出して再同期
+setTimeout(()=>{const b=document.getElementById('banner');b.style.display='block';setTimeout(()=>{b.style.display='none';addMsg('Sept','再同期完了（last_seq から events_since で取り直し）。');},1800);},8000);
+</script>
+</body></html>

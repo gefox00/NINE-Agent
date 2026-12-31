@@ -50,9 +50,17 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use tracing::{debug, warn};
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
-const STYLES_CSS: &str = include_str!("../assets/styles.css");
+const STYLES_CSS: &str = concat!(
+    include_str!("../assets/styles.css"),
+    "\n",
+    include_str!("../assets/workspace.css")
+);
 const MARKDOWN_JS: &str = include_str!("../assets/markdown.js");
-const APP_JS: &str = include_str!("../assets/app.js");
+const APP_JS: &str = concat!(
+    include_str!("../assets/app.js"),
+    "\n",
+    include_str!("../assets/workspace.js")
+);
 const MOBILE_HTML: &str = include_str!("../assets/mobile.html");
 const MOBILE_CSS: &str = include_str!("../assets/mobile.css");
 const MOBILE_JS: &str = include_str!("../assets/mobile.js");
@@ -332,6 +340,7 @@ pub fn build_router_with_state(state: AppState) -> Router {
         )
         .route("/api/sessions/{id}/resume", post(api_session_resume))
         .route("/api/sessions/{id}/switch", post(api_session_switch))
+        .route("/api/sessions/{id}/steer", post(api_session_steer))
         .route("/api/sessions/{id}/cancel", post(api_session_cancel))
         .route("/api/sessions/{id}/compact", post(api_session_compact))
         .route("/api/sessions/{id}/events", get(api_session_events))
@@ -662,6 +671,10 @@ enum ClientWsAction {
     Send {
         text: String,
         #[serde(default)]
+        composer: Option<nine_protocol::ComposerOptions>,
+        #[serde(default)]
+        step_cap: Option<usize>,
+        #[serde(default)]
         session_id: Option<String>,
         #[serde(default)]
         client_id: Option<String>,
@@ -932,11 +945,19 @@ async fn handle_ws(
             Message::Text(txt) => match serde_json::from_str::<ClientWsAction>(&txt) {
                 Ok(ClientWsAction::Send {
                     text,
+                    composer,
+                    step_cap,
                     session_id,
                     client_id,
                     execution_mode,
                     attachments,
                 }) => {
+                    if composer.is_some()
+                        && session_id.as_deref().is_none_or(|s| s.trim().is_empty())
+                    {
+                        warn!("Dropped composer request without session_id");
+                        continue;
+                    }
                     let r = rt.clone();
                     tokio::spawn(async move {
                         let target_sid = match session_id.filter(|s| !s.trim().is_empty()) {
@@ -945,11 +966,17 @@ async fn handle_ws(
                         };
                         let mut req = TurnRequest::new(target_sid.clone(), text);
                         req.client_id = client_id;
+                        req.composer = composer;
+                        req.max_steps = step_cap.map(|n| n.max(1).min(r.config.max_steps.max(1)));
                         req.execution_mode =
                             execution_mode.as_deref().and_then(ExecutionMode::parse);
                         req.attachments = hydrate_attachments(&r.tool_ctx.workspace, attachments);
                         if let Err(e) = r.run_turn_request(req).await {
                             warn!(session_id = %target_sid, error = %e, "WS turn execution returned error");
+                            r.events.emit(AgentEvent::Error {
+                                session_id: target_sid,
+                                message: e.to_string(),
+                            });
                         }
                     });
                 }
@@ -1197,6 +1224,10 @@ async fn api_state(
     let always_approved = rt.always_approved_tools().await;
 
     Json(json!({
+        "composer_version": 1,
+        "active_turn_id": rt.active_turn_id(&sum.id).await,
+        "step_limit": rt.config.max_steps,
+        "pinned_limit": rt.config.pinned_memory_token_budget,
         "session_id": sum.id,
         "session_title": sum.title,
         "turn_state": sum.turn_state,
@@ -2413,6 +2444,30 @@ async fn api_session_resume(
         Err(e) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SteeringInput {
+    turn_id: String,
+    text: String,
+}
+
+async fn api_session_steer(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<String>,
+    Json(input): Json<SteeringInput>,
+) -> (StatusCode, Json<Value>) {
+    match state.runtime.steer(&id, &input.turn_id, &input.text).await {
+        Ok(()) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"ok":true, "session_id":id, "turn_id":input.turn_id})),
+        ),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok":false,"error":e.to_string()})),
         ),
     }
 }

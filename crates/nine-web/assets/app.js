@@ -80,6 +80,7 @@ function updateTurnState(state, detail) {
   const sendBtn = document.getElementById("sendBtn");
   const cancelBtn = document.getElementById("cancelBtn");
   if (sendBtn) sendBtn.disabled = active;
+  document.getElementById("duringTurn").hidden = !active;
   if (cancelBtn) {
     cancelBtn.style.display = active ? "inline-block" : "none";
     cancelBtn.disabled = activeTurnState === "cancelling";
@@ -146,6 +147,7 @@ function renderDesktopApprovals() {
   // Prefer approval belonging to activeSessionId, otherwise show oldest global approval
   const req = list.find((a) => a.session_id === activeSessionId) || list[0];
   pendingReqId = req.request_id;
+  document.getElementById("btnApprAlways").hidden = req.reason?.includes("[one turn only]") || false;
   const se = req.side_effect ? ` / ${req.side_effect}` : "";
   const isOther = req.session_id && activeSessionId && req.session_id !== activeSessionId;
   const sessTag = isOther ? ` [別セッション: ${req.session_title}]` : "";
@@ -301,9 +303,10 @@ function connectWs() {
   ws.onmessage = (e) => {
     try {
       handleEvent(JSON.parse(e.data));
-    } catch {}
+    } catch (err) { console.error("Cannot render Agent event",err); }
   };
   ws.onclose = () => {
+    Desk.disconnect();
     setWsStatus(false, "WS: 再接続中");
     if (!authRequired) {
       const wait = wsBackoffMs;
@@ -662,6 +665,13 @@ async function resendFromMessage(index, overrideContent) {
     appendMsg("err", "ターン実行中は再送信できません。先に中断してください。");
     return;
   }
+  const draft = overrideContent ?? cachedSessionMessages[index]?.content ?? "";
+  if (Desk.routeResend(draft)) {
+    closeContextModal();
+    Desk.insert(draft);
+    Desk.status("引用または個別指定を含むため、履歴を置換せず原稿へ戻しました。");
+    return;
+  }
   const hasLaterTurns = cachedSessionMessages.slice(index + 1).some((m) => m.role === "user");
   if (hasLaterTurns) {
     if (!confirm(`メッセージ[${index}]から再送信します。これ以降の会話履歴は置換されます。よろしいですか？`)) {
@@ -778,6 +788,7 @@ function renderCtxModalMessages(messages) {
     hdr.className = "row-sm";
     const meta = m.name ? ` • ${m.name}` : (m.tool_call_id ? ` • ${m.tool_call_id}` : "");
     hdr.innerHTML = `<span><span class="ctx-role ${escHtml(m.role)}">${escHtml(m.role)}</span> <span class="mono muted">#${i}${escHtml(meta)}</span></span>`;
+    Desk.stamp(hdr, m.timestamp);
     const btnRow = document.createElement("span");
     btnRow.style.display = "flex";
     btnRow.style.gap = "5px";
@@ -993,14 +1004,14 @@ function renderMessageHistory(messages) {
   if (cachedSessionMessages.length === 0) {
     const sys = document.createElement("div");
     sys.className = "sys-msg";
-    sys.textContent = "NINE-Agent v0.2.0 準備完了。指示を入力してください。";
+    sys.textContent = "新しいスレッドです。アズの依頼を入力してください。";
     log.appendChild(sys);
     return;
   }
   const toolCardsById = new Map();
   cachedSessionMessages.forEach((m, idx) => {
     if (m.role === "user" && (m.content || (Array.isArray(m.image_urls) && m.image_urls.length > 0))) {
-      const div = appendMsg("user", m.content || "");
+      const div = Desk.user(m.content || "", m.timestamp);
       div.dataset.msgIndex = String(idx);
       const uRefs = extractBubbleImageRefs("", m.image_urls || [], div);
       const uGal = buildMediaGallery(uRefs, false);
@@ -1010,6 +1021,7 @@ function renderMessageHistory(messages) {
       if (m.reasoning_content || m.content) {
         const div = document.createElement("div");
         div.className = "msg assistant";
+        Desk.stamp(div, m.timestamp, "セプト");
         div.dataset.msgIndex = String(idx);
         if (m.reasoning_content) {
           const det = document.createElement("details");
@@ -1036,7 +1048,7 @@ function renderMessageHistory(messages) {
           populateToolCard(card, {
             badge: "⚙",
             name: fn,
-            meta: "呼び出し履歴",
+            meta: Desk.time(m.timestamp) + " 呼び出し履歴",
             args,
             open: false,
           });
@@ -1053,7 +1065,7 @@ function renderMessageHistory(messages) {
         populateToolCard(paired.card, {
           badge: "📦",
           name: m.name || paired.name,
-          meta: "結果（履歴）",
+          meta: Desk.time(m.timestamp) + " 結果（履歴）",
           args: paired.args,
           outputText: m.content,
           artifactPath: firstImg,
@@ -1066,7 +1078,7 @@ function renderMessageHistory(messages) {
         populateToolCard(card, {
           badge: "📦",
           name: m.name || "tool",
-          meta: "結果（履歴）",
+          meta: Desk.time(m.timestamp) + " 結果（履歴）",
           outputText: m.content,
           artifactPath: firstImg,
           statusClass: "is-ok",
@@ -1171,12 +1183,13 @@ function handleEvent(ev) {
   }
 
   const log = document.getElementById("chatLog");
+  Desk.observe(ev);
   switch (ev.type) {
     case "turn_started":
-      if (ev.session_id && !activeSessionId) activeSessionId = ev.session_id;
+      if (ev.session_id && !activeSessionId) activeSessionId = Desk.activate(ev.session_id);
       activeTurnId = ev.turn_id || null;
       resetAssistantStream(true);
-      appendMsg("user", ev.user_input);
+      Desk.user(ev.user_input, ev.timestamp);
       updateTurnState("running");
       break;
     case "turn_state_changed":
@@ -1185,12 +1198,14 @@ function handleEvent(ev) {
       break;
     case "reasoning_delta":
       ensureAssistantBubble();
+      Desk.stamp(curAssistantDiv, ev.timestamp, "セプト");
       curReasonEl.style.display = "block";
       curReasonEl.querySelector(".rtxt").textContent += ev.delta;
       scrollChatIfNearBottom();
       break;
     case "content_delta":
       ensureAssistantBubble();
+      Desk.stamp(curAssistantDiv, ev.timestamp, "セプト");
       curRawContent += ev.delta;
       scheduleAssistantRender();
       break;
@@ -1201,7 +1216,7 @@ function handleEvent(ev) {
       populateToolCard(card, {
         badge: "⏳",
         name: `${ev.name}${ev.risk ? ` [${ev.risk}]` : ""}`,
-        meta: "実行中...",
+        meta: Desk.time(ev.timestamp) + " 実行中...",
         args: ev.arguments || "",
         open: false,
       });
@@ -1217,7 +1232,7 @@ function handleEvent(ev) {
       populateToolCard(card, {
         badge: ok ? "✅" : "❌",
         name: ev.name,
-        meta: `${ev.duration_ms} ms`,
+        meta: Desk.time(ev.timestamp) + ` ${ev.duration_ms} ms`,
         args: card.dataset.args || "",
         outputText: (ev.output && ev.output.content) || "",
         diff: (ev.output && ev.output.diff) || "",
@@ -1368,24 +1383,29 @@ function renderAttachBar() {
 }
 
 async function handleAttachFiles(fileList) {
-  const files = Array.from(fileList || []);
-  for (const f of files) {
-    try {
-      const b64 = await readFileAsBase64(f);
-      const res = await apiFetch("/api/files/upload", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ filename: f.name, content_base64: b64, mime_type: f.type || undefined }),
-      }).then((r) => r.json());
-      if (!res.ok) {
-        appendMsg("err", `添付失敗 (${f.name}): ${res.error || "unknown"}`);
-        continue;
+  const owner = pendingAttachments;
+  if (!activeSessionId) return Desk.status("接続後に添付してください。");
+  Desk.upload(owner, 1);
+  try {
+    const files = Array.from(fileList || []);
+    for (const f of files) {
+      try {
+        const b64 = await readFileAsBase64(f);
+        const res = await apiFetch("/api/files/upload", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ filename: f.name, content_base64: b64, mime_type: f.type || undefined }),
+        }).then((r) => r.json());
+        if (!res.ok) {
+          appendMsg("err", `添付失敗 (${f.name}): ${res.error || "unknown"}`);
+          continue;
+        }
+        owner.push({ attachment: res.attachment, analysis: res.analysis });
+      } catch (e) {
+        appendMsg("err", `添付失敗 (${f.name}): ${e.message || e}`);
       }
-      pendingAttachments.push({ attachment: res.attachment, analysis: res.analysis });
-    } catch (e) {
-      appendMsg("err", `添付失敗 (${f.name}): ${e.message || e}`);
     }
-  }
+  } finally { Desk.upload(owner, -1); }
   renderAttachBar();
 }
 
@@ -1434,27 +1454,7 @@ async function learnRagUploadedFiles(fileList) {
 }
 
 function sendMessage() {
-  const inp = document.getElementById("promptInput");
-  const text = inp.value.trim();
-  const atts = pendingAttachments.map((p) => p.attachment);
-  if (!text && !atts.length) return;
-  if (!ws || ws.readyState !== 1) {
-    appendMsg("err", "WebSocket 再接続中です。数秒後にもう一度お試しください。");
-    connectWs();
-    return;
-  }
-  const execSel = document.getElementById("execModeSel");
-  ws.send(JSON.stringify({
-    action: "send",
-    text: text || "添付ファイルを解析して要点を報告してください。",
-    session_id: activeSessionId,
-    client_id: clientId,
-    execution_mode: execSel ? execSel.value : undefined,
-    attachments: atts,
-  }));
-  inp.value = "";
-  pendingAttachments = [];
-  renderAttachBar();
+  Desk.send();
 }
 
 async function cancelTurn() {
@@ -1514,8 +1514,7 @@ async function triggerKillSwitch(mode) {
 }
 
 function sendQuick(text) {
-  document.getElementById("promptInput").value = text;
-  sendMessage();
+  Desk.insert(text);
 }
 
 async function sendApproval(decision) {
@@ -1631,7 +1630,7 @@ async function resumeSession(id) {
   if (!sid || isTurnActive(activeTurnState)) return;
   const r = await apiFetch(`/api/sessions/${encodeURIComponent(sid)}/resume`, { method: "POST" }).then((x) => x.json()).catch(() => ({ ok: false }));
   if (r.ok) {
-    activeSessionId = r.session?.id || sid;
+    activeSessionId = Desk.activate(r.session?.id || sid);
     if (typeof r.latest_seq === "number" && r.latest_seq > lastSeq) lastSeq = r.latest_seq;
     if (Array.isArray(r.messages)) renderMessageHistory(r.messages);
     updateTurnState("idle");
@@ -1678,7 +1677,7 @@ function renderSessionList(data) {
   for (const s of (data.sessions || [])) {
     desktopSessionTitles.set(s.id, s.title || s.id);
   }
-  list.innerHTML = (data.sessions || []).map((s) => {
+  list.innerHTML = Desk.threads(data).map((s) => {
     const active = s.id === selected;
     const safeId = escJsStr(s.id);
     const hasAppr = Array.from(allPendingApprovals.values()).some((a) => a.session_id === s.id);
@@ -1697,15 +1696,17 @@ function renderSessionList(data) {
 
 async function loadSessions() {
   const data = await apiFetch("/api/sessions").then((r) => r.json());
-  if (!activeSessionId && data.active) activeSessionId = data.active;
+  if (!activeSessionId && data.active) activeSessionId = Desk.activate(data.active);
   renderSessionList(data);
   return data;
 }
 
 async function newSession() {
+  const dest = Desk.channel();
   const r = await apiFetch("/api/sessions", { method: "POST" }).then((x) => x.json());
   if (r.ok) {
-    activeSessionId = r.session_id;
+    Desk.place(r.session_id, dest);
+    activeSessionId = Desk.activate(r.session_id);
     activeTurnId = null;
     updateTurnState("idle");
     hidePersistBanner();
@@ -1719,9 +1720,10 @@ async function newSession() {
 
 async function reloadSessionSnapshot(id, renderMessages) {
   if (!id) return false;
+  const origin = activeSessionId;
   const r = await apiFetch(`/api/sessions/${encodeURIComponent(id)}`).then((x) => x.json());
-  if (!r.ok) return false;
-  activeSessionId = r.session_id;
+  if (!r.ok || origin !== activeSessionId) return false;
+  activeSessionId = Desk.activate(r.session_id);
   if (typeof r.latest_seq === "number" && r.latest_seq > lastSeq) {
     lastSeq = r.latest_seq;
   }
@@ -1757,10 +1759,12 @@ async function switchSession(id) {
 }
 
 async function deleteSession(id) {
+  if (!confirm("このスレッドと下書き・ノートを削除しますか？")) return;
   const r = await apiFetch(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }).then((x) => x.json());
   if (r.ok) {
+    Desk.forget(id);
     if (id === activeSessionId) {
-      activeSessionId = r.active || null;
+      activeSessionId = Desk.activate(r.active || null);
       if (activeSessionId) {
         await reloadSessionSnapshot(activeSessionId, true);
       } else {
@@ -1793,6 +1797,7 @@ async function loadMemories() {
       </div>
       <div class="muted">${escHtml(m.content)}</div>
     </div>`).join("") || `<div class="muted">記憶なし</div>`;
+  Desk.citations(document.getElementById("memList"), data.memories || [], "記憶");
 }
 
 async function addMemory() {
@@ -1871,6 +1876,7 @@ async function loadRag() {
         <div class="muted" style="margin-top:3px;">${escHtml((h.content || "").slice(0, 180))}</div>
       </div>`;
     }).join("") || `<div class="muted">該当する RAG チャンクがありません</div>`;
+    Desk.citations(listEl, data.hits || [], "RAG");
   } else {
     listEl.innerHTML = (data.documents || []).map((d) => {
       const ico = d.source_type === "web" ? "🌐" : d.source_type === "local_file" ? "📁" : "📝";
@@ -1973,6 +1979,7 @@ function renderTelemetry(t) {
 }
 
 async function refreshState() {
+  const requested = activeSessionId;
   let st;
   try {
     const q = activeSessionId ? `?session_id=${encodeURIComponent(activeSessionId)}` : "";
@@ -1980,10 +1987,12 @@ async function refreshState() {
   } catch {
     return;
   }
+  if (requested !== activeSessionId || (requested && requested !== st.session_id)) return;
+  Desk.hostState(st);
   const usagePct = st.budget ? ` (${Math.round((st.budget.usage_ratio || 0) * 100)}%)` : "";
   document.getElementById("wsPath").textContent =
     `Workspace: ${st.workspace} | Ctx ~${st.estimated_context_tokens} tok${usagePct} | ${st.tool_count} tools`;
-  if (!activeSessionId && st.session_id) activeSessionId = st.session_id;
+  if (!activeSessionId && st.session_id) activeSessionId = Desk.activate(st.session_id);
   if (typeof st.latest_seq === "number" && !initialLoaded) {
     lastSeq = Math.max(lastSeq, st.latest_seq);
   }
@@ -2024,7 +2033,7 @@ async function refreshState() {
 }
 
 document.getElementById("promptInput").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && Desk.submitKey(e)) {
     e.preventDefault();
     sendMessage();
   }
@@ -2048,15 +2057,13 @@ if (centerPaneEl) {
 async function bootDesktop() {
   await refreshState();
   connectWs();
-  loadSessions().catch(() => {});
+  showLeft("sessions", document.querySelectorAll(".left-pane .ptab")[1]);
   loadFiles(".").catch(() => {});
   loadMemories().catch(() => {});
   loadRag().catch(() => {});
 }
 
-bootDesktop().catch(() => {
-  // login gate shown by apiFetch on 401
-});
+// Desktop boot follows the workspace controls in the embedded script.
 setInterval(() => { if (!authRequired) refreshState().catch(() => {}); }, 4000);
 setInterval(() => { if (allPendingApprovals.size > 0) renderDesktopApprovals(); }, 1000);
 document.addEventListener("visibilitychange", () => {

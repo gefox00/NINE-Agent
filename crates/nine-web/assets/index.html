@@ -9,7 +9,7 @@
 <body>
   <div id="loginGate" class="login-gate" style="display:none;">
     <form class="login-card" onsubmit="return doLogin(event);">
-      <div class="logo big">9A</div>
+      <div class="logo big">S</div>
       <h1>NINE-Agent</h1>
       <p class="muted">スマホ・リモートから接続するには、起動時に設定した Web トークンを入力してください。</p>
       <input id="tokenInput" type="password" placeholder="Web トークン" autocomplete="current-password" />
@@ -21,9 +21,9 @@
     <!-- Header -->
     <header class="hdr">
       <div class="hdr-left">
-        <span class="logo">9A</span>
+        <span class="logo">S</span>
         <div>
-          <div class="title">Sept（セプト） <span class="muted">NINE-Agent v0.3</span></div>
+          <div class="title">Sept <span class="muted">/ NINE-Agent</span></div>
           <div class="sub" id="wsPath">Workspace: -</div>
         </div>
       </div>
@@ -36,6 +36,9 @@
         <button id="desktopApprPill" class="pill warn" type="button" style="display:none;cursor:pointer;" onclick="focusPendingApproval()" title="承認待ちの操作を確認">⚠ 承認待ち 0</button>
         <span id="wsPill" class="pill muted" title="WebSocket 接続状態">WS: 接続中</span>
         <span id="ncPill" class="pill muted">NINE-Core: 確認中...</span>
+        <details class="host-menu"><summary class="btn sm sec">ホスト設定 ▾</summary>
+          <div class="host-box"><b>全セッション共通</b>
+            <label for="execModeSel">実行モード</label>
         <select id="execModeSel" onchange="changeExecMode(this.value)" title="実行モード（動的ツール選択）">
           <option value="auto" selected>Mode: auto (動的選択)</option>
           <option value="chat">Mode: chat (ツールなし)</option>
@@ -46,11 +49,13 @@
           <option value="maintenance">Mode: maintenance</option>
           <option value="all_tools">Mode: all_tools (全ツール)</option>
         </select>
+        <label for="modeSel">承認ポリシー</label>
         <select id="modeSel" onchange="changeMode(this.value)" title="承認ポリシー">
           <option value="suggest">suggest (都度確認)</option>
           <option value="auto-edit" selected>auto-edit (編集自動)</option>
           <option value="full-auto">full-auto (自律実行)</option>
         </select>
+        <label for="profileSel">Core プロファイル</label>
         <select id="profileSel" title="NINE-Core プロファイル切替">
           <option value="BALANCED" selected>BALANCED</option>
           <option value="FAST_DECODE">FAST_DECODE</option>
@@ -63,14 +68,23 @@
           <option value="VISION">VISION</option>
         </select>
         <button class="btn sm sec" onclick="switchNineProfile()">エンジン切替</button>
-        <button class="btn sm sec" onclick="doUndo()">↩ Undo</button>
-        <button class="btn sm sec" onclick="doCompact()">🗜 圧縮</button>
+          </div>
+        </details>
         <button class="btn sm kill" type="button" onclick="openKillModal()" title="緊急停止・サーバー停止（キルスイッチ）">⏻ 停止</button>
       </div>
     </header>
 
     <!-- Left Pane: Files & Sessions -->
     <aside class="pane left-pane">
+      <nav id="roomNav" aria-label="ワークスペース">
+        <button data-open="inbox"><i>＠</i>アズ宛て <span id="inboxCount"></span></button>
+        <button data-open="tasks"><i>☷</i>タスク一覧</button>
+        <button data-open="note"><i>▤</i>作戦ノート</button>
+        <button data-open="compose"><i>✎</i>プロンプト</button>
+        <button data-open="rag"><i>▥</i>RAG 知識庫</button>
+        <button data-open="memory"><i>◈</i>記憶</button>
+        <button data-open="settings"><i>⚙</i>設定</button>
+      </nav>
       <div class="pane-tabs">
         <button class="ptab active" onclick="showLeft('files', this)">📁 ファイル</button>
         <button class="ptab" onclick="showLeft('sessions', this)">🕘 セッション</button>
@@ -85,7 +99,10 @@
         <pre id="filePreview" class="code-box" style="display:none;"></pre>
       </div>
       <div id="left-sessions" class="pane-body">
-        <div class="row-sm"><span class="muted">セッション</span><span><button class="btn xs sec" onclick="newSession()">＋ 新規</button> <button class="btn xs sec" onclick="loadSessions()">更新</button></span></div>
+        <div class="row-sm"><b class="desk-label">チャンネル</b><button class="btn xs sec" id="moveThread">移動</button></div>
+        <nav id="roomList" aria-label="チャンネル"></nav>
+        <input type="search" id="threadSearch" placeholder="スレッドを検索" aria-label="スレッドを検索" />
+        <div class="row-sm"><span class="desk-label">スレッド</span><span><button class="btn xs sec" onclick="newSession()">＋ 新規</button> <button class="btn xs sec" onclick="loadSessions()">更新</button></span></div>
         <div id="sessionList" class="list"></div>
       </div>
       <div id="left-tools" class="pane-body">
@@ -97,7 +114,7 @@
     <!-- Center Pane: Streaming Chat & Tool Cards -->
     <main class="center-pane">
       <div class="session-bar">
-        <span class="muted">現在のセッション</span>
+        <span class="muted"><span id="roomTag"># セッション</span></span>
         <b id="activeSessionTitle">-</b>
         <span id="activeSessionId" class="mono muted">-</span>
         <span id="turnStateBadge" class="pill muted">idle</span>
@@ -129,7 +146,15 @@
         </div>
       </div>
       <div id="chatLog" class="chat-log">
-        <div class="sys-msg">NINE-Agent v0.2.0 起動完了。コード編集・コマンド実行・Windows PC操作・CDP ブラウザ操作・永続記憶検索を自然言語で指示してください。（<code>/help</code> でコマンド一覧）</div>
+        <div class="desk-welcome">
+          <span class="logo">S</span>
+          <h2>セプトと新しいスレッドを始めよう</h2>
+          <p>直接依頼するか、作戦ノートで整理した部分だけを原稿に挿入できます。</p>
+          <div class="desk-row">
+            <button type="button" class="btn sec" onclick="document.getElementById('notesBtn').click()">作戦ノートを開く</button>
+            <button type="button" class="btn sec" onclick="document.getElementById('templatesBtn').click()">テンプレートを使う</button>
+          </div>
+        </div>
       </div>
       <div class="quick-bar">
         <button class="btn xs sec" onclick="sendQuick('このワークスペースの構成を list_dir と git_status で調べて日本語で要約して')">🔍 プロジェクト把握</button>
@@ -138,11 +163,35 @@
         <button class="btn xs sec" onclick="sendQuick('rag_manage の stats で現在の RAG 蓄積状況を確認して')">📚 RAG確認</button>
         <button class="btn xs sec" onclick="sendQuick('nine_core_status で現在のGPU・推論エンジン状態を確認して')">⚡ GPU状態</button>
       </div>
+      <div id="deskBar">
+        <div class="desk-row">
+          <button id="editorBtn" class="btn sm sec" aria-pressed="false">✎ 原稿</button>
+          <button id="notesBtn" class="btn sm sec">作戦ノート</button>
+          <button id="mdBtn" class="btn sm sec">MD 別窓 ↗</button>
+          <button id="quoteBtn" class="btn sm sec">引用を追加</button>
+          <button id="reviewBtn" class="btn sm sec">送信前に確認</button>
+          <span class="muted" id="draftStats">無記名はアズ</span>
+        </div>
+        <div class="desk-row" id="deskOptions">
+          <select id="draftEffort" aria-label="思考深度"></select>
+          <select id="draftPolicy" aria-label="承認レベル"></select>
+          <button class="btn sm sec" id="toolPicker">ツール選択</button>
+          <button class="btn sm sec" id="draftOptions">詳細</button>
+          <button class="btn sm sec" id="templatesBtn">テンプレート</button>
+        </div>
+        <div id="byline" aria-live="polite" hidden></div>
+        <div id="duringTurn" class="desk-row" hidden>
+          <span class="muted">実行中</span>
+          <button id="steerBtn" class="btn sm sec">途中指示</button>
+          <button id="queueBtn" class="btn sm sec">次の依頼に予約</button>
+        </div>
+        <div id="deskStatus" role="status" hidden></div>
+      </div>
       <div id="attachBar" class="attach-bar" style="display:none;"></div>
       <div class="composer">
         <input id="attachInput" type="file" multiple style="display:none;" onchange="handleAttachFiles(this.files); this.value='';" />
         <button class="btn sm sec" type="button" onclick="document.getElementById('attachInput').click()" title="ファイルを添付（コード/文書/PDF/Office/画像/3D）">📎</button>
-        <textarea id="promptInput" placeholder="指示を入力（Enter で送信、Shift+Enter で改行、D&D / 画像貼付可、/help でコマンド）..." rows="2"></textarea>
+        <textarea id="promptInput" placeholder="セプトに依頼する　Enter で送信 ・ Shift+Enter で改行" rows="2"></textarea>
         <button id="cancelBtn" class="btn bad" type="button" onclick="cancelTurn()" style="display:none;">⏹ 中断</button>
         <button id="sendBtn" class="btn" type="button" onclick="sendMessage()">送信</button>
       </div>
@@ -401,6 +450,7 @@
       <div id="imgModalCap" class="img-modal-cap"></div>
     </div>
   </div>
+  <dialog id="deskDialog" aria-labelledby="deskHeading"></dialog>
   <script src="/markdown.js"></script>
   <script src="/app.js"></script>
 </body>

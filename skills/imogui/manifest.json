@@ -1,0 +1,42 @@
+{
+  "id": "imogui",
+  "name": "imogui (原文統合・知識の地図)",
+  "version": "0.1.0",
+  "description": "imozuru が集めた原文（sources/）や手元の一次資料を食べて血肉にし、検証済みの論・判断材料・知識の地図へ統合する相棒スキル。実体は .nine-agent/backends/imozuru (MaryCache/imozuru, MIT) へ委譲する薄いラッパー。",
+  "tags": [
+    "research",
+    "imogui",
+    "synthesis",
+    "knowledge-map",
+    "洞察"
+  ],
+  "triggers": [
+    "/imogui",
+    "集めた原文から洞察を出して",
+    "点を線にして判断材料にまとめて",
+    "前提が崩れる条件まで検証して",
+    "複数トピックを横断して共通原理をまとめて",
+    "synthesize insights from collected sources"
+  ],
+  "required_tools": [],
+  "required_permissions": [],
+  "dependencies": [],
+  "supported_platforms": [
+    "windows"
+  ],
+  "input_schema": {
+    "type": "object"
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "validation": "manifest + policy check + sandbox test",
+  "confidence": 0.6666667,
+  "success_count": 1,
+  "failure_count": 0,
+  "last_verified": "2026-12-31T09:50:52.444579400+00:00",
+  "source": "MaryCache/imozuru (MIT) — thin wrapper over .nine-agent/backends/imozuru",
+  "lifecycle": "validated",
+  "revision_number": 1,
+  "updated_at": "2026-12-31T09:50:52.447651300+00:00"
+}

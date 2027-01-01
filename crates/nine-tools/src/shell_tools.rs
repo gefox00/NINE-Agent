@@ -10,8 +10,34 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-
 pub struct RunCommandTool;
+
+/// Wrap a user command with a UTF-8 output prologue for this PowerShell
+/// invocation only.
+///
+/// Windows PowerShell 5.1 on a Japanese system writes formatted output
+/// (cmdlet output, error messages) in the console code page (CP932),
+/// while the captured bytes below are decoded as UTF-8, which garbles
+/// Japanese text. Setting the console/output encoding to UTF-8 (no BOM)
+/// inside the spawned PowerShell aligns its output with the decoder
+/// without touching the system code page, cmd, or direct process spawns.
+///
+/// The assignment is best-effort: when stdout is a pipe there may be no
+/// console to reconfigure, and failing to set it must not fail the
+/// user's command. Commands that must come first in a script (`using`,
+/// `param`) are passed through unwrapped rather than broken.
+fn powershell_command_with_utf8_output(command: &str) -> String {
+    let head = command.trim_start().to_ascii_lowercase();
+    if head.starts_with("using ") || head.starts_with("param(") || head.starts_with("param (") {
+        return command.to_string();
+    }
+    format!(
+        "try {{ $__nineUtf8 = [System.Text.UTF8Encoding]::new($false); \
+         [Console]::OutputEncoding = $__nineUtf8; \
+         $OutputEncoding = $__nineUtf8; \
+         Remove-Variable __nineUtf8 -ErrorAction SilentlyContinue }} catch {{ }}\n{command}"
+    )
+}
 
 #[async_trait]
 impl AgentTool for RunCommandTool {
@@ -71,9 +97,7 @@ impl AgentTool for RunCommandTool {
         // is enforced by the approval layer (check_approval), which can
         // still ask a human; blocking it here would also block commands
         // a human just approved.
-        if let ShellPolicyDecision::Deny(reason) =
-            classify_shell_command(cmd_str, &ctx.workspace)
-        {
+        if let ShellPolicyDecision::Deny(reason) = classify_shell_command(cmd_str, &ctx.workspace) {
             return Ok(ToolOutput::err(format!(
                 "Blocked by shell policy: {reason}."
             )));
@@ -84,8 +108,12 @@ impl AgentTool for RunCommandTool {
             .unwrap_or(60)
             .clamp(1, 300);
 
+        // Policy classification above and the approval prompt use the
+        // original command; only the spawned PowerShell gets the UTF-8
+        // output prologue (see powershell_command_with_utf8_output).
+        let wrapped = powershell_command_with_utf8_output(cmd_str);
         let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", cmd_str])
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped])
             .current_dir(&cwd)
             .kill_on_drop(true)
             .stdout(std::process::Stdio::piped())
@@ -542,8 +570,7 @@ fn classify_statement(tokens: &[Token], workspace: &std::path::Path) -> ShellPol
 
     // Assignment `$x = ...` is not itself execution; a later `& $x` is
     // caught below as a variable command position.
-    if head.text.starts_with('$')
-        && (head.text.contains('=') || args.iter().any(|t| t.text == "="))
+    if head.text.starts_with('$') && (head.text.contains('=') || args.iter().any(|t| t.text == "="))
     {
         return Allow;
     }
@@ -553,10 +580,7 @@ fn classify_statement(tokens: &[Token], workspace: &std::path::Path) -> ShellPol
         || head.text.contains('+')
         || head.text.contains("$(")
     {
-        return NeedsApproval(format!(
-            "indirect command invocation '{}'",
-            head.text
-        ));
+        return NeedsApproval(format!("indirect command invocation '{}'", head.text));
     }
     let _ = invoked_via_call_operator;
 
@@ -585,9 +609,9 @@ fn classify_statement(tokens: &[Token], workspace: &std::path::Path) -> ShellPol
         }
         "reg" => {
             let is_delete = arg_texts.iter().any(|a| a == "delete");
-            let hive = arg_texts.iter().find(|a| {
-                a.starts_with("hklm") || a.starts_with("hkey_local_machine")
-            });
+            let hive = arg_texts
+                .iter()
+                .find(|a| a.starts_with("hklm") || a.starts_with("hkey_local_machine"));
             if is_delete && hive.is_some() {
                 return Deny("registry delete under HKLM".to_string());
             }
@@ -612,10 +636,7 @@ fn classify_statement(tokens: &[Token], workspace: &std::path::Path) -> ShellPol
         }
         _ => {}
     }
-    if head
-        .text
-        .to_ascii_lowercase()
-        .ends_with(".ps1")
+    if head.text.to_ascii_lowercase().ends_with(".ps1")
         || head.text.to_ascii_lowercase().ends_with(".bat")
         || head.text.to_ascii_lowercase().ends_with(".cmd")
     {
@@ -631,11 +652,17 @@ fn classify_statement(tokens: &[Token], workspace: &std::path::Path) -> ShellPol
     if cmd == "remove-item" {
         let recurse = args.iter().any(|t| {
             param_matches(&t.text, &["recurse"])
-                || matches!(t.text.to_ascii_lowercase().as_str(), "/s" | "-rf" | "-fr" | "-r")
+                || matches!(
+                    t.text.to_ascii_lowercase().as_str(),
+                    "/s" | "-rf" | "-fr" | "-r"
+                )
         });
         let force = args.iter().any(|t| {
             param_matches(&t.text, &["force"])
-                || matches!(t.text.to_ascii_lowercase().as_str(), "/f" | "/q" | "-rf" | "-fr" | "-f")
+                || matches!(
+                    t.text.to_ascii_lowercase().as_str(),
+                    "/f" | "/q" | "-rf" | "-fr" | "-f"
+                )
         });
         if recurse {
             let mut decision = Allow;
@@ -651,10 +678,9 @@ fn classify_statement(tokens: &[Token], workspace: &std::path::Path) -> ShellPol
                 }
                 let class = classify_path(&t.text, workspace);
                 decision = decision.worst(match class {
-                    PathClass::Critical | PathClass::WorkspaceRoot => Deny(format!(
-                        "recursive delete of critical path '{}'",
-                        t.text
-                    )),
+                    PathClass::Critical | PathClass::WorkspaceRoot => {
+                        Deny(format!("recursive delete of critical path '{}'", t.text))
+                    }
                     PathClass::Outside | PathClass::Unresolved => {
                         if force {
                             NeedsApproval(format!(
@@ -708,10 +734,7 @@ fn classify_statement(tokens: &[Token], workspace: &std::path::Path) -> ShellPol
 
 /// Classify a PowerShell command string against the M2 shell policy.
 /// `workspace` is used only for lexical inside/outside path judgement.
-pub fn classify_shell_command(
-    command: &str,
-    workspace: &std::path::Path,
-) -> ShellPolicyDecision {
+pub fn classify_shell_command(command: &str, workspace: &std::path::Path) -> ShellPolicyDecision {
     let mut decision = ShellPolicyDecision::Allow;
     for statement in tokenize_statements(command) {
         decision = decision.worst(classify_statement(&statement, workspace));
@@ -732,7 +755,10 @@ mod policy_tests {
     }
     fn deny(cmd: &str) {
         assert!(
-            matches!(classify_shell_command(cmd, ws()), ShellPolicyDecision::Deny(_)),
+            matches!(
+                classify_shell_command(cmd, ws()),
+                ShellPolicyDecision::Deny(_)
+            ),
             "expected Deny: {cmd}"
         );
     }
@@ -801,5 +827,29 @@ mod policy_tests {
         allow("Remove-Item -Recurse -Force .\\node_modules");
         allow("Get-ChildItem -Recurse -Force src");
         allow("dotnet build; cargo test | Select-Object -First 5");
+    }
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::powershell_command_with_utf8_output;
+
+    #[test]
+    fn wraps_ordinary_commands_with_utf8_prologue() {
+        let wrapped = powershell_command_with_utf8_output("Get-ChildItem");
+        assert!(wrapped.contains("[Console]::OutputEncoding"));
+        assert!(wrapped.contains("UTF8Encoding]::new($false)"));
+        assert!(wrapped.ends_with("\nGet-ChildItem"));
+    }
+
+    #[test]
+    fn leaves_script_headers_unwrapped() {
+        for cmd in [
+            "using namespace System.IO\n[Path]::GetFileName('a.txt')",
+            "param([string]$Name)\nWrite-Output $Name",
+            "  param ([int]$Count)\nWrite-Output $Count",
+        ] {
+            assert_eq!(powershell_command_with_utf8_output(cmd), cmd);
+        }
     }
 }

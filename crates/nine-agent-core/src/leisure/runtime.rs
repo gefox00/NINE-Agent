@@ -192,11 +192,9 @@ impl AgentRuntime {
             .context("leisure disabled by host")?;
         let path = file.path().to_owned();
         let state = state.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            StateFile::save_to(&path, &state)
-        })
-        .await
-        .context("leisure checkpoint task failed")?;
+        let result = tokio::task::spawn_blocking(move || StateFile::save_to(&path, &state))
+            .await
+            .context("leisure checkpoint task failed")?;
         host.unsaved.store(result.is_err(), Ordering::Release);
         if let Err(err) = &result {
             self.emit(AgentEvent::PersistenceFailed {

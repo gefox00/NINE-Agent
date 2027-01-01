@@ -489,8 +489,7 @@ pub async fn spawn_suspended_tokio(
     let raw = child
         .raw_handle()
         .map(|h| h as windows_sys::Win32::Foundation::HANDLE);
-    let (guard, failure) =
-        JobGuard::assign_suspended_with_handle(child.id().unwrap_or(0), raw);
+    let (guard, failure) = JobGuard::assign_suspended_with_handle(child.id().unwrap_or(0), raw);
     if let Some(f) = failure {
         tracing::warn!(
             ?f,

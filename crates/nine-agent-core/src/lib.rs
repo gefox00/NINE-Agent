@@ -864,13 +864,18 @@ impl AgentRuntime {
             .filter(|r| r.expires_at > now)
             .cloned()
             .collect();
-        items.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        items.sort_by_key(|a| a.created_at);
         items
     }
 
     /// Recent approval-mode change audit records, oldest first.
     pub async fn mode_change_audit(&self) -> Vec<ModeChangeAudit> {
-        self.mode_change_audit.lock().await.iter().cloned().collect()
+        self.mode_change_audit
+            .lock()
+            .await
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub async fn execution_mode(&self) -> ExecutionMode {
@@ -3768,8 +3773,14 @@ mod tests {
             ModeChangeOutcome::ConfirmationRequired(req) => req,
             other => panic!("expected confirmation required, got {other:?}"),
         };
-        assert!(rt.reject_approval_mode_change(&req.request_id, "test").await);
-        assert!(!rt.reject_approval_mode_change(&req.request_id, "test").await);
+        assert!(
+            rt.reject_approval_mode_change(&req.request_id, "test")
+                .await
+        );
+        assert!(
+            !rt.reject_approval_mode_change(&req.request_id, "test")
+                .await
+        );
         assert_eq!(rt.approval_mode().await, ApprovalMode::Suggest);
         // Expired path (force expiry in the pending map).
         let req = match rt
@@ -3785,7 +3796,8 @@ mod tests {
                 Utc::now() - ChronoDuration::seconds(1);
         }
         assert!(matches!(
-            rt.confirm_approval_mode_change(&req.request_id, "test").await,
+            rt.confirm_approval_mode_change(&req.request_id, "test")
+                .await,
             ModeChangeOutcome::Rejected { .. }
         ));
         assert_eq!(rt.approval_mode().await, ApprovalMode::Suggest);

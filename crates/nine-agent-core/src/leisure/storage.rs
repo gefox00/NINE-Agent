@@ -57,6 +57,7 @@ impl StateFile {
         &self.path
     }
 
+    #[cfg(test)]
     pub(super) fn save(&self, state: &LeisureState) -> Result<()> {
         Self::save_to(&self.path, state)
     }
@@ -71,9 +72,7 @@ impl StateFile {
             bytes.len() <= MAX_BYTES,
             "leisure state exceeds {MAX_BYTES} bytes"
         );
-        let parent = path
-            .parent()
-            .context("missing leisure state directory")?;
+        let parent = path.parent().context("missing leisure state directory")?;
         let tmp = parent.join(format!(".leisure-{}.tmp", Uuid::new_v4()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);

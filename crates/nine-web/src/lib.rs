@@ -1014,10 +1014,7 @@ async fn handle_ws(
                     // token a relaxation only registers a pending
                     // request (surfaced via Info event + /api/state);
                     // it is never applied silently over WS.
-                    let source = format!(
-                        "ws:{}",
-                        client_id.as_deref().unwrap_or("ws-client")
-                    );
+                    let source = format!("ws:{}", client_id.as_deref().unwrap_or("ws-client"));
                     if let Some(token) = confirm_token.filter(|t| !t.trim().is_empty()) {
                         rt.confirm_approval_mode_change(&token, &source).await;
                     } else if let Some(m) = ApprovalMode::parse(&mode) {
@@ -1344,10 +1341,7 @@ async fn api_set_mode(
     Json(req): Json<ModeReq>,
 ) -> impl IntoResponse {
     let rt = state.runtime;
-    let source = format!(
-        "http:{}",
-        req.client_id.as_deref().unwrap_or("http-client")
-    );
+    let source = format!("http:{}", req.client_id.as_deref().unwrap_or("http-client"));
     if let Some(token) = req.confirm_token.filter(|t| !t.trim().is_empty()) {
         return match rt.confirm_approval_mode_change(&token, &source).await {
             ModeChangeOutcome::Applied { from, to } => (
@@ -1427,10 +1421,7 @@ async fn api_reject_mode_change(
     Json(req): Json<ModeRejectReq>,
 ) -> impl IntoResponse {
     let rt = state.runtime;
-    let source = format!(
-        "http:{}",
-        req.client_id.as_deref().unwrap_or("http-client")
-    );
+    let source = format!("http:{}", req.client_id.as_deref().unwrap_or("http-client"));
     let rejected = rt
         .reject_approval_mode_change(&req.request_id, &source)
         .await;

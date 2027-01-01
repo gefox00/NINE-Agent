@@ -212,6 +212,51 @@ struct PendingApprovalEntry {
     tx: oneshot::Sender<ApprovalDecision>,
 }
 
+/// M1 approval-gate: a pending request to relax the approval mode.
+/// Single-use: confirming or rejecting removes it. Expires after
+/// `approval_ttl_secs`. The `request_id` doubles as the confirmation
+/// token returned to the requester (two-step intentionality gate,
+/// not an authentication factor: the caller is already authenticated).
+#[derive(Debug, Clone)]
+pub struct ModeChangeRequest {
+    pub request_id: String,
+    pub from: ApprovalMode,
+    pub to: ApprovalMode,
+    pub source: String,
+    pub session_id: String,
+    pub created_at: chrono::DateTime<Utc>,
+    pub expires_at: chrono::DateTime<Utc>,
+}
+
+/// One audit record for an approval-mode change attempt.
+/// Kept in memory (bounded) and mirrored to `tracing` so the history
+/// survives in logs; durable trajectory storage arrives with M12.
+#[derive(Debug, Clone)]
+pub struct ModeChangeAudit {
+    pub request_id: Option<String>,
+    pub from: ApprovalMode,
+    pub to: ApprovalMode,
+    pub source: String,
+    pub session_id: String,
+    /// "applied" | "confirmation_required" | "rejected" | "expired" | "stale"
+    pub outcome: String,
+    pub at: chrono::DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ModeChangeOutcome {
+    Applied {
+        from: ApprovalMode,
+        to: ApprovalMode,
+    },
+    ConfirmationRequired(ModeChangeRequest),
+    Rejected {
+        from: ApprovalMode,
+        to: ApprovalMode,
+        reason: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionState {
     pub id: String,
@@ -309,6 +354,8 @@ pub struct AgentRuntime {
     execution_mode: RwLock<ExecutionMode>,
     always_approved: RwLock<HashSet<String>>,
     pending_approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
+    pending_mode_changes: Mutex<HashMap<String, ModeChangeRequest>>,
+    mode_change_audit: Mutex<VecDeque<ModeChangeAudit>>,
     interactive_approvals: AtomicBool,
     turn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     // At most one pending message per running session. Never inherited by a later turn.
@@ -403,6 +450,8 @@ impl AgentRuntime {
             execution_mode: RwLock::new(exec_mode),
             always_approved: RwLock::new(HashSet::new()),
             pending_approvals: Mutex::new(HashMap::new()),
+            pending_mode_changes: Mutex::new(HashMap::new()),
+            mode_change_audit: Mutex::new(VecDeque::new()),
             interactive_approvals: AtomicBool::new(false),
             turn_locks: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(HashMap::new()),
@@ -585,13 +634,242 @@ impl AgentRuntime {
         *self.approval_mode.read().await
     }
 
+    /// Legacy direct setter kept for source compatibility.
+    ///
+    /// M1: this no longer bypasses the gate. Tightenings (and no-ops)
+    /// apply immediately; relaxations only register a pending
+    /// confirmation request and are NOT applied until confirmed via
+    /// `confirm_approval_mode_change`. New callers should use
+    /// `request_approval_mode_change` and surface the outcome.
     pub async fn set_approval_mode(&self, mode: ApprovalMode) {
-        *self.approval_mode.write().await = mode;
-        let sid = self.session_id().await;
+        let _ = self
+            .request_approval_mode_change(mode, "legacy:set_approval_mode", None)
+            .await;
+    }
+
+    async fn record_mode_audit(&self, entry: ModeChangeAudit) {
+        info!(
+            from = entry.from.as_str(),
+            to = entry.to.as_str(),
+            source = %entry.source,
+            session_id = %entry.session_id,
+            outcome = %entry.outcome,
+            request_id = entry.request_id.as_deref().unwrap_or("-"),
+            "approval mode change"
+        );
+        let mut guard = self.mode_change_audit.lock().await;
+        if guard.len() >= 256 {
+            guard.pop_front();
+        }
+        guard.push_back(entry);
+    }
+
+    async fn apply_approval_mode(
+        &self,
+        from: ApprovalMode,
+        to: ApprovalMode,
+        source: &str,
+        sid: &str,
+        request_id: Option<String>,
+    ) {
+        *self.approval_mode.write().await = to;
+        self.record_mode_audit(ModeChangeAudit {
+            request_id,
+            from,
+            to,
+            source: source.to_string(),
+            session_id: sid.to_string(),
+            outcome: "applied".into(),
+            at: Utc::now(),
+        })
+        .await;
+        self.emit(AgentEvent::Info {
+            session_id: sid.to_string(),
+            message: format!(
+                "Approval mode switched from `{}` to `{}` (source: {source})",
+                from.as_str(),
+                to.as_str()
+            ),
+        });
+    }
+
+    /// M1 two-step gate, step 1: request an approval-mode change.
+    ///
+    /// Tightening or no-op changes apply immediately. Relaxations
+    /// (fewer human confirmations, e.g. auto-edit -> full-auto) are
+    /// only registered as a pending request; the current mode is left
+    /// untouched until `confirm_approval_mode_change` is called with
+    /// the returned `request_id` before it expires.
+    pub async fn request_approval_mode_change(
+        &self,
+        mode: ApprovalMode,
+        source: &str,
+        session_id: Option<&str>,
+    ) -> ModeChangeOutcome {
+        let sid = match session_id {
+            Some(s) if !s.trim().is_empty() => s.to_string(),
+            _ => self.session_id().await,
+        };
+        let from = self.approval_mode().await;
+        if !from.is_relaxation_to(mode) {
+            // Tightening supersedes any pending relaxation request.
+            self.pending_mode_changes.lock().await.clear();
+            self.apply_approval_mode(from, mode, source, &sid, None)
+                .await;
+            return ModeChangeOutcome::Applied { from, to: mode };
+        }
+        let now = Utc::now();
+        let ttl = self.config.approval_ttl_secs.max(60) as i64;
+        let req = ModeChangeRequest {
+            request_id: format!("modechg_{}", uuid::Uuid::new_v4().simple()),
+            from,
+            to: mode,
+            source: source.to_string(),
+            session_id: sid.clone(),
+            created_at: now,
+            expires_at: now + ChronoDuration::seconds(ttl),
+        };
+        self.pending_mode_changes
+            .lock()
+            .await
+            .insert(req.request_id.clone(), req.clone());
+        self.record_mode_audit(ModeChangeAudit {
+            request_id: Some(req.request_id.clone()),
+            from,
+            to: mode,
+            source: source.to_string(),
+            session_id: sid.clone(),
+            outcome: "confirmation_required".into(),
+            at: now,
+        })
+        .await;
         self.emit(AgentEvent::Info {
             session_id: sid,
-            message: format!("Approval mode switched to `{}`", mode.as_str()),
+            message: format!(
+                "Approval mode relaxation `{}` -> `{}` requires confirmation (request {}, expires {}). Mode unchanged.",
+                from.as_str(),
+                mode.as_str(),
+                req.request_id,
+                req.expires_at.to_rfc3339()
+            ),
         });
+        ModeChangeOutcome::ConfirmationRequired(req)
+    }
+
+    /// M1 two-step gate, step 2: confirm a pending relaxation.
+    /// Single-use; expired or stale (mode moved since the request)
+    /// requests are rejected and audited, never applied.
+    pub async fn confirm_approval_mode_change(
+        &self,
+        request_id: &str,
+        source: &str,
+    ) -> ModeChangeOutcome {
+        let current = self.approval_mode().await;
+        let Some(req) = self.pending_mode_changes.lock().await.remove(request_id) else {
+            return ModeChangeOutcome::Rejected {
+                from: current,
+                to: current,
+                reason: "unknown or already-resolved mode change request".into(),
+            };
+        };
+        if req.expires_at <= Utc::now() {
+            self.record_mode_audit(ModeChangeAudit {
+                request_id: Some(req.request_id.clone()),
+                from: req.from,
+                to: req.to,
+                source: source.to_string(),
+                session_id: req.session_id.clone(),
+                outcome: "expired".into(),
+                at: Utc::now(),
+            })
+            .await;
+            return ModeChangeOutcome::Rejected {
+                from: current,
+                to: req.to,
+                reason: "mode change request expired".into(),
+            };
+        }
+        if current != req.from {
+            self.record_mode_audit(ModeChangeAudit {
+                request_id: Some(req.request_id.clone()),
+                from: req.from,
+                to: req.to,
+                source: source.to_string(),
+                session_id: req.session_id.clone(),
+                outcome: "stale".into(),
+                at: Utc::now(),
+            })
+            .await;
+            return ModeChangeOutcome::Rejected {
+                from: current,
+                to: req.to,
+                reason: format!(
+                    "approval mode changed since request (now `{}`)",
+                    current.as_str()
+                ),
+            };
+        }
+        let combined = format!("{source} (requested by {})", req.source);
+        self.apply_approval_mode(
+            req.from,
+            req.to,
+            &combined,
+            &req.session_id,
+            Some(req.request_id),
+        )
+        .await;
+        ModeChangeOutcome::Applied {
+            from: req.from,
+            to: req.to,
+        }
+    }
+
+    /// Reject a pending relaxation request. Returns false when the
+    /// request is unknown or already resolved.
+    pub async fn reject_approval_mode_change(&self, request_id: &str, source: &str) -> bool {
+        let Some(req) = self.pending_mode_changes.lock().await.remove(request_id) else {
+            return false;
+        };
+        self.record_mode_audit(ModeChangeAudit {
+            request_id: Some(req.request_id.clone()),
+            from: req.from,
+            to: req.to,
+            source: source.to_string(),
+            session_id: req.session_id.clone(),
+            outcome: "rejected".into(),
+            at: Utc::now(),
+        })
+        .await;
+        self.emit(AgentEvent::Info {
+            session_id: req.session_id,
+            message: format!(
+                "Approval mode relaxation `{}` -> `{}` rejected (source: {source}). Mode unchanged.",
+                req.from.as_str(),
+                req.to.as_str()
+            ),
+        });
+        true
+    }
+
+    /// Unexpired pending relaxation requests, oldest first.
+    /// M17 (role UI) and M10 (approval queue) render from this.
+    pub async fn pending_mode_changes(&self) -> Vec<ModeChangeRequest> {
+        let now = Utc::now();
+        let mut items: Vec<ModeChangeRequest> = self
+            .pending_mode_changes
+            .lock()
+            .await
+            .values()
+            .filter(|r| r.expires_at > now)
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        items
+    }
+
+    /// Recent approval-mode change audit records, oldest first.
+    pub async fn mode_change_audit(&self) -> Vec<ModeChangeAudit> {
+        self.mode_change_audit.lock().await.iter().cloned().collect()
     }
 
     pub async fn execution_mode(&self) -> ExecutionMode {
@@ -1856,7 +2134,7 @@ impl AgentRuntime {
         let reply = match cmd.as_str() {
             "/help" => {
                 "Slash Commands:\n\
-                 /mode <suggest|auto-edit|full-auto>               承認モード切替\n\
+                 /mode <suggest|auto-edit|full-auto>               承認モード切替（緩和は /mode confirm <id> の2段階確認）\n\
                  /execmode <auto|chat|coding|research|desktop|maker|maintenance|all_tools>  動的ツールモード切替\n\
                  /hive [status|mode <single|assisted|team|research|review>|cancel <team_id>|recommend <goal>]  HIVE協調エージェント状態・制御\n\
                  /profile <BALANCED|FAST_DECODE|FAST_PREFILL|CODING|AGENTIC|LONG_CONTEXT|LOW_POWER|LOW_VRAM|VISION>  NINE-Core 切替\n\
@@ -1874,11 +2152,54 @@ impl AgentRuntime {
             "/mode" => {
                 if arg.is_empty() {
                     format!("Current approval mode: `{}`", self.approval_mode().await.as_str())
+                } else if let Some(id) = arg.strip_prefix("confirm ") {
+                    match self
+                        .confirm_approval_mode_change(id.trim(), "slash:/mode confirm")
+                        .await
+                    {
+                        ModeChangeOutcome::Applied { to, .. } => {
+                            format!("Approval mode set to `{}`.", to.as_str())
+                        }
+                        ModeChangeOutcome::Rejected { reason, .. } => {
+                            format!("Mode change not applied: {reason}")
+                        }
+                        ModeChangeOutcome::ConfirmationRequired(_) => {
+                            "Mode change still requires confirmation.".to_string()
+                        }
+                    }
+                } else if let Some(id) = arg.strip_prefix("reject ") {
+                    if self
+                        .reject_approval_mode_change(id.trim(), "slash:/mode reject")
+                        .await
+                    {
+                        "Pending mode change rejected. Mode unchanged.".to_string()
+                    } else {
+                        "No such pending mode change request.".to_string()
+                    }
                 } else if let Some(m) = ApprovalMode::parse(arg) {
-                    self.set_approval_mode(m).await;
-                    format!("Approval mode set to `{}`.", m.as_str())
+                    match self
+                        .request_approval_mode_change(m, "slash:/mode", Some(sid))
+                        .await
+                    {
+                        ModeChangeOutcome::Applied { to, .. } => {
+                            format!("Approval mode set to `{}`.", to.as_str())
+                        }
+                        ModeChangeOutcome::ConfirmationRequired(req) => format!(
+                            "Relaxing approval mode `{}` -> `{}` requires confirmation. \
+                             Run `/mode confirm {}` before {} to apply, or `/mode reject {}` to cancel. Mode unchanged.",
+                            req.from.as_str(),
+                            req.to.as_str(),
+                            req.request_id,
+                            req.expires_at.to_rfc3339(),
+                            req.request_id
+                        ),
+                        ModeChangeOutcome::Rejected { reason, .. } => {
+                            format!("Mode change not applied: {reason}")
+                        }
+                    }
                 } else {
-                    "Unknown mode. Use: suggest | auto-edit | full-auto".to_string()
+                    "Unknown mode. Use: suggest | auto-edit | full-auto | confirm <id> | reject <id>"
+                        .to_string()
                 }
             }
             "/execmode" => {
@@ -2242,11 +2563,8 @@ impl AgentRuntime {
                 "Slash commands are unavailable with turn restrictions or quotations."
             ));
         }
-        eprintln!("TRACE run_turn_request: enter_foreground done");
         let _foreground = self.enter_foreground().await?;
-        eprintln!("TRACE run_turn_request: foreground acquired");
         self.ensure_session_loaded(&sid).await?;
-        eprintln!("TRACE run_turn_request: session loaded");
 
         let turn_id = req.turn_id.unwrap_or_else(new_turn_id);
         let input_id = req
@@ -2270,22 +2588,18 @@ impl AgentRuntime {
         }
 
         // Per-session serialization ONLY (different sessions run concurrently!)
-        eprintln!("TRACE run_turn_request: acquiring turn lock");
         let lock = self.turn_lock_for(&sid).await;
         let _turn_guard = lock.lock().await;
-        eprintln!("TRACE run_turn_request: turn lock acquired");
 
         if self.is_deleted(&sid).await {
             return Err(anyhow!("Session '{sid}' was deleted before turn started"));
         }
 
         // Slash command handling executes inside the session's lock without global coupling
-        eprintln!("TRACE run_turn_request: slash check");
         if let Some(slash_reply) = self
             .try_handle_slash_command_for(&sid, &req.user_input)
             .await?
         {
-            eprintln!("TRACE run_turn_request: slash handled");
             self.set_turn_state(&sid, &turn_id, TurnState::Completed, false, None)
                 .await;
             return Ok(TurnOutcome {
@@ -2405,12 +2719,16 @@ impl AgentRuntime {
             Some(m) => m,
             None => self.execution_mode().await,
         };
-        let max_steps = req.max_steps.unwrap_or(self.config.max_steps).max(1);
+        // Hard cap (M6): a caller-supplied huge max_steps must not turn one
+        // turn into an unbounded tool-call loop (history clone per step).
+        const MAX_TURN_STEPS: usize = 480;
+        let max_steps = req
+            .max_steps
+            .unwrap_or(self.config.max_steps)
+            .clamp(1, MAX_TURN_STEPS);
         let no_tools =
             references_only || (req.composer.is_some() && exec_mode == ExecutionMode::Chat);
-        eprintln!("TRACE run_turn_request: caps");
         let caps = self.backend.capabilities().await;
-        eprintln!("TRACE run_turn_request: caps done");
         let ctx_mgr = ContextManager::new(self.config.context_budget.clone())
             .with_context_limit(caps.max_context_tokens);
 
@@ -2436,7 +2754,6 @@ impl AgentRuntime {
         let mut step_continuations = 0usize;
         'step_loop: loop {
             for step in 0..max_steps {
-                eprintln!("TRACE run_turn_request: step {step}");
                 if cancel.is_cancelled() || self.is_deleted(&sid).await {
                     final_state = TurnState::Cancelled;
                     break 'step_loop;
@@ -3096,6 +3413,11 @@ impl AgentRuntime {
             ));
                 continue 'step_loop;
             }
+            // Any other exit from the inner loop (normal completion,
+            // incomplete/failed/cancelled break) ends the turn. Without
+            // this break the outer loop re-enters at step 0 forever,
+            // re-calling the backend and appending messages each round.
+            break 'step_loop;
         } // end 'step_loop
 
         if final_state == TurnState::Completed && !completed_normally {
@@ -3357,6 +3679,98 @@ mod tests {
         assert_eq!(rt.approval_mode().await, ApprovalMode::Suggest);
         assert!(!dir.join("blocked.txt").exists());
         assert_eq!(mock.recorded_calls().len(), 2);
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn m1_relaxation_requires_confirmation() {
+        let mock = MockInferenceBackend::echo_mode();
+        let (dir, rt) = make_runtime_with_mock("m1_gate", mock, ApprovalMode::AutoEdit);
+        // Relaxation is registered, not applied.
+        let outcome = rt
+            .request_approval_mode_change(ApprovalMode::FullAuto, "test", None)
+            .await;
+        let req = match outcome {
+            ModeChangeOutcome::ConfirmationRequired(req) => req,
+            other => panic!("expected confirmation required, got {other:?}"),
+        };
+        assert_eq!(rt.approval_mode().await, ApprovalMode::AutoEdit);
+        assert_eq!(rt.pending_mode_changes().await.len(), 1);
+        // Legacy setter must not bypass the gate either.
+        rt.set_approval_mode(ApprovalMode::FullAuto).await;
+        assert_eq!(rt.approval_mode().await, ApprovalMode::AutoEdit);
+        // Confirm applies exactly once.
+        match rt
+            .confirm_approval_mode_change(&req.request_id, "test-confirm")
+            .await
+        {
+            ModeChangeOutcome::Applied { from, to } => {
+                assert_eq!(from, ApprovalMode::AutoEdit);
+                assert_eq!(to, ApprovalMode::FullAuto);
+            }
+            other => panic!("expected applied, got {other:?}"),
+        }
+        assert_eq!(rt.approval_mode().await, ApprovalMode::FullAuto);
+        assert!(matches!(
+            rt.confirm_approval_mode_change(&req.request_id, "test-confirm")
+                .await,
+            ModeChangeOutcome::Rejected { .. }
+        ));
+        // Audit trail covers request + apply.
+        let audit = rt.mode_change_audit().await;
+        assert!(audit.iter().any(|a| a.outcome == "confirmation_required"));
+        assert!(audit.iter().any(|a| a.outcome == "applied"));
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn m1_reject_expire_stale_and_tightening() {
+        let mock = MockInferenceBackend::echo_mode();
+        let (dir, rt) = make_runtime_with_mock("m1_gate2", mock, ApprovalMode::Suggest);
+        // Reject path.
+        let req = match rt
+            .request_approval_mode_change(ApprovalMode::AutoEdit, "test", None)
+            .await
+        {
+            ModeChangeOutcome::ConfirmationRequired(req) => req,
+            other => panic!("expected confirmation required, got {other:?}"),
+        };
+        assert!(rt.reject_approval_mode_change(&req.request_id, "test").await);
+        assert!(!rt.reject_approval_mode_change(&req.request_id, "test").await);
+        assert_eq!(rt.approval_mode().await, ApprovalMode::Suggest);
+        // Expired path (force expiry in the pending map).
+        let req = match rt
+            .request_approval_mode_change(ApprovalMode::FullAuto, "test", None)
+            .await
+        {
+            ModeChangeOutcome::ConfirmationRequired(req) => req,
+            other => panic!("expected confirmation required, got {other:?}"),
+        };
+        {
+            let mut guard = rt.pending_mode_changes.lock().await;
+            guard.get_mut(&req.request_id).unwrap().expires_at =
+                Utc::now() - ChronoDuration::seconds(1);
+        }
+        assert!(matches!(
+            rt.confirm_approval_mode_change(&req.request_id, "test").await,
+            ModeChangeOutcome::Rejected { .. }
+        ));
+        assert_eq!(rt.approval_mode().await, ApprovalMode::Suggest);
+        // Tightening applies immediately and clears pending relaxations.
+        let _ = rt
+            .request_approval_mode_change(ApprovalMode::AutoEdit, "test", None)
+            .await;
+        assert_eq!(rt.pending_mode_changes().await.len(), 1);
+        match rt
+            .request_approval_mode_change(ApprovalMode::Suggest, "test", None)
+            .await
+        {
+            ModeChangeOutcome::Applied { .. } => {}
+            other => panic!("expected immediate apply, got {other:?}"),
+        }
+        assert!(rt.pending_mode_changes().await.is_empty());
         drop(rt);
         std::fs::remove_dir_all(dir).unwrap();
     }

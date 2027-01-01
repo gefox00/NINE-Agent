@@ -1549,11 +1549,48 @@ async function sendApproval(decision) {
 }
 
 async function changeMode(mode) {
-  await apiFetch("/api/mode", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mode }),
-  });
+  // M1: relaxing the approval mode is a two-step gate on the server.
+  // First POST registers a pending request (409); only after the
+  // user confirms here do we send the single-use token back.
+  const sel = document.getElementById("modeSel");
+  const post = (body) =>
+    apiFetch("/api/mode", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  try {
+    let r = await post({ mode, client_id: clientId });
+    let data = await r.json().catch(() => ({}));
+    if (r.status === 409 && data.confirmation_required) {
+      const ok = confirm(
+        `承認モードを ${data.from} から ${data.to} へ緩和します。\n` +
+          `緩和すると人間の確認なしに実行されるツールが増えます。適用しますか？`
+      );
+      if (!ok) {
+        await apiFetch("/api/mode/reject", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ request_id: data.request_id, client_id: clientId }),
+        }).catch(() => {});
+        if (sel && data.approval_mode) sel.value = data.approval_mode;
+        appendMsg("info", "承認モードの緩和を取り消しました");
+        return;
+      }
+      r = await post({ mode, confirm_token: data.request_id, client_id: clientId });
+      data = await r.json().catch(() => ({}));
+    }
+    if (r.ok) {
+      appendMsg("info", `承認モードを ${data.approval_mode} に変更しました`);
+    } else {
+      if (sel && data.approval_mode) sel.value = data.approval_mode;
+      appendMsg("err", `承認モード変更に失敗: ${data.error || r.status}`);
+    }
+  } catch (e) {
+    appendMsg("err", `承認モード変更に失敗: ${e.message || e}`);
+  } finally {
+    refreshState();
+  }
 }
 
 async function changeExecMode(mode) {

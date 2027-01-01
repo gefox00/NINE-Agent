@@ -23,7 +23,9 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use chrono::{Local, Utc};
 use futures_util::{SinkExt, StreamExt};
-use nine_agent_core::{AgentRuntime, ContextEditError, ReplayResult, StructuredSummary};
+use nine_agent_core::{
+    AgentRuntime, ContextEditError, ModeChangeOutcome, ReplayResult, StructuredSummary,
+};
 use nine_memory::rag::normalize_collection;
 use nine_memory::{MemoryCreate, RagDocInput};
 use nine_protocol::{
@@ -292,6 +294,7 @@ pub fn build_router_with_state(state: AppState) -> Router {
         .route("/api/mobile/info", get(api_mobile_info))
         .route("/api/tools", get(api_tools))
         .route("/api/mode", post(api_set_mode))
+        .route("/api/mode/reject", post(api_reject_mode_change))
         .route("/api/mode/execution", post(api_set_exec_mode))
         .route("/api/profile", post(api_switch_profile))
         .route("/api/system/cancel-all", post(api_system_cancel_all))
@@ -697,6 +700,10 @@ enum ClientWsAction {
     },
     SetMode {
         mode: String,
+        #[serde(default)]
+        confirm_token: Option<String>,
+        #[serde(default)]
+        client_id: Option<String>,
     },
     SetExecMode {
         mode: String,
@@ -998,9 +1005,23 @@ async fn handle_ws(
                     rt.resolve_approval_with_source(&request_id, decision, client_id.as_deref())
                         .await;
                 }
-                Ok(ClientWsAction::SetMode { mode }) => {
-                    if let Some(m) = ApprovalMode::parse(&mode) {
-                        rt.set_approval_mode(m).await;
+                Ok(ClientWsAction::SetMode {
+                    mode,
+                    confirm_token,
+                    client_id,
+                }) => {
+                    // M1: same two-step gate as HTTP. Without a confirm
+                    // token a relaxation only registers a pending
+                    // request (surfaced via Info event + /api/state);
+                    // it is never applied silently over WS.
+                    let source = format!(
+                        "ws:{}",
+                        client_id.as_deref().unwrap_or("ws-client")
+                    );
+                    if let Some(token) = confirm_token.filter(|t| !t.trim().is_empty()) {
+                        rt.confirm_approval_mode_change(&token, &source).await;
+                    } else if let Some(m) = ApprovalMode::parse(&mode) {
+                        rt.request_approval_mode_change(m, &source, None).await;
                     }
                 }
                 Ok(ClientWsAction::SetExecMode { mode }) => {
@@ -1248,6 +1269,24 @@ async fn api_state(
         "pending_approvals": pending,
         "all_pending_approvals": all_pending,
         "always_approved_tools": always_approved,
+        "pending_mode_changes": rt.pending_mode_changes().await.iter().map(|r| json!({
+            "request_id": r.request_id,
+            "from": r.from.as_str(),
+            "to": r.to.as_str(),
+            "source": r.source,
+            "session_id": r.session_id,
+            "created_at": r.created_at,
+            "expires_at": r.expires_at,
+        })).collect::<Vec<_>>(),
+        "mode_change_audit": rt.mode_change_audit().await.iter().map(|a| json!({
+            "request_id": a.request_id,
+            "from": a.from.as_str(),
+            "to": a.to.as_str(),
+            "source": a.source,
+            "session_id": a.session_id,
+            "outcome": a.outcome,
+            "at": a.at,
+        })).collect::<Vec<_>>(),
         "recovered_interrupted": rt.recovered_interrupted,
         "tool_count": rt.registry.names().len(),
         "api_base": rt.config.client.api_base,
@@ -1285,21 +1324,127 @@ async fn api_tools(State(state): State<AppState>) -> Json<Value> {
 #[derive(Deserialize)]
 struct ModeReq {
     mode: String,
+    /// M1: single-use confirmation token (`request_id` from a prior
+    /// 409 response). Required to apply a relaxation.
+    #[serde(default)]
+    confirm_token: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
 }
+
+/// M1 two-step approval-mode gate over HTTP.
+///
+/// - Tightening / no-op: applied immediately, 200.
+/// - Relaxation without `confirm_token`: NOT applied, 409 with
+///   `confirmation_required: true` and a single-use `request_id`.
+/// - Relaxation with `confirm_token`: applied once, 200;
+///   unknown/expired/stale tokens get 409 and change nothing.
 async fn api_set_mode(
     State(state): State<AppState>,
     Json(req): Json<ModeReq>,
 ) -> impl IntoResponse {
     let rt = state.runtime;
+    let source = format!(
+        "http:{}",
+        req.client_id.as_deref().unwrap_or("http-client")
+    );
+    if let Some(token) = req.confirm_token.filter(|t| !t.trim().is_empty()) {
+        return match rt.confirm_approval_mode_change(&token, &source).await {
+            ModeChangeOutcome::Applied { from, to } => (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "approval_mode": to.as_str(),
+                    "from": from.as_str(),
+                })),
+            ),
+            ModeChangeOutcome::Rejected { reason, .. } => (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "approval_mode": rt.approval_mode().await.as_str(),
+                    "error": reason,
+                })),
+            ),
+            ModeChangeOutcome::ConfirmationRequired(_) => (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "approval_mode": rt.approval_mode().await.as_str(),
+                    "error": "confirmation still required",
+                })),
+            ),
+        };
+    }
     if let Some(m) = ApprovalMode::parse(&req.mode) {
-        rt.set_approval_mode(m).await;
-        (StatusCode::OK, Json(json!({ "approval_mode": m.as_str() })))
+        match rt.request_approval_mode_change(m, &source, None).await {
+            ModeChangeOutcome::Applied { from, to } => (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "approval_mode": to.as_str(),
+                    "from": from.as_str(),
+                })),
+            ),
+            ModeChangeOutcome::ConfirmationRequired(pending) => (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "confirmation_required": true,
+                    "request_id": pending.request_id,
+                    "from": pending.from.as_str(),
+                    "to": pending.to.as_str(),
+                    "approval_mode": rt.approval_mode().await.as_str(),
+                    "expires_at": pending.expires_at,
+                })),
+            ),
+            ModeChangeOutcome::Rejected { reason, .. } => (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "approval_mode": rt.approval_mode().await.as_str(),
+                    "error": reason,
+                })),
+            ),
+        }
     } else {
         (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "invalid mode" })),
         )
     }
+}
+
+#[derive(Deserialize)]
+struct ModeRejectReq {
+    request_id: String,
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+async fn api_reject_mode_change(
+    State(state): State<AppState>,
+    Json(req): Json<ModeRejectReq>,
+) -> impl IntoResponse {
+    let rt = state.runtime;
+    let source = format!(
+        "http:{}",
+        req.client_id.as_deref().unwrap_or("http-client")
+    );
+    let rejected = rt
+        .reject_approval_mode_change(&req.request_id, &source)
+        .await;
+    (
+        if rejected {
+            StatusCode::OK
+        } else {
+            StatusCode::CONFLICT
+        },
+        Json(json!({
+            "ok": rejected,
+            "approval_mode": rt.approval_mode().await.as_str(),
+        })),
+    )
 }
 
 async fn api_set_exec_mode(

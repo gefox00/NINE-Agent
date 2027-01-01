@@ -38,6 +38,22 @@ impl ApprovalMode {
             _ => None,
         }
     }
+
+    /// Strictness rank: higher is stricter (asks more often).
+    pub fn strictness(&self) -> u8 {
+        match self {
+            Self::Suggest => 2,
+            Self::AutoEdit => 1,
+            Self::FullAuto => 0,
+        }
+    }
+
+    /// True when moving `self -> next` relaxes the approval policy
+    /// (fewer human confirmations). Relaxations require the M1
+    /// two-step confirmation gate; tightenings apply immediately.
+    pub fn is_relaxation_to(&self, next: Self) -> bool {
+        next.strictness() < self.strictness()
+    }
 }
 
 /// Risk level of a tool call for approval evaluation.

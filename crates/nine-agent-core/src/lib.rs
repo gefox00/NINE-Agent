@@ -38,6 +38,7 @@ use nine_protocol::{
 };
 use nine_tools::browser_tools::BrowserManager;
 use nine_tools::mcp_client::McpManager;
+use nine_tools::shell_tools::{classify_shell_command, ShellPolicyDecision};
 use nine_tools::{CheckpointStack, ToolContext, ToolRegistry};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -1830,7 +1831,28 @@ impl AgentRuntime {
             ApprovalMode::AutoEdit => matches!(risk, ToolRisk::ReadOnly | ToolRisk::WorkspaceEdit),
             ApprovalMode::Suggest => matches!(risk, ToolRisk::ReadOnly),
         };
+        // M2: structural shell policy. Deny shapes are refused even in
+        // FullAuto; NeedsApproval shapes force a human confirmation even
+        // in FullAuto or when the tool was always-approved, because a
+        // blanket per-tool approval must not become blanket shell access.
+        let shell_policy = if tool_name == "run_command" {
+            serde_json::from_str::<Value>(arguments)
+                .ok()
+                .and_then(|v| {
+                    v.get("command")
+                        .and_then(|c| c.as_str())
+                        .map(|c| classify_shell_command(c, &self.config.workspace))
+                })
+                .unwrap_or(ShellPolicyDecision::Allow)
+        } else {
+            ShellPolicyDecision::Allow
+        };
+        if matches!(shell_policy, ShellPolicyDecision::Deny(_)) {
+            return ApprovalDecision::Deny;
+        }
+        let shell_force_ask = matches!(shell_policy, ShellPolicyDecision::NeedsApproval(_));
         if !always_ask
+            && !shell_force_ask
             && (auto || (limit.is_none() && self.always_approved.read().await.contains(tool_name)))
         {
             return ApprovalDecision::ApproveOnce;
@@ -1853,6 +1875,9 @@ impl AgentRuntime {
         );
         if always_ask || limit.is_some() {
             reason.push_str(" [one turn only]");
+        }
+        if let ShellPolicyDecision::NeedsApproval(why) = &shell_policy {
+            reason.push_str(&format!(" [shell policy: {why}]"));
         }
         let info = PendingApprovalInfo {
             request_id: req_id.clone(),
@@ -1916,7 +1941,13 @@ impl AgentRuntime {
             res = rx => res.unwrap_or(ApprovalDecision::Deny),
         };
 
-        if dec == ApprovalDecision::ApproveAlwaysForTool && !always_ask && limit.is_none() {
+        // M2: never store a blanket always-approval for process-exec
+        // tools; each shell-class call is judged on its own shape.
+        if dec == ApprovalDecision::ApproveAlwaysForTool
+            && !always_ask
+            && limit.is_none()
+            && side_effect != SideEffectClass::ProcessExec
+        {
             self.always_approved
                 .write()
                 .await

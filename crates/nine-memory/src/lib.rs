@@ -26,7 +26,10 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tracing::{debug, warn};
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 4;
+// v5: turn_runs.input_id / output_id. These columns were added to the
+// migration body while the version stayed at 4, so existing v4 databases
+// returned early in migrate_schema and never received them.
+pub const CURRENT_SCHEMA_VERSION: i32 = 5;
 
 #[derive(Debug, Error)]
 pub enum MemoryError {
@@ -1125,7 +1128,8 @@ impl AgentStore {
                     stale.push(r?);
                 }
             }
-            for (tid, sid, _, _, _, _, _, _) in &stale {
+            // SELECT order: turn_id, input_id, output_id, session_id, ...
+            for (tid, _, _, sid, _, _, _, _) in &stale {
                 tx.execute(
                     "UPDATE turn_runs SET state = 'interrupted', error_message = COALESCE(error_message, 'Process terminated before turn completed'), updated_at = ?1 WHERE turn_id = ?2",
                     params![now, tid],
@@ -1647,6 +1651,10 @@ fn migrate_schema(conn: &mut Connection, db_path: &Path) -> MemoryResult<()> {
         }
     }
 
+    // v5 additive columns: turn_runs input/output correlation ids.
+    // table_has_column keeps this idempotent for fresh databases (whose
+    // CREATE TABLE above already includes both columns) and for any
+    // database that somehow already has them.
     for (col, ddl) in [
         ("input_id", "TEXT NOT NULL DEFAULT ''"),
         ("output_id", "TEXT NOT NULL DEFAULT ''"),
@@ -2034,6 +2042,93 @@ mod tests {
     }
 
     #[test]
+    fn test_v4_migration_adds_turn_run_input_output_columns() {
+        // Regression: input_id/output_id were added to the migration body
+        // without bumping CURRENT_SCHEMA_VERSION past 4, so existing v4
+        // databases early-returned and every turn_run write/read failed
+        // with "table turn_runs has no column named input_id".
+        let dir = temp_dir("migrate_v4");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("v4.db");
+
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE memories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope TEXT NOT NULL DEFAULT 'global',
+                    category TEXT NOT NULL DEFAULT 'fact',
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    importance INTEGER NOT NULL DEFAULT 5,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    workspace TEXT NOT NULL,
+                    messages_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE turn_runs (
+                    turn_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    user_input TEXT NOT NULL,
+                    side_effects_json TEXT NOT NULL DEFAULT '[]',
+                    error_message TEXT,
+                    started_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO turn_runs (turn_id, session_id, state, user_input, side_effects_json, error_message, started_at, updated_at)
+                VALUES ('turn_legacy', 'sess_legacy', 'completed', 'legacy input', '[]', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                PRAGMA user_version = 4;",
+            )
+            .unwrap();
+        }
+
+        let store = AgentStore::open(&db).unwrap();
+        let health = store.integrity_check().unwrap();
+        assert!(health.integrity_ok);
+        assert_eq!(health.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(health.backup_count >= 1, "expected pre-migration backup");
+
+        // Pre-existing row survives; new columns default to ''.
+        let runs = store.list_recent_turn_runs(None, 10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].turn_id, "turn_legacy");
+        assert_eq!(runs[0].input_id, "");
+        assert_eq!(runs[0].output_id, "");
+
+        // Writes that previously failed now succeed.
+        store
+            .turn_run_upsert(&TurnRunRecord {
+                turn_id: "turn_new".into(),
+                input_id: "input_new".into(),
+                output_id: "output_new".into(),
+                session_id: "sess_legacy".into(),
+                state: TurnState::Completed,
+                user_input: "new input".into(),
+                executed_side_effects: vec![],
+                error_message: None,
+                started_at: Utc::now().to_rfc3339(),
+                updated_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        drop(store);
+
+        // Reopening is idempotent: no duplicate-column error, data intact.
+        let store = AgentStore::open(&db).unwrap();
+        let runs = store.list_recent_turn_runs(None, 10).unwrap();
+        assert_eq!(runs.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn test_db_lock_retry_and_readonly_error_reporting() {
         let dir = temp_dir("faults");
         let db = dir.join("faults.db");
@@ -2092,6 +2187,22 @@ mod tests {
             started_at: Utc::now().to_rfc3339(),
             updated_at: Utc::now().to_rfc3339(),
         };
+        // Regression: recover must mark the *session* interrupted too.
+        // input_id/output_id sit between turn_id and session_id in the
+        // SELECT, so destructuring the 2nd field as sid silently updated
+        // sessions WHERE id = input_id (no match) and left the session
+        // in executing_tool.
+        store
+            .session_save(&SessionSaveRecord {
+                id: "sess_1",
+                title: "Crash",
+                workspace: "C:\\ws",
+                messages: &[],
+                summary_json: None,
+                summary_version: 0,
+                turn_state: TurnState::ExecutingTool,
+            })
+            .unwrap();
         store.turn_run_upsert(&rec).unwrap();
 
         let recovered = store.recover_interrupted_turns().unwrap();
@@ -2101,6 +2212,12 @@ mod tests {
             recovered[0].executed_side_effects,
             vec!["write_file:main.rs"]
         );
+
+        assert_eq!(recovered[0].session_id, "sess_1");
+        assert_eq!(recovered[0].input_id, "input_crash1");
+        assert_eq!(recovered[0].output_id, "output_crash1");
+        let sess = store.session_load("sess_1").unwrap().unwrap();
+        assert_eq!(sess.summary.turn_state, TurnState::Interrupted);
 
         // Second recovery finds 0 stale turns
         assert!(store.recover_interrupted_turns().unwrap().is_empty());

@@ -21,6 +21,11 @@ use tokio::time::{sleep_until, timeout, Instant};
 use tokio_util::sync::CancellationToken;
 
 const STOP_GRACE: Duration = Duration::from_secs(2);
+/// Upper bound for a foreground caller waiting on the leisure supervisor to
+/// settle. The supervisor itself is bounded (request deadline + STOP_GRACE);
+/// this only fences a supervisor stuck in synchronous settlement I/O so a
+/// work turn cannot wait forever on `closed`.
+const FOREGROUND_CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct LeisureRequest {
@@ -118,10 +123,20 @@ impl AgentRuntime {
         };
         let guard = Foreground(host);
         if let Some((cancel, closed)) = active {
-            eprintln!("TRACE enter_foreground: cancelling leisure");
             cancel.cancel();
-            closed.cancelled().await;
-            eprintln!("TRACE enter_foreground: leisure closed");
+            // Bounded wait: if the supervisor never settles (e.g. blocked in
+            // synchronous checkpoint I/O), surface an error instead of
+            // hanging the foreground caller forever. The foreground count
+            // stays raised via `guard`, so no new leisure run can start
+            // until this caller returns.
+            timeout(FOREGROUND_CLOSE_TIMEOUT, closed.cancelled())
+                .await
+                .map_err(|_| {
+                    anyhow!(
+                        "leisure supervisor did not settle within {:?}",
+                        FOREGROUND_CLOSE_TIMEOUT
+                    )
+                })?;
         }
         Ok(Some(guard))
     }
@@ -151,24 +166,37 @@ impl AgentRuntime {
         let rt = self.clone();
         tokio::spawn(async move {
             let result = rt.run_isolated(req, &flight.cancel, deadline).await;
-            eprintln!("TRACE leisure run_isolated done: {result:?}");
             if let Err(e) = &result {
                 tracing::warn!(error = %e, "leisure run rejected or failed");
             }
             drop(flight);
-            eprintln!("TRACE leisure flight dropped");
             result
         })
         .await
         .context("leisure supervisor failed")?
     }
 
-    fn checkpoint(&self, file: &StateFile, state: &LeisureState) -> Result<()> {
+    /// Persist a checkpoint without blocking the async executor.
+    ///
+    /// `StateFile::save` performs synchronous write + `sync_all` + rename.
+    /// Running it inline on a current-thread runtime stalls every other
+    /// task and timer (cancel selects, deadlines, grace timeouts) for the
+    /// duration of the I/O, and indefinitely if the filesystem stalls.
+    /// The save therefore runs on the blocking pool; the supervisor still
+    /// owns the state-file lock for the whole run, so exclusivity and
+    /// write-ahead ordering are unchanged.
+    async fn checkpoint(&self, file: &StateFile, state: &LeisureState) -> Result<()> {
         let host = self
             .leisure_host
             .as_ref()
             .context("leisure disabled by host")?;
-        let result = file.save(state);
+        let path = file.path().to_owned();
+        let state = state.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            StateFile::save_to(&path, &state)
+        })
+        .await
+        .context("leisure checkpoint task failed")?;
         host.unsaved.store(result.is_err(), Ordering::Release);
         if let Err(err) = &result {
             self.emit(AgentEvent::PersistenceFailed {
@@ -206,7 +234,7 @@ impl AgentRuntime {
         let mut state = file.read()?;
         state.validate()?;
         if state.recover_after_restart() {
-            self.checkpoint(&file, &state)?;
+            self.checkpoint(&file, &state).await?;
             bail!("recovered interrupted leisure activity; no automatic replay");
         }
         ensure!(
@@ -303,7 +331,7 @@ impl AgentRuntime {
             let prior = state.budget.clone();
             state.budget.charge(reserve);
             state.pending = Some(reserve);
-            self.checkpoint(&file, &state)?;
+            self.checkpoint(&file, &state).await?;
 
             let attempt = infer(
                 self.backend.as_ref(),
@@ -365,7 +393,7 @@ impl AgentRuntime {
                 Some("length") => {
                     // Preserve the visible prefix before requesting a continuation.
                     state.activities[i].updated_at = Utc::now().to_rfc3339();
-                    self.checkpoint(&file, &state)?;
+                    self.checkpoint(&file, &state).await?;
                 }
                 _ => break EndReason::Incomplete,
             }
@@ -377,7 +405,7 @@ impl AgentRuntime {
             conservative_charge,
         };
         state.finish(i, report.clone(), req.resume);
-        self.checkpoint(&file, &state)?;
+        self.checkpoint(&file, &state).await?;
         Ok(report)
     }
 }

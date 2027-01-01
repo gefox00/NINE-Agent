@@ -157,6 +157,20 @@ impl InferenceScheduler {
                 .inner
                 .lock()
                 .map_err(|_| "scheduler mutex poisoned".to_string())?;
+            if g.queue.len() >= 256 {
+                // Still preempt leisure: rejecting the caller must not
+                // leave a background run holding the slot uncancelled.
+                let preempt = if priority > InferencePriority::Background {
+                    g.active_leisure.clone()
+                } else {
+                    None
+                };
+                drop(g);
+                if let Some(token) = preempt.filter(|_| !cancel.is_cancelled()) {
+                    token.cancel();
+                }
+                return Err("inference queue full".into());
+            }
             g.next_seq += 1;
             let seq = g.next_seq;
             g.queue.push(QueueTicket { priority, seq });

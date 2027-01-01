@@ -207,8 +207,27 @@ pub struct ActivityContext {
 }
 
 const CONTEXT_BYTES: usize = 8192;
+/// Hard caps so a runaway loop cannot grow persisted state without bound.
+const MAX_ACTIVITIES: usize = 64;
+const MAX_HISTORY: usize = 256;
+const MAX_OBSERVATIONS: usize = 256;
+
+fn cap_vec<T>(v: &mut Vec<T>, max: usize) {
+    if v.len() > max {
+        v.drain(..v.len() - max);
+    }
+}
+
 impl ActivityContext {
     fn append(&mut self, text: &str) {
+        // Truncate the incoming chunk BEFORE appending so a single huge
+        // chunk never transiently allocates beyond the cap.
+        let text = if text.len() > CONTEXT_BYTES {
+            self.truncated = true;
+            &text[text.floor_char_boundary(text.len() - CONTEXT_BYTES)..]
+        } else {
+            text
+        };
         self.output.push_str(text);
         if self.output.len() > CONTEXT_BYTES {
             let cut = self
@@ -335,6 +354,12 @@ impl LeisureState {
             active <= 1 && (self.pending.is_none() || active == 1),
             "invalid active leisure state"
         );
+        ensure!(
+            self.activities.len() <= MAX_ACTIVITIES
+                && self.history.len() <= MAX_HISTORY
+                && self.observations.len() <= MAX_OBSERVATIONS,
+            "leisure state exceeds host caps"
+        );
         if let Some(start) = &self.run_start {
             ensure!(
                 active == 1
@@ -408,6 +433,7 @@ impl LeisureState {
             .unwrap()
             .to_owned();
         self.history.push(format!("{reason}:{}", a.id));
+        cap_vec(&mut self.history, MAX_HISTORY);
         self.observations.push(Observation {
             activity_id: a.id.clone(),
             trigger: if report.end_reason == EndReason::Recovered {
@@ -427,6 +453,7 @@ impl LeisureState {
             conservative_charge: report.conservative_charge,
             recorded_at: a.updated_at.clone(),
         });
+        cap_vec(&mut self.observations, MAX_OBSERVATIONS);
         a.context.last_run = Some(report);
     }
     pub fn disable(&mut self) {
@@ -454,6 +481,10 @@ impl LeisureState {
         if self.activities.iter().any(|x| x.id == a.id) {
             return Err(anyhow!("duplicate activity id: {}", a.id));
         }
+        ensure!(
+            self.activities.len() < MAX_ACTIVITIES,
+            "leisure activity cap reached"
+        );
         self.activities.push(a);
         Ok(())
     }
@@ -530,6 +561,7 @@ impl LeisureState {
             self.mode = ActivityMode::Idle;
         }
         self.history.push(format!("withdrawn:{id}"));
+        cap_vec(&mut self.history, MAX_HISTORY);
         Ok(())
     }
     /// Work / maintenance preempts leisure immediately (no polling needed).

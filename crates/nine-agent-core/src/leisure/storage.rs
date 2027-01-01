@@ -53,14 +53,25 @@ impl StateFile {
         serde_json::from_slice(&bytes).context("invalid leisure state JSON")
     }
 
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(super) fn save(&self, state: &LeisureState) -> Result<()> {
+        Self::save_to(&self.path, state)
+    }
+
+    /// Save without taking the lock. Callers must already hold the
+    /// exclusive lock for `path` (the supervisor does, for the whole run);
+    /// this exists so the synchronous I/O can run on a blocking thread
+    /// while the lock handle stays with the supervisor.
+    pub(super) fn save_to(path: &Path, state: &LeisureState) -> Result<()> {
         let bytes = serde_json::to_vec(state).context("serialize leisure state")?;
         ensure!(
             bytes.len() <= MAX_BYTES,
             "leisure state exceeds {MAX_BYTES} bytes"
         );
-        let parent = self
-            .path
+        let parent = path
             .parent()
             .context("missing leisure state directory")?;
         let tmp = parent.join(format!(".leisure-{}.tmp", Uuid::new_v4()));
@@ -72,7 +83,7 @@ impl StateFile {
             options.mode(0o600);
         }
         let file = options.open(&tmp).context("create leisure checkpoint")?;
-        if let Err(error) = replace(file, &bytes, &tmp, &self.path) {
+        if let Err(error) = replace(file, &bytes, &tmp, path) {
             if let Err(cleanup) = fs::remove_file(&tmp) {
                 return Err(error).context(format!(
                     "save leisure state (temp cleanup failed: {cleanup})"

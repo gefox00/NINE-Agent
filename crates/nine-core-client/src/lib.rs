@@ -1365,6 +1365,12 @@ impl MockInferenceBackend {
     pub fn recorded_calls(&self) -> Vec<MockRecordedCall> {
         self.recorded.lock().map(|g| g.clone()).unwrap_or_default()
     }
+
+    /// Count without cloning every recorded call (polling this in a loop
+    /// previously cloned full message histories on every iteration).
+    pub fn recorded_call_count(&self) -> usize {
+        self.recorded.lock().map(|g| g.len()).unwrap_or(0)
+    }
 }
 
 #[async_trait]
@@ -1393,6 +1399,10 @@ impl InferenceBackend for MockInferenceBackend {
     ) -> Result<CompletionResult, BackendError> {
         let t0 = Instant::now();
         if let Ok(mut rec) = self.recorded.lock() {
+            // Hard cap: a runaway caller must not grow this without bound.
+            if rec.len() >= 1024 {
+                rec.drain(..512);
+            }
             rec.push(MockRecordedCall {
                 messages: messages.to_vec(),
                 tool_names: tools.iter().map(|t| t.function.name.clone()).collect(),

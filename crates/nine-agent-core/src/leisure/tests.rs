@@ -59,7 +59,17 @@ struct TestDir(PathBuf);
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).expect("remove isolated test workspace");
+        // Never panic in Drop: a still-running supervisor task may hold the
+        // SQLite file open on Windows, and panicking during unwind aborts the
+        // whole test binary, hiding the real failure. Retry briefly, then
+        // leave the directory for the OS temp cleaner and say so.
+        for _ in 0..20 {
+            match fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+        eprintln!("WARN leaked test workspace: {}", self.0.display());
     }
 }
 
@@ -103,15 +113,17 @@ impl Lab {
     }
     async fn called(&self, n: usize) {
         eprintln!("TRACE called({n}) waiting");
-        wait_for(|| self.mock.recorded_calls().len() >= n).await;
+        wait_for(|| self.mock.recorded_call_count() >= n).await;
         eprintln!("TRACE called({n}) ok")
     }
 }
 
 async fn wait_for(mut condition: impl FnMut() -> bool) {
+    // Poll with a sleep, never yield_now: a busy loop re-cloning recorded
+    // calls churned gigabytes of allocation when the condition was slow.
     timeout(Duration::from_secs(4), async {
         while !condition() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
@@ -580,7 +592,7 @@ async fn process_loss_retains_prior_output_and_inflight_debit() -> Result<()> {
         Arc::get_mut(&mut rt).unwrap().leisure_host = Some(Host::default());
         StateFile::lock(&LeisureState::default_path(&root))?.save(&seed())?;
         tokio::spawn(async move { rt.run_leisure(request(), CancellationToken::new()).await });
-        wait_for(|| mock.recorded_calls().len() == 2).await;
+        wait_for(|| mock.recorded_call_count() == 2).await;
         std::process::exit(86);
     }
     let dir = TestDir(std::env::temp_dir().join(format!("sept-crash-{}", uuid::Uuid::new_v4())));

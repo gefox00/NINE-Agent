@@ -569,10 +569,20 @@ impl TeamHandle {
     }
 
     async fn wait_if_paused(&self) {
-        while self.paused.load(Ordering::SeqCst) && !self.cancel.is_cancelled() {
+        loop {
+            // Register for notification BEFORE checking `paused`. Checking
+            // first and only then creating the `notified()` future loses a
+            // `notify_waiters()` that lands in between, leaving the waiter
+            // asleep even though `paused` is already false.
+            let notified = self.pause_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.paused.load(Ordering::SeqCst) || self.cancel.is_cancelled() {
+                return;
+            }
             tokio::select! {
                 _ = self.cancel.cancelled() => return,
-                _ = self.pause_notify.notified() => {}
+                _ = &mut notified => {}
             }
         }
     }
@@ -776,6 +786,28 @@ impl HiveRuntime {
             handle.governor.reserve_task()?;
         }
         if let Ok(mut teams) = self.teams.lock() {
+            // Hard cap on retained teams (M6): finished handles were never
+            // evicted, so repeated run_team calls grew memory without bound.
+            while teams.len() >= 32 {
+                let victim = teams
+                    .iter()
+                    .filter(|(_, h)| {
+                        matches!(
+                            h.state.lock().map(|g| *g),
+                            Ok(TeamRuntimeState::Completed
+                                | TeamRuntimeState::Failed
+                                | TeamRuntimeState::Cancelled)
+                        )
+                    })
+                    .min_by(|a, b| a.1.started_at.cmp(&b.1.started_at))
+                    .map(|(id, _)| id.clone());
+                match victim {
+                    Some(id) => {
+                        teams.remove(&id);
+                    }
+                    None => break,
+                }
+            }
             teams.insert(spec.team_id.clone(), handle.clone());
         }
 
